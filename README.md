@@ -101,6 +101,7 @@ Abra `http://localhost:8080/dashboard` e informe o token.
 | [docs/benchmarks.md](docs/benchmarks.md) | Metodologia, resultados medidos e limites publicados |
 | [docs/desenvolvimento.md](docs/desenvolvimento.md) | Testes, CI, quality gate e processo de release |
 | [docs/integracao-n8n.md](docs/integracao-n8n.md) | Aviso semanal de falhas por cliente com n8n |
+| [docs/teste-ponta-a-ponta.md](docs/teste-ponta-a-ponta.md) | Teste em produção FlaskHub → mensageiro → n8n: fluxo do n8n pronto, rota do FlaskHub e tabela de diagnóstico |
 | [docs/proposta-sqlite-por-cliente.md](docs/proposta-sqlite-por-cliente.md) | Avaliação de SQLite por cliente; descartada (D-34: um banco só) |
 | [docs/integracao-flask.md](docs/integracao-flask.md) | Caso de uso principal: app Flask (FlaskHub) com o helper mínimo (sem migração), rota de ingestão para a fila legada e roteiro de adequação |
 | [docs/release.md](docs/release.md) e [CHANGELOG.md](CHANGELOG.md) | Versões, tags da imagem, como lançar e atualizar a produção |

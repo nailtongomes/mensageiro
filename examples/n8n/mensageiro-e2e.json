@@ -1,0 +1,156 @@
+{
+  "name": "mensageiro: receptor E2E",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "mensageiro-e2e",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "mensageiro-e2e-webhook",
+      "name": "Webhook do mensageiro",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "6f1d3c52-6b2e-4f0a-9a57-6d2c1e0e2e01"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Receptor de teste do mensageiro (nó Code do fluxo \"mensageiro: receptor E2E\").\n// Confere a assinatura (Standard Webhooks), a ordem por chave e responde ao mensageiro.\n// JavaScript puro: não precisa liberar o módulo crypto (NODE_FUNCTION_ALLOW_BUILTIN) no n8n.\n//\n// Na URL do webhook (o FlaskHub monta isso no teste):\n//   ?falhar=N     responde 503 nas N primeiras tentativas (testa retentativa)\n//   ?status=410   responde sempre esse código (testa 410, 404, 500...)\n//   ?verify_code=X  responde 422 se o payload não trouxer esse verify_code (campo protegido\n//                   chega com o valor real no destino, D-36)\n//\n// A resposta vai para o mensageiro: em falha, o trecho aparece no painel (detalhe do webhook,\n// \"resposta\"), então cada recusa diz o motivo.\n\n// Segredo do teste: o mesmo de MENSAGEIRO_E2E_SECRET no FlaskHub (whsec_...).\nconst SEGREDO = 'whsec_COLE_AQUI_O_SEGREDO_DO_TESTE';\nconst TOLERANCIA_SEGUNDOS = 300; // relógio do n8n x do mensageiro\nconst LOG_MAX = 300; // entradas guardadas para GET .../mensageiro-e2e-log\n\n// ------------------------------------------------------------------ SHA-256 e HMAC\nfunction sha256(bytes) {\n  const K = [\n    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,\n    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,\n    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,\n    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,\n    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,\n    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,\n    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,\n    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,\n  ];\n  const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];\n  const len = bytes.length;\n  const total = Math.ceil((len + 9) / 64) * 64;\n  const m = new Uint8Array(total);\n  m.set(bytes);\n  m[len] = 0x80;\n  const view = new DataView(m.buffer);\n  view.setUint32(total - 8, Math.floor(len / 0x20000000));\n  view.setUint32(total - 4, (len * 8) >>> 0);\n  const w = new Array(64);\n  const ror = (x, n) => (x >>> n) | (x << (32 - n));\n  for (let off = 0; off < total; off += 64) {\n    for (let t = 0; t < 16; t++) w[t] = view.getUint32(off + t * 4);\n    for (let t = 16; t < 64; t++) {\n      const s0 = ror(w[t - 15], 7) ^ ror(w[t - 15], 18) ^ (w[t - 15] >>> 3);\n      const s1 = ror(w[t - 2], 17) ^ ror(w[t - 2], 19) ^ (w[t - 2] >>> 10);\n      w[t] = (w[t - 16] + s0 + w[t - 7] + s1) >>> 0;\n    }\n    let [a, b, c, d, e, f, g, h] = H;\n    for (let t = 0; t < 64; t++) {\n      const t1 = (h + (ror(e, 6) ^ ror(e, 11) ^ ror(e, 25)) + ((e & f) ^ (~e & g)) + K[t] + w[t]) >>> 0;\n      const t2 = ((ror(a, 2) ^ ror(a, 13) ^ ror(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0;\n      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;\n    }\n    [a, b, c, d, e, f, g, h].forEach((v, i) => { H[i] = (H[i] + v) >>> 0; });\n  }\n  const out = new Uint8Array(32);\n  const outView = new DataView(out.buffer);\n  H.forEach((v, i) => outView.setUint32(i * 4, v));\n  return out;\n}\n\nfunction hmacSha256(key, message) {\n  let k = key.length > 64 ? sha256(key) : key;\n  const padded = new Uint8Array(64);\n  padded.set(k);\n  const inner = new Uint8Array(64 + message.length);\n  const outer = new Uint8Array(64 + 32);\n  for (let i = 0; i < 64; i++) {\n    inner[i] = padded[i] ^ 0x36;\n    outer[i] = padded[i] ^ 0x5c;\n  }\n  inner.set(message, 64);\n  outer.set(sha256(inner), 64);\n  return sha256(outer);\n}\n\nfunction iguais(a, b) {\n  if (a.length !== b.length) return false;\n  let diff = 0;\n  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);\n  return diff === 0;\n}\n\n// \"v1,<base64> v1,<base64>\": durante a rotação do segredo vêm duas assinaturas.\nfunction conferirAssinatura(segredo, id, timestamp, corpo, cabecalho) {\n  if (!segredo || !segredo.startsWith('whsec_') || segredo.includes('COLE_AQUI')) {\n    return { ok: false, motivo: 'segredo não configurado no nó Code do n8n (SEGREDO)' };\n  }\n  const chave = Uint8Array.from(Buffer.from(segredo.slice(6), 'base64'));\n  const mensagem = Uint8Array.from(Buffer.from(`${id}.${timestamp}.${corpo}`, 'utf8'));\n  const esperado = Buffer.from(hmacSha256(chave, mensagem)).toString('base64');\n  const recebidas = String(cabecalho || '').split(' ').filter(Boolean);\n  for (const assinatura of recebidas) {\n    const [versao, valor] = assinatura.split(',', 2);\n    if (versao === 'v1' && valor && iguais(valor, esperado)) return { ok: true, motivo: null };\n  }\n  return {\n    ok: false,\n    motivo: 'assinatura inválida: o segredo do n8n não é o mesmo do FlaskHub (MENSAGEIRO_E2E_SECRET)',\n  };\n}\n\n// ------------------------------------------------------------------ requisição\nconst item = $input.first();\nconst req = item.json;\nconst h = req.headers || {};\nconst query = req.query || {};\nconst id = h['webhook-id'];\nconst timestamp = h['webhook-timestamp'];\nconst chaveMensageiro = h['x-mensageiro-key'] || '';\nconst revisao = Number(h['x-mensageiro-revision'] || 0);\nconst tentativa = Number(h['x-mensageiro-attempt'] || 1);\n\n// Corpo exatamente como chegou (opção \"Raw Body\" do nó Webhook). Sem ela, o JSON é remontado:\n// funciona para o payload do FlaskHub (sem números com casas decimais), mas o certo é o bruto.\nlet corpo = null;\nlet origemCorpo = 'bruto';\nif (item.binary && item.binary.data) {\n  const buffer = await this.helpers.getBinaryDataBuffer(0, 'data');\n  corpo = buffer.toString('utf8');\n}\nif (corpo === null) {\n  corpo = JSON.stringify(req.body ?? null);\n  origemCorpo = 'remontado (ligue Raw Body no nó Webhook)';\n}\nlet payload = req.body;\nif (payload === undefined || typeof payload !== 'object') {\n  try { payload = JSON.parse(corpo); } catch (e) { payload = null; }\n}\n\n// ------------------------------------------------------------------ decisão\nconst agora = Math.floor(Date.now() / 1000);\nlet status = 200;\nlet motivo = null;\nlet assinatura = 'ok';\n\nif (!id || !timestamp) {\n  status = 400;\n  motivo = 'sem os cabeçalhos webhook-id/webhook-timestamp: a requisição não veio do mensageiro';\n  assinatura = 'ausente';\n} else {\n  const conferida = conferirAssinatura(SEGREDO, id, timestamp, corpo, h['webhook-signature']);\n  if (!conferida.ok) {\n    status = conferida.motivo.startsWith('segredo') ? 500 : 401;\n    motivo = conferida.motivo;\n    assinatura = status === 500 ? 'sem segredo' : 'inválida';\n  } else if (Math.abs(agora - Number(timestamp)) > TOLERANCIA_SEGUNDOS) {\n    status = 401;\n    motivo = `webhook-timestamp ${timestamp} fora da tolerância de ${TOLERANCIA_SEGUNDOS}s (relógio do servidor?)`;\n  } else if (query.status) {\n    status = Number(query.status);\n    motivo = `status forçado pelo teste (?status=${query.status})`;\n  } else if (query.verify_code && payload?.verify_code !== query.verify_code) {\n    status = 422;\n    motivo = `verify_code chegou como ${JSON.stringify(payload?.verify_code)}, esperado o valor real`;\n  } else if (query.falhar && tentativa <= Number(query.falhar)) {\n    status = 503;\n    motivo = `falha controlada pelo teste: tentativa ${tentativa} de ${query.falhar}`;\n  }\n}\n\n// ------------------------------------------------------------------ ordem e registro\n// O registro só é gravado com o fluxo ATIVO (URL /webhook/, não /webhook-test/). É informativo:\n// duas execuções simultâneas gravam o static data uma por cima da outra, e uma entrada pode\n// sumir. O que vale é a resposta acima (200 só com assinatura e conteúdo conferidos).\nconst memoria = $getWorkflowStaticData('global');\nmemoria.ultimas = memoria.ultimas || {};\nmemoria.log = memoria.log || [];\nlet ordem = 'ok';\nconst anterior = memoria.ultimas[chaveMensageiro];\nif (status === 200 && anterior) {\n  if (revisao < anterior.revisao) ordem = `fora de ordem: revisão ${revisao} depois da ${anterior.revisao}`;\n  else if (anterior.webhook_id === id) ordem = 'repetida (mesmo webhook-id já aceito)';\n}\nif (status === 200) memoria.ultimas[chaveMensageiro] = { revisao, webhook_id: id };\n\nconst registro = {\n  em: new Date().toISOString(),\n  chave: chaveMensageiro,\n  revisao,\n  tentativa,\n  webhook_id: id || null,\n  evento: h['x-mensageiro-event'] || null,\n  source_version: h['x-mensageiro-source-version'] || null,\n  resposta: status,\n  motivo,\n  assinatura,\n  corpo: origemCorpo,\n  ordem,\n  atraso_segundos: timestamp ? agora - Number(timestamp) : null,\n  task_status: payload?.data?.task_status ?? null,\n  verify_code: payload?.verify_code ?? null,\n  user_agent: h['user-agent'] || null,\n};\nmemoria.log.push(registro);\nif (memoria.log.length > LOG_MAX) memoria.log.splice(0, memoria.log.length - LOG_MAX);\n\nconst resposta = status === 200\n  ? { ok: true, recebido: registro }\n  : { ok: false, motivo, recebido: registro };\nreturn [{ json: { status, resposta } }];\n"
+      },
+      "id": "mensageiro-e2e-receptor",
+      "name": "Conferir assinatura e registrar",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.resposta }}",
+        "options": {
+          "responseCode": "={{ $json.status }}"
+        }
+      },
+      "id": "mensageiro-e2e-responder-ao-mensageiro",
+      "name": "Responder ao mensageiro",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "httpMethod": "GET",
+        "path": "mensageiro-e2e-log",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "mensageiro-e2e-log",
+      "name": "Ler registro (GET)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        240
+      ],
+      "webhookId": "6f1d3c52-6b2e-4f0a-9a57-6d2c1e0e2e02"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Registro do receptor de teste (nó Code de GET .../webhook/mensageiro-e2e-log).\n// ?run=<id do teste> filtra pelas chaves daquele teste; ?limpar=1 apaga o registro.\nconst query = $input.first().json.query || {};\nconst memoria = $getWorkflowStaticData('global');\nif (query.limpar === '1') {\n  memoria.log = [];\n  memoria.ultimas = {};\n}\nconst log = memoria.log || [];\nconst filtro = query.run ? `-${query.run}-` : null;\nconst itens = filtro ? log.filter((r) => String(r.chave).includes(filtro)) : log.slice(-50);\nreturn [{ json: { status: 200, resposta: { total: itens.length, itens } } }];\n"
+      },
+      "id": "mensageiro-e2e-registro",
+      "name": "Registro do teste",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.resposta }}",
+        "options": {
+          "responseCode": "={{ $json.status }}"
+        }
+      },
+      "id": "mensageiro-e2e-responder-com-o-registro",
+      "name": "Responder com o registro",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        240
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook do mensageiro": {
+      "main": [
+        [
+          {
+            "node": "Conferir assinatura e registrar",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Conferir assinatura e registrar": {
+      "main": [
+        [
+          {
+            "node": "Responder ao mensageiro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ler registro (GET)": {
+      "main": [
+        [
+          {
+            "node": "Registro do teste",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Registro do teste": {
+      "main": [
+        [
+          {
+            "node": "Responder com o registro",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

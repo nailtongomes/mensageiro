@@ -491,7 +491,8 @@ banimento do seu IP), `--json`, `--strict` (avisos de configuração também fal
 
 Versão, `demo`, banco, `version_tie`, `ordered_delivery`, `success_status_codes`, `user_agent`,
 `timeout_seconds`, limites, `spool_enabled`, `test_destinations`, `test_user_id`,
-`ingest_enabled` e a configuração do banimento. Não traz segredos. Aceita qualquer token.
+`block_private_destinations`, `allowed_hosts_restricted` ([D-57](decisoes.md)), `ingest_enabled`
+e a configuração do banimento. Não traz segredos. Aceita qualquer token.
 
 ## Ingestão de filas legadas: `POST /v1/ingest/{token}`
 
