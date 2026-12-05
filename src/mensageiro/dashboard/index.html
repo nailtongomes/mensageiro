@@ -69,6 +69,7 @@
   .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 8px 12px; color: var(--muted); font-weight: 600; }
   .tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
   .badge { background: var(--chip); border-radius: 999px; padding: 0 7px; font-size: 11px; margin-left: 4px; }
+  .badge:empty { display: none; }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 10px; margin-bottom: 10px;
              border: 1px dashed var(--line); border-radius: 8px; }
   .pager { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
@@ -150,6 +151,7 @@
     <div class="tabs">
       <button data-tab="webhooks" class="active">Webhooks <span id="total" class="badge"></span></button>
       <button data-tab="ignored">Ignorados <span id="ig-badge" class="badge"></span></button>
+      <button data-tab="shares">Links compartilhados <span id="sh-badge" class="badge"></span></button>
       <button data-tab="audit">Auditoria</button>
     </div>
 
@@ -200,6 +202,7 @@
         <button id="a-abort" class="danger write" title="Exige filtro de usuário, URL, host, chave, evento ou label">Abortar pendentes…</button>
         <button id="a-export" class="write" title="Baixa as requisições assinadas (NDJSON), sem mudar nada">Exportar NDJSON</button>
         <button id="a-handoff" class="danger write" title="Exporta e tira da fila: o envio passa para o processo externo">Exportar e assumir envio…</button>
+        <button id="a-share" class="write" title="Gera o link só leitura do painel deste cliente (exige filtro de user_id); substitui o link anterior">Compartilhar painel deste cliente…</button>
         <span id="a-msg" class="muted"></span>
       </div>
       <table><thead><tr><th>chave</th><th>user_id</th><th>situação</th><th class="num">rev</th><th class="num">tent.</th>
@@ -239,6 +242,19 @@
         <th class="num">repetições</th><th>estado</th><th></th></tr></thead>
         <tbody id="ignored"></tbody></table>
       <div class="pager"><button id="i-prev">← Anterior</button><span id="i-page" class="muted"></span><button id="i-next">Próxima →</button></div>
+    </div>
+
+    <div id="tab-shares" hidden>
+      <p class="muted" style="margin-top:0">Um link só leitura por cliente (<code>user_id</code>), para ele acompanhar as entregas ou
+        incorporar num iframe. Gerar de novo <b>substitui</b> o link (o anterior para na hora); revogar apaga. O link completo só
+        aparece ao gerar.</p>
+      <div class="filters write">
+        <input id="s-user" placeholder="user_id">
+        <button class="primary" id="s-create">Gerar link…</button>
+        <span id="s-msg" class="muted"></span>
+      </div>
+      <table><thead><tr><th>user_id</th><th>criado</th><th>por</th><th>último uso</th><th></th></tr></thead>
+        <tbody id="shares"></tbody></table>
     </div>
 
     <div id="tab-audit" hidden>
@@ -344,6 +360,7 @@ async function loadSummary() {
       x.since ? h("span", { class: "muted" }, " desde " + dt(x.since)) : null,
       h("div", {}, x.message),
       x.labels && x.labels.host ? h("button", { onclick: () => setList({ host: x.labels.host, status: "pending" }) }, "ver webhooks deste destino") : null,
+      x.labels && x.labels.user_id ? h("button", { onclick: () => setList({ user: x.labels.user_id, situation: "retrying" }) }, "ver entregas deste cliente") : null,
     )) : [h("div", { class: "empty" }, "Nenhum alerta. Tudo certo.")]));
   $("workers").replaceChildren(...(s.workers.length ? s.workers.map((x) =>
     h("tr", {}, h("td", {}, x.id), h("td", {}, x.mode), h("td", {}, x.hostname), h("td", { class: "num" }, x.in_flight),
@@ -609,6 +626,51 @@ async function openIgnored(id) {
     h("h3", {}, "Payload"), h("pre", {}, JSON.stringify(d.payload, null, 2)));
   drawer.classList.add("open");
 }
+// ------------------------------------------------------------------ links compartilhados (D-44)
+async function loadShares() {
+  const r = await api("/v1/shares");
+  $("sh-badge").textContent = r.items.length || "";
+  const rows = r.items.map((x) => h("tr", {},
+    h("td", { class: "click", onclick: () => setList({ user: x.user_id }) }, x.user_id), h("td", {}, dt(x.created_at)),
+    h("td", {}, x.created_by), h("td", {}, x.last_used_at ? when(x.last_used_at) : "nunca"),
+    h("td", { class: "actions-cell write" },
+      h("button", { onclick: () => createShare(x.user_id, true) }, "Gerar novo"), " ",
+      h("button", { class: "danger", onclick: () => revokeShare(x.user_id) }, "Revogar"))));
+  $("shares").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 5, class: "empty" }, "Nenhum link ativo."))]));
+}
+async function createShare(userId, exists) {
+  if (!userId) { alert("Informe o user_id do cliente."); return; }
+  if (exists === undefined) {
+    try { exists = (await api("/v1/shares")).items.some((x) => x.user_id === userId); } catch (e) { exists = false; }
+  }
+  const q = exists ? `Gerar um link novo para o cliente ${userId}? O link atual para de funcionar na hora.`
+    : `Gerar o link só leitura do painel do cliente ${userId}?`;
+  if (!confirm(q)) return;
+  try {
+    const d = await post("/v1/shares/" + encodeURIComponent(userId));
+    showShare(d); if (currentTab === "shares") loadShares();
+  } catch (e) { alert(e.message); }
+}
+async function revokeShare(userId) {
+  if (!confirm(`Revogar o link do cliente ${userId}? Quem tiver o link perde o acesso na hora.`)) return;
+  try { await raw("/v1/shares/" + encodeURIComponent(userId), { method: "DELETE" }); loadShares(); }
+  catch (e) { alert(e.message); }
+}
+function showShare(d) {
+  const iframe = `<iframe src="${d.url}" style="width:100%;height:720px;border:0" loading="lazy" referrerpolicy="no-referrer" title="Entregas de webhooks"></iframe>`;
+  const copy = (text) => h("button", { onclick: (e) => { navigator.clipboard.writeText(text).then(() => { e.target.textContent = "copiado"; }); } }, "Copiar");
+  const drawer = $("drawer");
+  drawer.replaceChildren(
+    h("div", { class: "row" }, h("h2", { style: "margin:0;flex:1" }, "Link do cliente " + d.user_id), h("button", { onclick: () => drawer.classList.remove("open") }, "Fechar")),
+    h("p", { class: "muted" }, d.replaced ? "O link anterior deste cliente parou de funcionar. " : "",
+      "Este é o único momento em que o link completo aparece: copie e envie ao cliente (ou guarde na origem)."),
+    h("h3", {}, "Link"), h("pre", {}, d.url), h("div", { class: "row" }, copy(d.url), h("a", { href: d.url, target: "_blank", rel: "noreferrer" }, "abrir")),
+    h("h3", {}, "Iframe"), h("pre", {}, iframe), copy(iframe),
+    h("p", { class: "muted" }, "Opções na URL: ?tema=escuro|claro e ?atualizar=60 (segundos). Quem pode incorporar: MENSAGEIRO_SHARE_FRAME_ANCESTORS."));
+  drawer.classList.add("open");
+}
+$("a-share").onclick = () => { const u = $("f-user").value.trim(); if (!u) { msg("Filtre por um user_id para compartilhar o painel dele."); return; } createShare(u); };
+$("s-create").onclick = () => createShare($("s-user").value.trim());
 // ------------------------------------------------------------------ auditoria
 let upages = [null];
 async function loadAudit(reset) {
@@ -627,8 +689,9 @@ $("u-csv").onclick = () => downloadCsv("/v1/audit?format=csv&limit=5000", "audit
 // ------------------------------------------------------------------ abas e ciclo
 function showTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-  ["webhooks", "ignored", "audit"].forEach((t) => $("tab-" + t).hidden = t !== name);
+  ["webhooks", "ignored", "shares", "audit"].forEach((t) => $("tab-" + t).hidden = t !== name);
   if (name === "ignored") loadIgnored(true).catch(() => {});
+  if (name === "shares") loadShares().catch(() => {});
   if (name === "audit") loadAudit(true).catch(() => {});
   currentTab = name; saveState();
 }
@@ -644,7 +707,7 @@ async function start() {
     document.body.classList.toggle("readonly", !me.can_write); $("role").hidden = me.can_write;
   } catch (e) { if (e.message === "401") return; }
   await refresh(); await loadList(true).catch(() => {});
-  showTab(["ignored", "audit"].includes(tab) ? tab : "webhooks");
+  showTab(["ignored", "shares", "audit"].includes(tab) ? tab : "webhooks");
   if (timer) clearInterval(timer);
   timer = setInterval(() => { if ($("auto").checked) refresh(); }, 10000);
 }

@@ -103,6 +103,21 @@ await frame.locator("#recent tr td").first().waitFor();
 await sh.waitForTimeout(300);
 await sh.screenshot({ path: `${out}/compartilhado-iframe.png` });
 
+// Gerar o link pelo painel (D-48): filtro de user_id + "Compartilhar painel deste cliente…".
+await p.click('.tabs button[data-tab="webhooks"]');
+await p.evaluate(() => { document.getElementById("f-user").value = "103"; });
+p.once("dialog", (d) => d.accept());
+await p.click("#a-share");
+await p.waitForSelector("#drawer.open");
+await p.waitForTimeout(300);
+await p.screenshot({ path: `${out}/compartilhar.png` });
+await p.evaluate(() => document.getElementById("drawer").classList.remove("open"));
+await p.click('.tabs button[data-tab="shares"]');
+await p.waitForSelector("#shares tr td");
+await p.waitForTimeout(300);
+await p.locator(".tabs").scrollIntoViewIfNeeded();
+await p.screenshot({ path: `${out}/links-compartilhados.png` });
+
 await browser.close();
 if (errors.length) {
   console.error("erros no navegador:\n" + errors.join("\n"));

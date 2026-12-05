@@ -32,10 +32,12 @@ e regra de versão (`409`) nunca vão para o spool.
 **D-05. `source_version` impede regressão.**
 Maior: aceita. Igual com mesmo conteúdo: repetição. Igual com conteúdo diferente ou menor:
 `409` síncrono. No spool o conflito só aparece na consolidação e vira pedido ignorado (D-12).
+*Empate (igual com conteúdo diferente) pode ser resolvido pelo serviço: D-46.*
 
 **D-06. Pelo menos uma vez, deduplicado pelo receptor.**
 Uma chamada HTTP iniciada não pode ser desfeita, e uma queda do worker pode repetir uma entrega
 com o mesmo `webhook-id`. O receptor deduplica por `webhook-id` e ignora `source_version` menor.
+*Complementada por D-47: a mesma chave não tem dois envios em voo ao mesmo tempo.*
 
 **D-07. Sucesso só com os códigos configurados (padrão: só `200`). Redirecionamento não é
 seguido.** *Causa explícita no erro da tentativa: D-40.*
@@ -277,5 +279,62 @@ num serviço em produção, como aparecem entrega, retentativa, expiração e ig
 link compartilhado. É ligado por padrão (`TEST_DESTINATIONS`): não alcança nada fora do processo.
 Os cenários seguem a retenção normal e contam nas métricas como qualquer entrega: `erro` e
 `timeout` expiram e podem acender os alertas de expiração e de taxa de falha, como um cliente
-real (o que também testa os alertas).
+real (o que também testa os alertas). *A parte dos alertas foi substituída por D-48: o `user_id`
+de teste fica fora deles.*
 
+## Caso FlaskHub v2: versão por data, empate e ordem (issue #13)
+
+**D-46. O serviço decide o aviso mais novo: data como versão e empate resolvido.** A origem manda
+a data de atualização do pedido e não guarda versões nem envios anteriores. Duas regras:
+
+- `source_version` aceita também uma data **RFC 3339 com fuso obrigatório**, até microssegundos
+  (`2026-12-05T10:00:00.123456-03:00`), convertida para epoch em µs. Sem fuso é `422`: o mesmo
+  texto valeria instantes diferentes conforme o servidor. Inteiro e data não se misturam na mesma
+  chave (a data vira µs; um inteiro em ms ficaria "menor").
+- Política de empate: com `on_version_tie: "replace"` no PUT (ou `MENSAGEIRO_VERSION_TIE=replace`
+  para todos), **mesma versão com conteúdo diferente vira nova revisão: vence o último a chegar**,
+  registrado na auditoria (`version_tie`, ator `origem`). Vale no PUT, no lote e no spool. O
+  complemento do terminal (D-39) passa a aceitar a mesma versão sob essa política. O padrão
+  continua `reject` (`409`, D-05), para quem depende do conflito como alarme. Versão menor
+  continua `409` em qualquer política, e um estado diferente numa chave terminal continua
+  ignorado (D-10).
+
+Motivo: `updated_at` com resolução de segundo empata em transições legítimas (reserva e
+liberação; entregue e recibo em PDF). Recusar fazia o cliente perder o estado mais novo. O
+"último a chegar" não é perfeito (dois processos podem fazer os PUTs em ordem trocada), mas
+sempre entrega um estado real; a recomendação é precisão de microssegundos na origem.
+
+**D-47. Entrega ordenada por chave, ligada por padrão.** Uma revisão nova não é enviada enquanto
+a anterior da mesma chave está em voo: o PUT mantém a reserva do envio em andamento, e o
+resultado dele (que nunca marca a revisão nova como entregue, porque a comparação continua por
+`(revisão, message_id, lease_token)`) solta a reserva para a revisão mais nova sair na hora. O
+atraso máximo é o `timeout_seconds` da tentativa em voo. Se o worker cair no meio do envio, a
+reserva expira e a revisão nova sai (o único caso restante fora de ordem). `delivery.ordered:
+false` volta ao comportamento antigo por chave. Motivo: os receptores do FlaskHub aplicam o que
+chega por último; um `executando` lento chegava depois do `entregue`. Complementa D-06.
+
+## Quick wins do painel compartilhado e dos testes em produção
+
+**D-48. Painel compartilhado e `user_id` de teste em produção.**
+
+- A visão do link compartilhado fica em **cache por 5 minutos por `user_id`**
+  (`SHARE_VIEW_CACHE_SECONDS`) e a página atualiza a cada 60 s por padrão. Revogar e substituir
+  continuam valendo na hora: o token é conferido no banco a cada requisição.
+- `/share/*` tem **limite por IP em memória** (`SHARE_RATE_LIMIT_PER_MINUTE`, padrão 120): `429`
+  com `Retry-After`. Por processo; atrás de proxy, vale o IP repassado pelo proxy.
+- O "último retorno" da visão compartilhada e dos alertas **mascara URLs**: sem query
+  (`?***`) e sem usuário/senha. Complementa D-44 (sem URL completa).
+- O painel interno gera, troca e revoga os links: botão **Compartilhar painel deste cliente…**
+  (com filtro de `user_id`) e aba **Links compartilhados**.
+- O `user_id` de teste (`TEST_USER_ID`) **fica fora dos alertas** de expiração, perto de expirar,
+  taxa de falha, destino falhando e por cliente (`ALERTS_IGNORE_TEST_USER`, padrão ligado), e tem
+  **retenção curta** (`TEST_RETENTION_SECONDS`, 1 dia): o que terminou é apagado de vez. Substitui
+  a parte de alertas de D-45: os cenários `erro` e `timeout` acendiam alertas reais.
+- **Canário** opcional (`TEST_CANARY_INTERVAL`, desligado): a manutenção cria um `test://ok` a cada
+  N segundos sob o `user_id` de teste; o alerta crítico `canary` acende se ele não for entregue em
+  `TEST_CANARY_MAX_SECONDS`. Mede o caminho inteiro (reserva, envio, gravação) sem rede.
+- **Alerta por cliente** (`client_failing:<user_id>`): `ALERT_CLIENT_FAILING_MIN` (5) ou mais
+  entregas do mesmo `user_id` falhando há mais de `ALERT_CLIENT_FAILING_SECONDS` (30 min), com o
+  caminho do relatório de falhas, que traz o texto pronto para o cliente (D-33).
+- `mensageiro backup <arquivo>`: cópia online do SQLite (API de backup), `integrity_check` na
+  cópia e lembrete de guardar `MENSAGEIRO_ENCRYPTION_KEYS` à parte. No PostgreSQL, `pg_dump`.

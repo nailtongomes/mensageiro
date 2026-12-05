@@ -8,17 +8,23 @@ from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from sqlalchemy import case, delete, func, insert, select, update
+from sqlalchemy import case, delete, func, insert, or_, select, update
 
 from . import __version__
+from .hashing import canary_key, mask_urls
 from .repository import EXPIRED, PENDING, Filters
-from .schema import alert_state, webhooks
+from .schema import alert_state, attempts, webhooks
 from .stats import Stats
 
 if TYPE_CHECKING:
     from .spool import Spool
 
 log = logging.getLogger(__name__)
+
+
+def not_user(user_id: str) -> Any:
+    return or_(webhooks.c.user_id.is_(None), webhooks.c.user_id != user_id)
+
 
 SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
 
@@ -51,7 +57,15 @@ class Alerts:
         now = self.clock.now_ms()
         summary = summary or self.stats.summary(window_seconds=s.alert_failure_window_seconds)
         pending = summary["pending"]
+        window = summary["window"]
         alerts: list[Alert] = []
+        # O user_id de teste (D-45) expira e falha de propósito: fora das contas dos alertas.
+        excluded = self.excluded_user()
+        test = self._test_counts(excluded, now) if excluded else {}
+        expiring_soon = pending["expiring_soon"] - test.get("expiring_soon", 0)
+        window_attempts = window["attempts"] - test.get("attempts", 0)
+        window_failed = window["attempts_failed"] - test.get("failed", 0)
+        rate = window_failed / window_attempts if window_attempts > 0 else None
 
         alive = [w for w in summary["workers"] if w["alive"]]
         if not alive:
@@ -108,20 +122,20 @@ class Alerts:
                 )
             )
 
-        if pending["expiring_soon"] > 0:
+        if expiring_soon > 0:
             alerts.append(
                 Alert(
                     "expiring_soon",
                     "warning",
                     "Webhooks perto de expirar",
-                    f"{pending['expiring_soon']} webhooks expiram nas próximas "
+                    f"{expiring_soon} webhooks expiram nas próximas "
                     f"{s.alert_expiring_within_seconds // 3600}h sem confirmação.",
-                    value=pending["expiring_soon"],
+                    value=expiring_soon,
                     threshold=0,
                 )
             )
 
-        expired_recent = self._count_expired_since(now - 86_400_000)
+        expired_recent = self._count_expired_since(now - 86_400_000, excluded)
         if expired_recent:
             alerts.append(
                 Alert(
@@ -135,11 +149,9 @@ class Alerts:
                 )
             )
 
-        window = summary["window"]
-        rate = window["failure_rate"]
         if (
             rate is not None
-            and window["attempts"] >= s.alert_failure_rate_min_attempts
+            and window_attempts >= s.alert_failure_rate_min_attempts
             and rate > s.alert_failure_rate
         ):
             alerts.append(
@@ -147,7 +159,7 @@ class Alerts:
                     "failure_rate",
                     "warning",
                     "Taxa de falha alta",
-                    f"{rate:.0%} das {window['attempts']} tentativas falharam nos últimos "
+                    f"{rate:.0%} das {window_attempts} tentativas falharam nos últimos "
                     f"{s.alert_failure_window_seconds // 60} min.",
                     value=round(rate, 3),
                     threshold=s.alert_failure_rate,
@@ -155,7 +167,11 @@ class Alerts:
             )
 
         groups = self.stats.groups(
-            "host", Filters(status=[PENDING]), limit=20, sort="failing", only_problems=True
+            "host",
+            Filters(status=[PENDING], exclude_user_id=excluded),
+            limit=20,
+            sort="failing",
+            only_problems=True,
         )
         for g in groups["items"]:
             if g["max_attempts"] < s.alert_destination_min_attempts:
@@ -172,6 +188,9 @@ class Alerts:
                     labels={"host": str(g["group"])},
                 )
             )
+
+        alerts += self.client_alerts(now, excluded)
+        alerts += self.canary_alerts(now)
 
         size = summary.get("db_size_bytes")
         if size is not None and size > s.alert_db_size_bytes:
@@ -267,16 +286,135 @@ class Alerts:
                 ).scalar_one()
             )
 
-    def _count_expired_since(self, since: int) -> int:
+    def _count_expired_since(self, since: int, excluded: str | None = None) -> int:
+        conds = [webhooks.c.finished_at >= since]
+        if excluded:
+            conds.append(not_user(excluded))
         with self.db.read() as conn:
             return int(
                 conn.execute(
-                    select(func.sum(case((webhooks.c.status == EXPIRED, 1), else_=0))).where(
-                        webhooks.c.finished_at >= since
-                    )
+                    select(func.sum(case((webhooks.c.status == EXPIRED, 1), else_=0))).where(*conds)
                 ).scalar()
                 or 0
             )
+
+    def excluded_user(self) -> str | None:
+        s = self.settings
+        return s.test_user_id if s.alerts_ignore_test_user and s.test_user_id else None
+
+    def _test_counts(self, user_id: str, now: int) -> dict[str, int]:
+        """O que o user_id de teste soma ao resumo geral (para descontar nos alertas)."""
+        s = self.settings
+        mine = webhooks.c.user_id == user_id
+        window_start = now - s.alert_failure_window_seconds * 1000
+        with self.db.read() as conn:
+            expiring = conn.execute(
+                select(func.count()).where(
+                    mine,
+                    webhooks.c.status == PENDING,
+                    webhooks.c.expires_at <= now + s.alert_expiring_within_seconds * 1000,
+                )
+            ).scalar_one()
+            a = (
+                conn.execute(
+                    select(func.count().label("total"), func.sum(attempts.c.success).label("ok"))
+                    .select_from(attempts.join(webhooks, attempts.c.webhook_id == webhooks.c.id))
+                    .where(mine, attempts.c.started_at >= window_start)
+                )
+                .mappings()
+                .one()
+            )
+        total = int(a["total"] or 0)
+        return {
+            "expiring_soon": int(expiring),
+            "attempts": total,
+            "failed": total - int(a["ok"] or 0),
+        }
+
+    def client_alerts(self, now: int, excluded: str | None) -> list[Alert]:
+        """Por cliente: N ou mais entregas do mesmo ``user_id`` falhando há mais de X minutos."""
+        s = self.settings
+        limit = now - s.alert_client_failing_seconds * 1000
+        conds = [
+            webhooks.c.status == PENDING,
+            webhooks.c.attempts > 0,
+            webhooks.c.revision_created_at <= limit,
+            webhooks.c.user_id.is_not(None),
+        ]
+        if excluded:
+            conds.append(webhooks.c.user_id != excluded)
+        with self.db.read() as conn:
+            rows = conn.execute(
+                select(
+                    webhooks.c.user_id,
+                    func.count().label("n"),
+                    func.min(webhooks.c.revision_created_at).label("oldest"),
+                    func.max(webhooks.c.last_error).label("error"),
+                    func.max(webhooks.c.url_host).label("host"),
+                )
+                .where(*conds)
+                .group_by(webhooks.c.user_id)
+                .having(func.count() >= s.alert_client_failing_min)
+                .order_by(func.count().desc())
+                .limit(20)
+            ).all()
+        minutes = s.alert_client_failing_seconds // 60
+        out = []
+        for user_id, n, oldest, error, host in rows:
+            hours = (now - oldest) / 3_600_000
+            out.append(
+                Alert(
+                    f"client_failing:{user_id}",
+                    "warning",
+                    f"Cliente {user_id} com entregas falhando",
+                    f"Cliente {user_id} com {n} entregas falhando há mais de {minutes} min "
+                    f"(a mais antiga há {hours:.1f} h; destino {host}). Último erro: "
+                    f"{mask_urls(error or '')[:200] or '—'}. Texto pronto para o cliente: "
+                    f"GET /v1/reports/failures?user_id={user_id}",
+                    value=int(n),
+                    threshold=s.alert_client_failing_min,
+                    labels={"user_id": str(user_id)},
+                )
+            )
+        return out
+
+    def canary_alerts(self, now: int) -> list[Alert]:
+        """Canário (TEST_CANARY_INTERVAL): o último test://ok tem de ser entregue a tempo."""
+        s = self.settings
+        if not (s.test_canary_interval and s.test_destinations):
+            return []
+        with self.db.read() as conn:
+            row = (
+                conn.execute(
+                    select(
+                        webhooks.c.status,
+                        webhooks.c.revision_created_at,
+                        webhooks.c.finished_at,
+                    ).where(webhooks.c.key == canary_key(s.test_user_id))
+                )
+                .mappings()
+                .first()
+            )
+        if row is None:
+            return []
+        limit = s.test_canary_max_seconds * 1000
+        took = (row["finished_at"] or now) - row["revision_created_at"]
+        if row["status"] == "delivered" and took <= limit:
+            return []
+        if row["status"] == PENDING and took <= limit:
+            return []
+        return [
+            Alert(
+                "canary",
+                "critical",
+                "Canário não entregue",
+                f"O canário (test://ok, sem rede) não foi entregue em {s.test_canary_max_seconds}s "
+                f"(situação: {row['status']}, {took / 1000:.0f}s). O worker está parado, "
+                "travado ou muito atrasado.",
+                value=round(took / 1000, 1),
+                threshold=s.test_canary_max_seconds,
+            )
+        ]
 
     def _attach_since(self, alerts: list[Alert]) -> None:
         if not alerts:

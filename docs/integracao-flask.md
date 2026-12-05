@@ -1,6 +1,7 @@
 # Integração: app Flask (caso FlaskHub)
 
-> Caso de uso principal ([issue #10](https://github.com/nailtongomes/mensageiro/issues/10)): o
+> Caso de uso principal ([issue #10](https://github.com/nailtongomes/mensageiro/issues/10) e
+> [issue #13](https://github.com/nailtongomes/mensageiro/issues/13)): o
 > FlaskHub (Flask 3 + SQLAlchemy 2 + MySQL, 8 webworkers) avisa o cliente sempre que uma
 > petição (`Order`) muda de estado. Ele **só registra o último estado** no mensageiro e não
 > espera retorno; entrega, retentativas por 7 dias, assinatura e observabilidade ficam aqui. O
@@ -12,21 +13,25 @@ Código de referência, testado contra a API real em todo PR
 ## Fluxo
 
 ```text
-Rota do FlaskHub muda Order.task_status
-  └─ mesma transação: status_version = status_version + 1
+Rota do FlaskHub muda Order.task_status (onupdate: updated_at muda junto)
   └─ COMMIT no MySQL
   └─ se client_prefs.webhook_url existir, depois do commit:
        PUT /v1/webhooks/{user_id}:{order_id}   (conexão 1 s, total 3 s, nunca levanta exceção)
+         source_version = updated_at como data RFC 3339, on_version_tie = "replace"
          ├─ 200/201/202, ou 200 com ignored=true          → fim
          ├─ 409 com current_source_version > a nossa      → fim (o mensageiro já tem algo mais novo)
-         ├─ 409 com a mesma versão                         → bug no FlaskHub: log + alerta
+         ├─ 409 com a mesma versão (mensageiro sem D-46)   → outbox (não descarta o aviso)
+         ├─ 413, ou 400 "payload maior que o limite"       → repete sem o pedido serializado + alerta
          ├─ 400/422                                        → URL ou corpo inválido: log + alerta
-         └─ timeout, rede, 401/403, 413, 429, 5xx          → outbox (TempData)
+         └─ timeout, rede, 401/403, 429, 5xx               → outbox (TempData)
 
 Job do FlaskHub (a cada minuto)
   └─ lê TempData(category='mensageiro-outbox') e repete o PUT com o mesmo corpo
   └─ apaga com 2xx ou 409 de versão maior; para no 503 (Retry-After)
 ```
+
+O FlaskHub **não guarda versões nem envios anteriores**: manda a data de atualização do pedido e
+o mensageiro decide qual aviso é o mais novo, resolve empates e entrega em ordem.
 
 O worker RPA não envia nada (`DISABLE_SEND_WEBHOOK=true`). Quem publica é sempre o backend,
 **depois do commit**: nunca se avisa um estado que não existe.
@@ -42,7 +47,8 @@ Authorization: Bearer <token de escrita do FlaskHub>
 {
   "url": "<Order.client_prefs.webhook_url>",
   "user_id": "42",
-  "source_version": 7,
+  "source_version": "2026-12-05T10:00:00.000000-03:00",
+  "on_version_tie": "replace",
   "terminal": false,
   "event": "order.pendente",
   "labels": {"court": "TJRN-1G-PJE"},
@@ -55,7 +61,8 @@ Authorization: Bearer <token de escrita do FlaskHub>
     "data": {
       "id": 123, "integration_id": "abc", "task_status": "pendente",
       "court_acronym": "TJRN-1G-PJE", "cnj_number": "0801513-93.2022.8.20.5133",
-      "signer_adv_cpf": "000.000.000-00", "img_url": "", "status_version": 7
+      "signer_adv_cpf": "000.000.000-00", "img_url": "",
+      "updated_at": "2026-12-05T10:00:00.000000-03:00"
     }
   }
 }
@@ -64,29 +71,65 @@ Authorization: Bearer <token de escrita do FlaskHub>
 | Item | Regra |
 |---|---|
 | Chave | `{user_id}:{order_id}`, uma por pedido ([D-02](decisoes.md)). Só o último estado importa ([D-01](decisoes.md)). |
-| `source_version` | `orders.status_version BIGINT NOT NULL DEFAULT 0`, com `+1` na mesma transação de **toda** mudança de `task_status`, inclusive no `UPDATE` em massa (`SET status_version = status_version + 1`). No MySQL 8: `ADD COLUMN ... ALGORITHM=INSTANT`. |
+| `source_version` | `orders.updated_at` como data RFC 3339 **com fuso** (o `updated_at` do FlaskHub é hora local sem fuso: `-03:00`), até microssegundos. O mensageiro converte para epoch em µs ([D-46](decisoes.md)). Alternativa sem data: um inteiro crescente (`status_version`). Não misture os dois na mesma chave. |
+| `on_version_tie` | `"replace"`: mesma data com conteúdo diferente vira nova revisão (vence o último a chegar), auditada como `version_tie` ([D-46](decisoes.md)). O operador pode ligar para todos com `MENSAGEIRO_VERSION_TIE=replace`. |
 | `terminal` | `true` **só** em `entregue` e `cancelado`. `falhou` não é terminal: `/orders/requeue-failed` restaura o pedido e o cliente recebe o aviso novo. |
 | `event` | `order.{task_status}` |
-| `payload` | Formato legado (compatível com os clientes atuais) + `data.status_version`. |
+| `payload` | Formato legado (compatível com os clientes atuais) + `data.updated_at` (ou `data.status_version`). No `entregue`, `data.order` com o `Order.serialize()`. |
 | Sucesso | `[200, 201, 202, 204]`: com só `200`, um cliente que responde `204` receberia retentativas por 7 dias. |
-| `sensitive_paths` | `verify_code` e CPF ficam cifrados no mensageiro e aparecem como `***` no painel, na API, no CSV e para tokens só de leitura; o cliente recebe o valor real ([D-36](decisoes.md)). |
+| `sensitive_paths` | `verify_code`, CPF e, no `entregue`, a subárvore `data.order` inteira ficam cifrados no mensageiro e aparecem como `***` no painel, na API, no CSV e para tokens só de leitura; o cliente recebe o valor real ([D-36](decisoes.md)). |
+| Entrega | Ordenada por chave, padrão do mensageiro ([D-47](decisoes.md)): nunca dois estados do mesmo pedido em voo ao mesmo tempo. |
 
-### Payload como função pura do estado persistido
+### Versão por data e empate
 
-A mesma `status_version` precisa gerar sempre o mesmo corpo: o PUT imediato, o outbox e uma
-reconciliação repetem o PUT, e o mensageiro responde "repetição sem efeito". Se o conteúdo
-variar na mesma versão, a resposta é `409` (e é bug):
+Com a versão vinda de `updated_at`, qualquer mudança no pedido muda a versão. A regra de
+determinismo fica assim: **o corpo é uma função do pedido persistido naquela data**. O PUT
+imediato, o outbox e uma reconciliação repetem o mesmo corpo para a mesma data, e o mensageiro
+responde "repetição sem efeito":
 
 - `message` sai de `task_status` e `last_result_msg`, nunca de quem chamou;
 - `img_url` sai de `img_confirm_url` (entregue) ou `img_error_url`;
-- nada que mude sem subir `status_version` (ex.: `updated_at`).
+- o `updated_at` dentro do serializado acompanha a versão e não gera conflito.
 
-### Recibo em PDF depois de `entregue`
+`updated_at` sem fração de segundo (`DATETIME` no MySQL) empata quando duas mudanças caem no
+mesmo segundo (reserva e liberação sem execução; volta à fila e nova reserva; `entregue` e o
+recibo em PDF). Com `on_version_tie: "replace"` o mensageiro aceita o segundo PUT como nova
+revisão: **vence o último a chegar**. Não é perfeito: dois webworkers que gravam no mesmo segundo
+podem fazer os PUTs em ordem trocada. Mesmo assim, o cliente recebe sempre um estado real, em vez
+de o estado mais novo ser recusado. Para reduzir empates, use precisão de microssegundos na origem
+(`DATETIME(6)` em `updated_at` ou uma coluna `status_changed_at`): o mensageiro já aceita.
 
-O pedido fica `entregue` (terminal) e minutos depois chega o recibo
-(`/orders/success-proof`). Suba `status_version` também nessa rota e publique de novo com
-`terminal: true` e o mesmo `event` (`order.entregue`): é um **complemento do estado final** e é
-aceito como nova revisão ([D-39](decisoes.md)). Um `executando` atrasado continua ignorado.
+Sem `on_version_tie` (e com `MENSAGEIRO_VERSION_TIE=reject`, o padrão), o empate continua `409`
+([D-05](decisoes.md)): o cliente de referência guarda no outbox, não descarta.
+
+### Estados finais e o pedido serializado
+
+`entregue` e `cancelado` fecham a chave ([D-10](decisoes.md)). O pedido encerrado nunca reabre
+na origem: um pedido novo é uma **chave nova** (e pode ter outro `webhook_url`). Um `executando`
+atrasado depois do `entregue`, mesmo no mesmo segundo, vira ignorado (painel › Ignorados).
+
+O recibo em PDF (`/orders/success-proof`) chega depois do `entregue`, às vezes no mesmo segundo.
+Publique de novo com `terminal: true` e o mesmo `event` (`order.entregue`): é um **complemento
+do estado final** ([D-39](decisoes.md)); com data maior, ou com a mesma data e
+`on_version_tie: "replace"` ([D-46](decisoes.md)), vira nova revisão.
+
+O `entregue` leva `Order.serialize()` em `data.order`. Ele carrega `access_files_token`,
+`client_prefs.webhook_verify_code`, `signer_adv_cpf`, `signer_adv_info`, `signer_adv_clients`
+(CPFs), `lawsuit_info` e `results`: proteja a **subárvore inteira** com `"data.order"` em
+`sensitive_paths` (o valor mascarado pode ser objeto ou lista). Proteger campo por campo quebra
+quando o serializado ganha campos. O tamanho típico (~3 KB) fica longe do limite de 1 MiB
+(`MAX_PAYLOAD_BYTES`); se um pedido com muitos anexos passar do limite, o mensageiro responde
+`413` (corpo HTTP) ou `400` ("payload maior que o limite configurado"), e o cliente de referência
+reenvia o mesmo aviso **sem** `data.order` e alerta. Repetir o mesmo corpo não adiantaria.
+
+### Entrega ordenada
+
+Com o destino lento, um `executando` ainda em voo podia chegar depois do `entregue` enviado em
+paralelo, e os clientes atuais aplicam o que chega por último. Agora o mensageiro **não envia a
+revisão nova da mesma chave enquanto a anterior está em voo** ([D-47](decisoes.md)): quando a
+tentativa termina (sucesso, falha ou timeout), sai só a revisão mais nova. O atraso máximo é o
+`timeout_seconds` da tentativa em voo. O único caso restante fora de ordem é a queda do worker no
+meio de um envio (a reserva expira e a revisão nova sai).
 
 ## Estados reversíveis
 
@@ -99,9 +142,10 @@ aceito como nova revisão ([D-39](decisoes.md)). Um `executando` atrasado contin
 | → `entregue`, → `cancelado` | PUT com `terminal: true`; reenvios atrasados viram ignorados (painel › Ignorados) |
 
 Antes da primeira entrega, estados intermediários são descartados: se `executando` ainda estava
-pendente quando chegou `entregue`, só `entregue` é enviado. Um aviso em trânsito pode chegar
-depois de um mais novo ([D-06](decisoes.md)): por isso `data.status_version` no payload, para o
-cliente ignorar versões menores sem ler cabeçalhos.
+pendente quando chegou `entregue`, só `entregue` é enviado. Com a entrega ordenada
+([D-47](decisoes.md)), um aviso em voo termina antes de o mais novo sair. `data.updated_at` no
+payload continua útil para o cliente que quiser ignorar avisos antigos sem ler cabeçalhos (queda
+do worker no meio de um envio).
 
 ## Transições em massa: `UPDATE` e lote
 
@@ -112,9 +156,7 @@ restaurar falhas (até 100) mudam muitos pedidos de uma vez. Use a rota de lote
 ```python
 ids = [...]  # pedidos afetados pelo UPDATE em massa
 db.session.execute(
-    update(Order)
-    .where(Order.id.in_(ids))
-    .values(task_status="pausado", status_version=Order.status_version + 1)
+    update(Order).where(Order.id.in_(ids)).values(task_status="pausado", updated_at=brazil_date())
 )
 db.session.commit()
 orders = db.session.scalars(select(Order).where(Order.id.in_(ids))).all()
@@ -136,7 +178,8 @@ O outbox guarda **a chamada ao mensageiro**, não ao cliente:
 - `data = {"key", "source_version", "body": <corpo completo do PUT>, "attempts", "last_error"}`;
 - o job repete o PUT com `Authorization: Bearer`, respeita o `Retry-After` do `503` e apaga o
   registro com `2xx` ou `409` de versão maior. Reenviar um registro velho não regride nada: a
-  decisão é pela `source_version`.
+  decisão é pela `source_version`. Para comparar datas no outbox use `version_number(...)` do
+  exemplo (a data vira epoch em µs, como no mensageiro).
 
 `drain_outbox(...)` no exemplo implementa isso.
 
@@ -177,11 +220,28 @@ Duas formas de fechar:
 - **User-Agent**: `MENSAGEIRO_USER_AGENT=Worker-Pet-N3/v1.0` manda exatamente esse valor
   ([D-38](decisoes.md)).
 - **IP de origem** passa a ser o do servidor do mensageiro: avise clientes com lista de IPs.
-- **Pelo menos uma vez**: os clientes atuais não deduplicam por `webhook-id`;
-  `data.status_version` permite ignorar versões antigas.
+- **Pelo menos uma vez**: os clientes atuais não deduplicam por `webhook-id`; a entrega
+  ordenada evita estados fora de ordem, e `data.updated_at` permite ignorar versões antigas.
 - **Assinatura**: os envios saem assinados (Standard Webhooks) além do `verify_code` no corpo.
   Para migrar os clientes para a assinatura, guarde um `whsec_` por cliente no FlaskHub e mande
   em todo PUT (`secret`) ([D-41](decisoes.md)).
+
+## Painel do cliente no FlaskHub
+
+Cada cliente pode acompanhar as próprias entregas num link só leitura ([D-44](decisoes.md)).
+Gere **uma vez** por cliente e guarde a URL (gerar de novo substitui o link anterior):
+
+```python
+url = client.share_link(order["user_id"])           # POST /v1/shares/{user_id}
+user.client_prefs["mensageiro_share_url"] = url      # guarde no FlaskHub
+snippet = iframe_html(url)                           # <iframe src="...?tema=claro" ...>
+```
+
+Mostre o `snippet` na tela de integrações do cliente. Ajuste `MENSAGEIRO_SHARE_FRAME_ANCESTORS`
+para o domínio do painel do FlaskHub (ex.: `https://app.flaskhub.com.br`). A visão fica em cache
+por 5 minutos por cliente e tem limite de requisições por IP ([D-48](decisoes.md)). No painel do
+mensageiro, filtre pelo `user_id` e use **Compartilhar painel deste cliente…**, ou a aba
+**Links compartilhados**, para gerar, trocar e revogar.
 
 ## Do lado de quem recebe
 

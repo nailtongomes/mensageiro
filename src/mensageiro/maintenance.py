@@ -17,7 +17,8 @@ from sqlalchemy import and_, delete, insert, or_, select, text, update
 
 from . import __version__
 from .db import MAINTENANCE_LOCK_ID
-from .repository import CANCELLED, DELIVERED, EXPIRED, PENDING, Repository
+from .hashing import canary_key
+from .repository import CANCELLED, DELIVERED, EXPIRED, PENDING, PutRequest, Repository
 from .schema import attempts, audit_log, ignored, labels, revisions, webhooks, workers
 
 log = logging.getLogger(__name__)
@@ -88,6 +89,7 @@ class Maintenance:
             if not is_leader:
                 return {"skipped": True}
             result: dict[str, Any] = {"expired": self.expire_due()}
+            result["canary"] = self.canary()
             result.update(self.prune())
             if self.db.is_sqlite:
                 result["sqlite"] = self.sqlite_maintenance()
@@ -136,6 +138,32 @@ class Maintenance:
 
     def _max_batches(self) -> int:
         return 20
+
+    def canary(self) -> bool:
+        """Canário (TEST_CANARY_INTERVAL): um ``test://ok`` novo a cada N segundos, na mesma chave
+        do user_id de teste. O alerta ``canary`` acende se ele não for entregue a tempo."""
+        s = self.settings
+        if not (s.test_canary_interval and s.test_destinations):
+            return False
+        key = canary_key(s.test_user_id)
+        now = self.clock.now_ms()
+        with self.db.read() as conn:
+            last = conn.execute(
+                select(webhooks.c.revision_created_at).where(webhooks.c.key == key)
+            ).scalar()
+        if last is not None and now - last < s.test_canary_interval * 1000:
+            return False
+        self.repo.put(
+            PutRequest(
+                key=key,
+                url="test://ok",
+                payload={"teste": True, "cenario": "canario", "em": now},
+                user_id=s.test_user_id,
+                event="teste.canario",
+                labels={"origem": "teste"},
+            )
+        )
+        return True
 
     def prune(self) -> dict[str, int]:
         s = self.settings
@@ -238,12 +266,55 @@ class Maintenance:
             audit_log, audit_log.c.id, audit_log.c.at, now - s.audit_retention_seconds * 1000
         )
 
-        # 5) Workers que sumiram há mais de um dia.
+        # 5) user_id de teste (D-45): retenção curta, apaga de vez o que já terminou.
+        counts["test_deleted"] = self._prune_test_user(now - s.test_retention_seconds * 1000)
+
+        # 6) Workers que sumiram há mais de um dia.
         with self.db.write() as conn:
             counts["workers_deleted"] = conn.execute(
                 delete(workers).where(workers.c.heartbeat_at < now - 86_400_000)
             ).rowcount
         return counts
+
+    def _prune_test_user(self, cutoff: int) -> int:
+        user_id = self.settings.test_user_id
+        if not user_id:
+            return 0
+        total = 0
+        batch = self.settings.prune_batch
+        for _ in range(self._max_batches()):
+            with self.db.write() as conn:
+                ids = (
+                    conn.execute(
+                        select(webhooks.c.id)
+                        .where(
+                            webhooks.c.user_id == user_id,
+                            webhooks.c.status.in_(TERMINAL),
+                            webhooks.c.finished_at < cutoff,
+                        )
+                        .limit(batch)
+                        .with_for_update(skip_locked=True)
+                    )
+                    .scalars()
+                    .all()
+                )
+                if ids:
+                    for table in (attempts, labels, revisions):
+                        conn.execute(delete(table).where(table.c.webhook_id.in_(ids)))
+                    conn.execute(
+                        delete(webhooks).where(
+                            webhooks.c.id.in_(ids), webhooks.c.status.in_(TERMINAL)
+                        )
+                    )
+                conn.execute(
+                    delete(ignored).where(
+                        ignored.c.user_id == user_id, ignored.c.last_seen_at < cutoff
+                    )
+                )
+            total += len(ids)
+            if len(ids) < batch:
+                break
+        return total
 
     def _delete_older(self, table: Any, id_col: Any, time_col: Any, cutoff: int) -> int:
         total = 0

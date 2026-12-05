@@ -92,6 +92,14 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `SHARE_FRAME_ANCESTORS` | `*` | Origens que podem pôr o painel compartilhado em iframe ([D-44](decisoes.md)) |
 | `TEST_DESTINATIONS` | `true` | Destinos `test://` e `POST /v1/test-run` ([D-45](decisoes.md)) |
 | `TEST_USER_ID` | `teste-mensageiro` | `user_id` dos cenários de teste |
+| `ALERTS_IGNORE_TEST_USER` | `true` | O `user_id` de teste fica fora dos alertas ([D-48](decisoes.md)) |
+| `TEST_RETENTION_SECONDS` | `86400` | Retenção curta do `user_id` de teste: o que terminou é apagado |
+| `TEST_CANARY_INTERVAL` | `0` (desligado) | Canário: um `test://ok` a cada N segundos; use ≥ `MAINTENANCE_INTERVAL` |
+| `TEST_CANARY_MAX_SECONDS` | `120` | Alerta `canary` se o canário não for entregue nesse tempo |
+| `SHARE_VIEW_CACHE_SECONDS` | `300` | Cache da visão do link compartilhado por `user_id` |
+| `SHARE_RATE_LIMIT_PER_MINUTE` | `120` | Requisições por IP e minuto em `/share/*` (`0` desliga) |
+| `VERSION_TIE` | `reject` | Mesma `source_version` com conteúdo diferente: `reject` (`409`) ou `replace` (vence o último, [D-46](decisoes.md)) |
+| `ALERT_CLIENT_FAILING_MIN` / `_SECONDS` | `5` / `1800` | Alerta por cliente: N entregas falhando há mais de X segundos |
 | `USER_AGENT` | `mensageiro` | Sem `/`, recebe `/<versão>`; com `/`, vai exato (ex.: `Worker-Pet-N3/v1.0`) |
 
 Política de entrega, retenção e alertas: ver as seções abaixo e
@@ -224,8 +232,12 @@ necessário em casos extremos; rode com o serviço parado.
 
 ## Backup
 
-- **SQLite:** com o serviço rodando, use `sqlite3 /data/mensageiro.db ".backup /backup/m.db"` (ou
-  Litestream). Copiar o arquivo enquanto ele está aberto pode gerar uma cópia inconsistente.
+- **SQLite:** com o serviço rodando, `mensageiro backup /backup/mensageiro-$(date +%F).db` faz a
+  cópia online (API de backup do SQLite), roda `PRAGMA integrity_check` na cópia e só então a
+  coloca no nome final. Dentro do contêiner:
+  `docker compose exec mensageiro mensageiro backup /data/backup/m.db`. Litestream também serve.
+  Copiar o arquivo enquanto ele está aberto pode gerar uma cópia inconsistente. Pedidos ainda no
+  spool local (`GET /v1/spool`) não entram no backup.
 - **PostgreSQL:** `pg_dump` ou o backup do seu provedor.
 - **Guarde `MENSAGEIRO_ENCRYPTION_KEYS`** (ou `/data/encryption.key`) separado do backup. Sem ela,
   os secrets não podem ser decifrados.
@@ -253,7 +265,8 @@ A lista de alertas e os limiares estão em [observabilidade.md](observabilidade.
 2. Se houver alerta `destination_failing:<host>`, o destino está fora. Quando voltar, use
    `POST /v1/bulk/retry?host=<host>` para não esperar o backoff.
 3. `expired_recently` significa notificações que não chegaram em 7 dias. Avalie e use `/retry`
-   se ainda fizer sentido.
+   se ainda fizer sentido. `client_failing:<user_id>` aponta um cliente com várias entregas
+   falhando: o relatório de falhas dele traz o texto pronto para avisar.
 4. Aba **Ignorados** com itens "aguardando": reenvios que chegaram depois de um estado
    terminal (ou conflitos do spool). Libere os falsos positivos e descarte o resto.
 5. Um cliente desativou a integração ou trocou de URL: filtre por `user_id` ou prefixo de URL e

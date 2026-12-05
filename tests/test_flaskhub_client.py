@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +68,9 @@ class Outbox:
     def save(self, key: str, body: dict[str, Any], error: str) -> None:
         # unique_key = 'mensageiro:{user_id}:{order_id}': uma linha por pedido, a mais nova vence.
         current = self.entries.get(key)
-        if current is None or body["source_version"] >= current.body["source_version"]:
+        if current is None or fh.version_number(body["source_version"]) >= fh.version_number(
+            current.body["source_version"]
+        ):
             self.entries[key] = fh.OutboxEntry(key, body, last_error=error)
 
     def alert(self, decision: Any) -> None:
@@ -227,14 +230,14 @@ def test_flaskhub_bugs_are_alerted_not_retried(client, outbox):
     hub = flaskhub(client, outbox)
     hub.publish(make_order(status="executando", version=5))
 
-    # Mudou o conteúdo sem subir status_version: 409 com a mesma versão → alerta.
-    bug = hub.publish(make_order(status="suporte", version=5))
-    assert bug.action is fh.Action.ALERT and bug.status_code == 409
+    # Mesma versão com outro conteúdo: o mensageiro resolve o empate (D-46), sem 409.
+    tie = hub.publish(make_order(status="suporte", version=5))
+    assert tie.action is fh.Action.DONE and tie.status_code == 200
 
     # URL inválida para o mensageiro (esquema não permitido) → 400 → alerta, sem outbox.
     bad = hub.publish(make_order(order_id=2, client_prefs={"webhook_url": "ftp://x/y"}))
     assert bad.action is fh.Action.ALERT and bad.status_code == 400
-    assert outbox.entries == {} and len(outbox.alerts) == 2
+    assert outbox.entries == {} and len(outbox.alerts) == 1
 
     # Token sem permissão de escrita: temporário do ponto de vista do FlaskHub (outbox).
     ro = httpx.Client(transport=client._transport, base_url=str(client.base_url))
@@ -264,3 +267,78 @@ def test_publish_many_with_mensageiro_down_fills_outbox(outbox):
     decisions = hub.publish_many([make_order(order_id=i) for i in range(10)])
     assert {d.action for d in decisions} == {fh.Action.OUTBOX}
     assert len(outbox.entries) == 10
+
+
+# ---------------------------------------------------------------- issue #13: versão por data
+def test_date_version_ties_and_terminal_complement(client, services, repo, outbox):
+    hub = flaskhub(client, outbox)
+    at = datetime(2026, 12, 5, 10, 0, 0)  # updated_at do MySQL: sem fração nem fuso
+    order = make_order(status="executando", updated_at=at)
+    del order["status_version"]
+    assert hub.publish(order).status_code == 201
+    got = repo.get("42:123")
+    assert got["source_version"] == fh.version_number("2026-12-05T10:00:00-03:00")
+    assert got["payload"]["data"]["updated_at"] == "2026-12-05T10:00:00.000000-03:00"
+
+    # Liberado sem execução no mesmo segundo: vence o último a chegar, sem 409.
+    assert hub.publish({**order, "task_status": "pendente"}).status_code == 200
+    assert repo.get("42:123")["payload"]["data"]["task_status"] == "pendente"
+
+    serialized = {"id": 123, "access_files_token": "segredo", "signer_adv_clients": ["111"]}
+    done = {**order, "task_status": "entregue", "updated_at": at + timedelta(seconds=1)}
+    assert hub.publish({**done, "serialized": serialized}).status_code == 200
+    # Recibo em PDF no mesmo segundo do entregue: complemento do terminal (D-39 + D-46).
+    with_pdf = {**done, "serialized": {**serialized, "pdf": "recibo.pdf"}}
+    assert hub.publish(with_pdf).status_code == 200
+    got = repo.get("42:123")
+    assert got["terminal"] and got["revision"] == 4
+    assert got["payload"]["data"]["order"] == "***"  # subárvore inteira protegida
+
+    # Estado antigo depois do entregue (mesmo segundo): ignorado, nada no outbox.
+    late = hub.publish({**done, "task_status": "executando"})
+    assert late.action is fh.Action.DONE and outbox.entries == {}
+
+    rx = Receiver()
+    run_worker(services, rx, lambda: repo.get("42:123")["status"] == "delivered")
+    sent = json.loads(rx.requests[-1].content)
+    assert sent["data"]["order"]["pdf"] == "recibo.pdf"
+    assert sent["data"]["order"]["access_files_token"] == "segredo"
+
+
+def test_large_serialized_order_falls_back_to_lean_payload(client, services, repo, outbox):
+    services.settings.max_payload_bytes = 2_000
+    hub = flaskhub(client, outbox)
+    big = {"results": "x" * 5_000}
+    d = hub.publish(make_order(status="entregue", version=3, serialized=big))
+    assert d.action is fh.Action.DONE and outbox.entries == {}
+    got = repo.get("42:123")
+    assert "order" not in got["payload"]["data"] and got["terminal"]
+
+    # Pelo outbox também: o registro guardado com o serializado sai enxuto.
+    _, body = fh.build_put(make_order(order_id=2, status="entregue", version=3, serialized=big))
+    deleted: list[str] = []
+    counts = fh.drain_outbox(
+        hub, [fh.OutboxEntry("42:2", body)], delete=deleted.append, update=lambda e: None
+    )
+    assert counts["done"] == 1 and "order" not in repo.get("42:2")["payload"]["data"]
+
+
+def test_classify_size_and_same_version_conflict():
+    too_big = fh.classify("42:1", 1, 413, {"detail": "corpo grande"})
+    assert too_big.action is fh.Action.ALERT and too_big.too_large
+    over = fh.classify("42:1", 1, 400, {"message": "payload maior que o limite configurado"})
+    assert over.too_large
+    # 409 na mesma versão (mensageiro sem a política de empate): não descarta o aviso.
+    tie = fh.classify("42:1", 5, 409, {"current_source_version": 5})
+    assert tie.action is fh.Action.OUTBOX
+    newer = fh.classify("42:1", "2026-12-05T10:00:00Z", 409, {"current_source_version": 2**62})
+    assert newer.action is fh.Action.DONE
+
+
+def test_share_link_and_iframe(client, outbox):
+    hub = flaskhub(client, outbox)
+    url = hub.share_link(42)
+    assert "/share/shr_" in url
+    snippet = fh.iframe_html(url)
+    assert snippet.startswith("<iframe src=") and 'referrerpolicy="no-referrer"' in snippet
+    assert client.get(url.split("testserver", 1)[1]).status_code == 200

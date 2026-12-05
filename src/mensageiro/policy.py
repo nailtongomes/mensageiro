@@ -23,6 +23,10 @@ class DeliveryOverrides(BaseModel):
     ttl_seconds: int | None = Field(default=None, ge=60)
     timeout_seconds: float | None = Field(default=None, gt=0)
     jitter: float | None = Field(default=None, ge=0, le=1)
+    # Entrega ordenada por chave (D-47): nunca dois envios simultâneos da mesma chave. Padrão
+    # ligado; ``false`` volta ao comportamento antigo (a revisão nova sai mesmo com a anterior
+    # ainda em voo).
+    ordered: bool | None = None
 
     @field_validator("success_status_codes")
     @classmethod
@@ -45,6 +49,7 @@ class Policy:
     ttl_seconds: int
     timeout_seconds: float
     jitter: float
+    ordered: bool = True
 
     def as_dict(self) -> dict[str, object]:
         data = asdict(self)
@@ -95,6 +100,7 @@ def resolve(policy_json: str | None, settings: Settings) -> Policy:
             settings.max_timeout_seconds,
         ),
         jitter=float(pick("jitter", settings.retry_jitter)),  # type: ignore[arg-type]
+        ordered=bool(pick("ordered", True)),
     )
 
 

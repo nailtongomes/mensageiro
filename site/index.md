@@ -58,6 +58,13 @@ payload; gerar de novo substitui o link anterior.
 
 ![Painel compartilhado num iframe](prints/compartilhado-iframe.png)
 
+**Gerar o link pelo painel:** filtre pelo `user_id` e use *Compartilhar painel deste cliente…*;
+a aba *Links compartilhados* lista os links ativos, com gerar de novo e revogar.
+
+![Gerar link compartilhado](prints/compartilhar.png)
+
+![Links compartilhados](prints/links-compartilhados.png)
+
 **Tema escuro** (segue o sistema operacional):
 
 ![Painel escuro](prints/painel-escuro.png)

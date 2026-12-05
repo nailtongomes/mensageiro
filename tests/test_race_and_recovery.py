@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 
+from mensageiro.policy import DeliveryOverrides
 from mensageiro.repository import AttemptResult
 
 from .conftest import put
@@ -57,10 +58,12 @@ def test_intermediate_revisions_never_sent(repo, clock):
     assert repo.claim(10) == []
 
 
-def test_new_revision_can_be_claimed_while_old_in_flight(repo):
-    put(repo, payload={"s": "a"})
+def test_unordered_new_revision_can_be_claimed_while_old_in_flight(repo):
+    # Entrega ordenada desligada (D-47): comportamento antigo, dois envios simultâneos.
+    unordered = DeliveryOverrides(ordered=False)
+    put(repo, payload={"s": "a"}, delivery=unordered)
     [old] = repo.claim(10)
-    put(repo, payload={"s": "b"})
+    put(repo, payload={"s": "b"}, delivery=unordered)
     [new] = repo.claim(10)
     assert (old.revision, new.revision) == (1, 2)
     assert old.lease_token != new.lease_token
