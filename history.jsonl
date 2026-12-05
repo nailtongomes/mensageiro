@@ -1,0 +1,1 @@
+{"sha": "688fa333f670ffc7757db9b44875305b1d723cbd", "date": "2026-12-05T06:05:59Z", "profile": "smoke", "cpu": "4 \u00d7 Intel(R) Xeon(R) 6975P-C", "ingest_rps": 376.6, "ingest_p95_ms": 102.56, "lag_p95_ms": 92.11, "deliveries_per_second": 409.1, "locked_refused": 0, "locked_max_ms": 587.74, "vulnerabilities": 0, "code_findings": 0, "code_suppressed": 3, "dependency_count": 36}
