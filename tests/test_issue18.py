@@ -85,6 +85,11 @@ def test_put_refuses_internal_destinations(client, url):
     assert client.post("/v1/smoke", json={"url": url}).status_code == 400
 
 
+def test_info_shows_the_destination_policy(client):
+    info = client.get("/v1/info").json()
+    assert info["block_private_destinations"] is True and info["allowed_hosts_restricted"] is False
+
+
 def test_put_accepts_public_destinations_and_test_urls(client):
     for n, url in enumerate(["https://hooks.zentra.example/cb", "http://8.8.8.8/cb", "test://ok"]):
         r = client.put(f"/v1/webhooks/42:{n}", json={"url": url, "payload": {}})

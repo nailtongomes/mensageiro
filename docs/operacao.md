@@ -284,6 +284,8 @@ necessário em casos extremos; rode com o serviço parado.
   entregue de ponta a ponta. Serve para o n8n também (token só de leitura).
 - **Adequação** contra produção: `mensageiro adequacy --url ... --token ...` (ver
   [integração Flask](integracao-flask.md#conferir-antes-de-mexer-no-flaskhub-adequação-e-smoke)).
+- **Ponta a ponta** com o FlaskHub e um fluxo do n8n de verdade (assinatura, ordem,
+  retentativa, `410`): [teste de ponta a ponta](teste-ponta-a-ponta.md).
 
 ## Banimento de IP
 

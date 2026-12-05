@@ -368,3 +368,7 @@ mensageiro, filtre pelo `user_id` e use **Compartilhar painel deste cliente…**
 
 [`examples/receiver_flask.py`](../examples/receiver_flask.py): verificar a assinatura,
 deduplicar por `webhook-id` e ignorar `source_version` menor que a já aplicada.
+
+Para conferir o caminho inteiro em produção (FlaskHub → mensageiro → n8n), com uma rota de
+administrador no FlaskHub e um fluxo do n8n que confere a assinatura e a ordem, veja o
+[teste de ponta a ponta](teste-ponta-a-ponta.md).

@@ -1,5 +1,8 @@
 # Integração com n8n: aviso semanal de falhas por cliente
 
+> Para usar o n8n como **destino** de teste dos webhooks (conferir assinatura, ordem e
+> retentativa em produção), veja o [teste de ponta a ponta](teste-ponta-a-ponta.md).
+
 O mensageiro não envia e-mail nem guarda contatos dos seus clientes ([D-21](decisoes.md)). Um
 fluxo externo pede as falhas pela API e avisa cada cliente. Exemplo com n8n, toda segunda às 8h.
 

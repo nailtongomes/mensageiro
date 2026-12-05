@@ -1477,6 +1477,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             "spool_enabled": services.spool is not None,
             "test_destinations": settings.test_destinations,
             "test_user_id": settings.test_user_id,
+            # D-57: destino na rede interna é recusado; ALLOWED_HOSTS, se houver, vale junto.
+            "block_private_destinations": settings.block_private_destinations,
+            "allowed_hosts_restricted": bool(settings.allowed_hosts),
             "ingest_enabled": bool(settings.ingest_tokens),
             "auth_ban": {
                 "max_failures": settings.auth_ban_max_failures,

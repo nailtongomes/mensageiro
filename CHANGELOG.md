@@ -11,6 +11,17 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+### Adicionado
+
+- **Kit de teste de ponta a ponta** FlaskHub → mensageiro → n8n
+  ([`docs/teste-ponta-a-ponta.md`](docs/teste-ponta-a-ponta.md)): fluxo do n8n pronto para
+  importar (confere a assinatura Standard Webhooks em JavaScript puro, a ordem por chave e
+  responde `503`/`410`/`422` sob demanda), rota de administrador do FlaskHub
+  (`POST /admin/mensageiro/e2e`) e script de linha de comando. Cinco cenários (simples,
+  sequência, campo sensível, retentativa, `410`) e um relatório que aponta a etapa que falhou, a
+  resposta do n8n e o que corrigir.
+- `GET /v1/info` mostra `block_private_destinations` e `allowed_hosts_restricted` (D-57).
+
 ## [1.2.0] - 2026-12-05
 
 Achados do teste de ponta a ponta da [issue #18](https://github.com/nailtongomes/mensageiro/issues/18)
