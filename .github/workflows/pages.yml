@@ -1,7 +1,8 @@
 name: pages
 
 # Prints automáticos do painel com dados de demonstração e site com a documentação.
-# Em PR: gera os prints e anexa como artefato (para ver o que mudou no painel).
+# Em PR: gera os prints, anexa como artefato e comenta no PR com o link (um comentário só,
+# atualizado a cada execução).
 # Na main: publica no GitHub Pages (Settings › Pages › Source: GitHub Actions).
 on:
   push:
@@ -28,13 +29,15 @@ jobs:
   build:
     name: prints e site
     runs-on: ubuntu-24.04
+    outputs:
+      prints-url: ${{ steps.prints.outputs.artifact-url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
       - run: uv sync --frozen --no-dev
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: "22"
       - name: Playwright (Chromium)
@@ -45,7 +48,8 @@ jobs:
         env:
           NODE_PATH: ${{ runner.temp }}/pw/node_modules
         run: uv run --no-dev python scripts/screenshots.py site/prints
-      - uses: actions/upload-artifact@v4
+      - id: prints
+        uses: actions/upload-artifact@v6
         with:
           name: prints-do-painel
           path: site/prints
@@ -65,6 +69,30 @@ jobs:
           source: ./site
           destination: ./_site
       - uses: actions/upload-pages-artifact@v3
+
+  comment:
+    name: comentar prints no PR
+    # PRs de fork recebem token só de leitura: sem comentário (o artefato continua no run).
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: prints-do-painel
+          message: |
+            ### Prints do painel
+
+            Gerados com os dados de demonstração para `${{ github.event.pull_request.head.sha }}`:
+            **[baixar prints-do-painel (zip)](${{ needs.build.outputs.prints-url }})**
+            · [execução](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
+
+            `painel.png`, `filtro-usuario.png`, `detalhe.png`, `ignorados.png`, `auditoria.png`,
+            `painel-escuro.png`, `somente-leitura.png`. Artefato guardado por 14 dias.
 
   deploy:
     if: github.event_name != 'pull_request'

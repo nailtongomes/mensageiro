@@ -70,6 +70,24 @@ class Metrics:
             registry=self.registry,
         )
 
+        self.admin_actions = Counter(
+            "mensageiro_admin_actions_total",
+            "Ações administrativas auditadas (API e CLI) neste processo, por ação",
+            ["action"],
+            registry=self.registry,
+        )
+        self.admin_items = Counter(
+            "mensageiro_admin_items_total",
+            "Itens afetados por ações administrativas neste processo, por ação",
+            ["action"],
+            registry=self.registry,
+        )
+
+    def record_admin(self, action: str, count: int) -> None:
+        self.admin_actions.labels(action).inc()
+        if count:
+            self.admin_items.labels(action).inc(count)
+
     def attach_db(self, stats: Stats, alerts: Alerts, cache_seconds: float = 5.0) -> None:
         self.registry.register(_DbCollector(stats, alerts, cache_seconds))
 
@@ -161,6 +179,14 @@ class _DbCollector(Collector):
             ("mensageiro_db_size_bytes", "Tamanho do banco", summary["db_size_bytes"] or 0),
         ):
             out.append(GaugeMetricFamily(name, help_, value=value))
+        r = GaugeMetricFamily(
+            "mensageiro_ignored_awaiting_review",
+            "Pedidos ignorados ainda não liberados nem descartados, por motivo",
+            labels=["reason"],
+        )
+        for reason, count in ((summary.get("ignored") or {}).get("by_reason") or {}).items():
+            r.add_metric([reason], count)
+        out.append(r)
         alerts = self.alerts.evaluate(summary)
         a = GaugeMetricFamily("mensageiro_alerts_firing", "Alertas ativos", labels=["severity"])
         for sev in ("critical", "warning"):

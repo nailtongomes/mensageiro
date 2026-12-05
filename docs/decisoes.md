@@ -139,3 +139,39 @@ artefato em PRs que mexem no painel.
 
 **D-27. Sem modelo de usuários no serviço.** Acesso por tokens de API (vários, para rotação).
 Uma segunda barreira para o painel fica na borda (ex.: Cloudflare Access).
+
+## Acesso, auditoria e saídas (PR dos quick wins)
+
+**D-28. Dois papéis de token: completo e só leitura.**
+`MENSAGEIRO_API_TOKENS` faz tudo. `MENSAGEIRO_API_READONLY_TOKENS` só consulta: listagens,
+detalhes (inclusive payload), resumo, grupos, alertas, ignorados, auditoria, relatório de falhas,
+CSV e `/metrics`. Recebe `403` em PUT, ações (retry, replay, cancelamento, lotes, liberar e
+descartar ignorados), exportação (mesmo sem secret: os cabeçalhos saem assinados e valeriam
+como entrega) e secrets. Um token não pode estar nas duas listas (validado na partida).
+`GET /v1/whoami` diz o papel; o painel esconde as ações quando é só leitura. Complementa D-27:
+continua sem modelo de usuários.
+
+**D-29. A CLI também é auditada, com `actor = "cli"`.** `maintenance` e `reencrypt-secrets`
+entram em `audit_log` com o resumo do que fizeram. Amplia D-18 (que cobria só a API). `migrate`
+não é auditado: muda o esquema, não os dados, e já aparece em `/ready` e nos logs.
+
+**D-30. Liberar e descartar ignorados em lote seguem D-16.**
+`POST /v1/ignored/release` e `/v1/ignored/dismiss` exigem filtro (`user_id`, `reason`,
+`key_prefix`, `since`/`until`) ou `all=true`; `status` sozinho não conta como filtro. Só
+alcançam os que aguardam revisão, têm `dry_run=true`, rodam numa transação e entram na auditoria
+como uma ação com a contagem. Liberam do mais antigo para o mais novo: se uma chave tem vários
+pedidos ignorados, o mais recente é o último aplicado (D-01).
+
+**D-31. Estado do painel no fragmento da URL** (`#tab=...&user=...`): links salvos e
+compartilháveis, sem mandar filtros ao servidor nem a logs de acesso. O token nunca vai para a URL.
+Mantém D-26 (sem build, sem dependências).
+
+**D-32. CSV para planilhas, JSON para integrações.** `format=csv` em `/v1/webhooks`,
+`/v1/ignored`, `/v1/audit` e `/v1/reports/failures` (uma linha por item): UTF-8 com BOM, instantes
+(`*_at`) em ISO 8601 UTC, objetos em JSON na célula, separador `,` ou `;` e prefixo `'` em textos
+que começam com `= + - @` (injeção de fórmula). Até 5.000 linhas por página, com `x-next-cursor`.
+
+**D-33. O relatório de falhas traz um texto pronto por cliente** (`summary_text`, pt-BR, fuso
+`tz_offset_minutes`, padrão -180). O texto não inclui payload, secret, URL nem detalhes internos
+(motivo técnico do ignorado vira frase), e lista até 20 itens. Quem envia é o processo externo
+(D-21).

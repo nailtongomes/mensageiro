@@ -46,6 +46,9 @@ class Settings(BaseSettings):
 
     # --- Segurança -------------------------------------------------------
     api_tokens: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Tokens só de leitura (painel de consulta, monitoramento, n8n): GETs e /metrics, sem ações,
+    # sem exportação e sem secrets (D-28).
+    api_readonly_tokens: Annotated[list[str], NoDecode] = Field(default_factory=list)
     encryption_keys: Annotated[list[str], NoDecode] = Field(default_factory=list)
     metrics_public: bool = False
     allowed_url_schemes: Annotated[list[str], NoDecode] = Field(
@@ -129,6 +132,7 @@ class Settings(BaseSettings):
 
     @field_validator(
         "api_tokens",
+        "api_readonly_tokens",
         "encryption_keys",
         "allowed_url_schemes",
         "allowed_hosts",
@@ -153,6 +157,8 @@ class Settings(BaseSettings):
             raise ValueError("retry_schedule não pode ser vazio")
         if not self.success_status_codes:
             raise ValueError("success_status_codes não pode ser vazio")
+        if set(self.api_tokens) & set(self.api_readonly_tokens):
+            raise ValueError("um token não pode estar em api_tokens e api_readonly_tokens")
         longest = max(self.retention_delivered_seconds, self.retention_failed_seconds)
         if self.dedup_window_seconds < longest:
             raise ValueError(

@@ -4,6 +4,17 @@ Todas as rotas `/v1/*` e `/metrics` exigem `Authorization: Bearer <token>`, com 
 `MENSAGEIRO_API_TOKENS` (lista separada por vírgula, para trocar o token sem derrubar o serviço).
 `/health`, `/ready` e a casca HTML de `/dashboard` são abertos; os dados do painel usam o token.
 
+**Tokens só de leitura** (`MENSAGEIRO_API_READONLY_TOKENS`, D-28): servem para o painel de
+consulta, monitoramento e automações que só leem (ex.: o relatório do n8n). Acessam todos os
+`GET` (inclusive payloads, CSV e `/metrics`), menos exportação e secrets; recebem `403` em `PUT`,
+`POST` e `DELETE`. `GET /v1/whoami` responde `{"role": "admin" | "read", "actor": "token:…",
+"can_write": true | false}`.
+
+**CSV** (D-32): `format=csv` em `/v1/webhooks`, `/v1/ignored`, `/v1/audit` e
+`/v1/reports/failures` devolve planilha (UTF-8 com BOM; instantes `*_at` em ISO 8601 UTC;
+objetos em JSON na célula; `sep=;` para o Excel em português). Até 5.000 linhas por página
+(em JSON, 500); a próxima página vem no cabeçalho `x-next-cursor`.
+
 Timestamps são inteiros em **milissegundos desde a época (UTC)**. A documentação interativa
 fica em `/docs` (OpenAPI).
 
@@ -168,8 +179,8 @@ envio), `retrying` (pendente com falha), `delivered`, `expired:ttl`, `expired:ma
 
 ## Listar com filtros
 
-`GET /v1/webhooks` com paginação por cursor (`limit` até 500, `cursor` = `next_cursor` da
-página anterior, `include_total=true` para contar).
+`GET /v1/webhooks` com paginação por cursor (`limit` até 500, ou 5.000 com `format=csv`;
+`cursor` = `next_cursor` da página anterior, `include_total=true` para contar).
 
 | Filtro | Exemplo |
 |---|---|
@@ -256,6 +267,18 @@ devolver uma ao serviço, `/retry` (mesmo `webhook-id`).
 | `GET /v1/ignored/{id}` | Detalhe com o payload, labels e política do pedido. |
 | `POST /v1/ignored/{id}/release` | Falso positivo: aplica o pedido como nova revisão e agenda o envio. Passa por cima do fechamento terminal e do `source_version`, sem regredir a versão da chave. Corpo opcional `{"note": "..."}`. |
 | `POST /v1/ignored/{id}/dismiss` | Revisado: ignorar estava certo. |
+| `POST /v1/ignored/release?<filtros>` | Libera em lote os que aguardam revisão e casam com o filtro, do mais antigo para o mais novo. Exige `user_id`, `reason`, `key_prefix` ou `since`/`until` (ou `all=true`); `dry_run=true` só conta; `limit` (padrão 1.000). Responde `{"released": n, "changed": n}`. |
+| `POST /v1/ignored/dismiss?<filtros>` | Descarta em lote, com as mesmas regras. Responde `{"dismissed": n}`. |
+
+Exemplo: um deploy da origem marcou como terminal por engano os pedidos do cliente 42 ontem.
+
+```http
+POST /v1/ignored/release?user_id=42&reason=terminal&since=1764900000000&dry_run=true
+→ {"dry_run": true, "matched": 17}
+POST /v1/ignored/release?user_id=42&reason=terminal&since=1764900000000
+{"note": "falso positivo do deploy 2026-12-04"}
+→ {"dry_run": false, "released": 17, "changed": 17}
+```
 
 Cada item traz `reason`, `detail` (ex.: "chave fechada pela revisão terminal 3 (delivered)"),
 `current_revision` (revisão da chave quando foi ignorado), `repeat_count`, `received_at`,
@@ -263,16 +286,21 @@ Cada item traz `reason`, `detail` (ex.: "chave fechada pela revisão terminal 3 
 
 ## Relatório de falhas por cliente
 
-`GET /v1/reports/failures?since=<ms>[&until=<ms>][&user_id=42][&kinds=expired,ignored][&include_payload=true]`
+`GET /v1/reports/failures?since=<ms>[&until=<ms>][&user_id=42][&kinds=expired,ignored][&include_payload=true][&tz_offset_minutes=-180][&format=csv]`
 
 Agrupa por `user_id` o que falhou no período, para um processo externo avisar cada cliente
 (exemplo com n8n em [integracao-n8n.md](integracao-n8n.md)). `kinds`: `expired` (padrão),
 `ignored` (padrão; exceto os já liberados), `aborted`, `exported`.
 
+Cada grupo traz `summary_text`, um texto pronto em português para colar no e-mail ao cliente
+(D-33): horários no fuso `tz_offset_minutes` (padrão -180, Brasília), até 20 itens e "e mais N",
+sem payload, URL nem detalhes internos. Com `format=csv`, uma linha por item.
+
 ```json
 {"since": 1764500000000, "until": 1765100000000, "kinds": ["expired", "ignored"],
- "total": 3, "truncated": false,
+ "tz_offset_minutes": -180, "total": 3, "truncated": false,
  "users": [{"user_id": "42", "total": 2, "counts": {"expired": 1, "ignored": 1},
+            "summary_text": "Entre 30/11/2026 08:00 e 07/12/2026 08:00 (UTC-03:00), 2 notificações tiveram problema: 1 não entregue, 1 atualização ignorada.\n\n- 06/12 14:32 · 42:123 (pedido.pago): não confirmado pelo seu endpoint após 31 tentativas (última resposta HTTP 500)\n- 05/12 09:10 · 42:124: atualização chegou depois de um estado final do pedido e foi ignorada",
             "items": [{"kind": "expired", "key": "42:123", "url": "https://...",
                        "attempts": 31, "last_status_code": 500, "detail": "HTTP 500",
                        "at": 1765000000000}, ...]}]}
@@ -280,10 +308,12 @@ Agrupa por `user_id` o que falhou no período, para um processo externo avisar c
 
 ## Auditoria
 
-`GET /v1/audit?limit=50&cursor=&action=` lista as ações administrativas feitas pela API ou pelo
-painel: `retry`, `replay`, `cancel`, `bulk_retry`, `bulk_abort`, `export_with_secret`,
-`export_handoff`, `release_ignored` e `dismiss_ignored`. Cada item traz `at`, `actor` (impressão
-digital do token, nunca o token), `target` (chave, id ou filtros em JSON), `count` e `note`.
+`GET /v1/audit?limit=50&cursor=&action=&actor=` lista as ações administrativas feitas pela API,
+pelo painel ou pela linha de comando: `retry`, `replay`, `cancel`, `bulk_retry`, `bulk_abort`,
+`export_with_secret`, `export_handoff`, `release_ignored`, `dismiss_ignored`,
+`bulk_release_ignored`, `bulk_dismiss_ignored` e, da CLI (D-29), `maintenance` e
+`reencrypt_secrets`. Cada item traz `at`, `actor` (impressão digital do token, nunca o token, ou
+`cli`), `target` (chave, id ou filtros em JSON), `count` e `note`. Aceita `format=csv`.
 
 ## Secrets
 

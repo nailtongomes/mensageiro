@@ -20,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TOKEN = "demo-token"
+READONLY_TOKEN = "demo-leitura"
 
 
 def free_port() -> int:
@@ -46,6 +47,7 @@ def main() -> None:
     env = {
         **os.environ,
         "MENSAGEIRO_API_TOKENS": TOKEN,
+        "MENSAGEIRO_API_READONLY_TOKENS": READONLY_TOKEN,
         "MENSAGEIRO_DATA_DIR": str(data),
         "MENSAGEIRO_DATABASE_URL": f"sqlite:///{data}/demo.db",
         "MENSAGEIRO_PORT": str(api_port),
@@ -78,7 +80,7 @@ def main() -> None:
         )
         time.sleep(5)  # deixa o replay liberado e o destino lento terminarem
         subprocess.run(
-            ["node", str(ROOT / "scripts/screenshots.mjs"), api, TOKEN, str(out)],
+            ["node", str(ROOT / "scripts/screenshots.mjs"), api, TOKEN, str(out), READONLY_TOKEN],
             check=True,
         )
     finally:

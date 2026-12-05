@@ -18,18 +18,36 @@ fluxo externo pede as falhas pela API e avisa cada cliente. Exemplo com n8n, tod
    - Método `GET`, URL
      `https://mensageiro.seu-dominio.com/v1/reports/failures?since={{$json.since}}&until={{$json.until}}&kinds=expired,ignored`
    - Autenticação: *Header Auth* com `Authorization: Bearer <token>`, guardada como credencial do
-     n8n (o token não fica no fluxo).
-4. **Split Out** no campo `users`: um item por cliente (`user_id`, `total`, `counts`, `items`).
+     n8n (o token não fica no fluxo). Use um token **só de leitura**
+     (`MENSAGEIRO_API_READONLY_TOKENS`, [D-28](decisoes.md)): o fluxo não precisa agir.
+   - Fuso dos horários no texto: `&tz_offset_minutes=-180` (padrão, Brasília).
+4. **Split Out** no campo `users`: um item por cliente (`user_id`, `total`, `counts`, `items`,
+   `summary_text`).
 5. Busque o e-mail do cliente pelo `user_id` no seu sistema (HTTP Request para a sua API ou
    consulta ao banco).
-6. **Send Email** com o resumo. Exemplo de corpo (expressão):
+6. **Send Email** com o texto pronto que o relatório já traz por cliente
+   ([D-33](decisoes.md)). Exemplo de corpo (expressão):
 
    ```text
-   Olá! Na última semana, {{$json.total}} notificação(ões) para o seu endpoint não foram
-   confirmadas:
-   {{ $json.items.map(i => `- pedido ${i.key}: ${i.kind === 'expired' ? 'sem confirmação (' + i.detail + ')' : 'reenvio ignorado'} em ${new Date(i.at).toLocaleString('pt-BR')}`).join('\n') }}
-   Verifique se o endpoint responde 200.
+   Olá!
+
+   {{ $json.summary_text }}
+
+   Verifique se o seu endpoint está no ar e respondendo 200. Qualquer dúvida, responda este
+   e-mail.
    ```
+
+   `summary_text` fica assim (sem payload, URL nem detalhes internos; até 20 itens e "e mais N"):
+
+   ```text
+   Entre 30/11/2026 08:00 e 07/12/2026 08:00 (UTC-03:00), 2 notificações tiveram problema: 1 não entregue, 1 atualização ignorada.
+
+   - 06/12 14:32 · 42:123 (pedido.pago): não confirmado pelo seu endpoint após 31 tentativas (última resposta HTTP 500)
+   - 05/12 09:10 · 42:124: atualização chegou depois de um estado final do pedido e foi ignorada
+   ```
+
+   Se preferir montar o seu texto, os dados estão em `items` (veja a tabela abaixo). Para anexar
+   uma planilha, peça o mesmo relatório com `&format=csv&user_id={{$json.user_id}}`.
 
 ## O que vem no relatório
 

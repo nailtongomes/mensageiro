@@ -1,16 +1,16 @@
 // Prints do painel com dados de demonstração. Chamado por scripts/screenshots.py.
-// Uso: node scripts/screenshots.mjs <base_url> <token> <pasta_saida>
+// Uso: node scripts/screenshots.mjs <base_url> <token> <pasta_saida> [token_somente_leitura]
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 
-const [base, token, out] = process.argv.slice(2);
+const [base, token, out, readonlyToken] = process.argv.slice(2);
 const browser = await chromium.launch();
 const errors = [];
 
-async function page(colorScheme = "light") {
+async function page(colorScheme = "light", tok = token) {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, colorScheme });
-  await ctx.addInitScript((t) => window.localStorage.setItem("mensageiro.token", t), token);
+  await ctx.addInitScript((t) => window.localStorage.setItem("mensageiro.token", t), tok);
   const p = await ctx.newPage();
   p.on("pageerror", (e) => errors.push(String(e)));
   p.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
@@ -32,7 +32,7 @@ await p.waitForTimeout(400);
 await p.fill("#f-user", "102");
 await p.click("#f-apply");
 await p.waitForTimeout(500);
-await p.locator("#tab-webhooks").scrollIntoViewIfNeeded();
+await p.evaluate(() => window.scrollTo(0, 0));  // página inteira: cabeçalho fixo no topo
 await p.screenshot({ path: `${out}/filtro-usuario.png`, fullPage: true });
 
 await p.click("#f-clear");
@@ -60,6 +60,24 @@ await p.screenshot({ path: `${out}/auditoria.png` });
 const dark = await page("dark");
 await ready(dark);
 await dark.screenshot({ path: `${out}/painel-escuro.png` });
+
+if (readonlyToken) {
+  // Link com filtros no fragmento da URL + token só de leitura: sem botões de ação.
+  const ro = await page("light", readonlyToken);
+  await ready(ro, "/dashboard#tab=webhooks&user=102&gby=user_id&gsort=failing");
+  await ro.waitForTimeout(400);
+  const state = await ro.evaluate(() => ({
+    user: document.getElementById("f-user").value,
+    by: document.getElementById("g-by").value,
+    readonly: document.body.classList.contains("readonly"),
+    abortVisible: document.getElementById("a-abort").offsetParent !== null,
+  }));
+  if (state.user !== "102" || state.by !== "user_id" || !state.readonly || state.abortVisible) {
+    errors.push("estado da URL ou modo somente leitura não aplicado: " + JSON.stringify(state));
+  }
+  await ro.evaluate(() => window.scrollTo(0, 0));
+  await ro.screenshot({ path: `${out}/somente-leitura.png`, fullPage: true });
+}
 
 await browser.close();
 if (errors.length) {

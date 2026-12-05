@@ -67,6 +67,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | Variável | Padrão | Descrição |
 |---|---|---|
 | `API_TOKENS` | — (obrigatório) | Tokens aceitos, separados por vírgula |
+| `API_READONLY_TOKENS` | — | Tokens só de leitura (consulta, CSV, relatórios, `/metrics`); sem ações, exportação nem secrets |
 | `ENCRYPTION_KEYS` | gera `/data/encryption.key` | Chaves Fernet separadas por vírgula; a primeira cifra, todas decifram |
 | `DATABASE_URL` | `sqlite:////data/mensageiro.db` | Ou `postgresql+psycopg://usuario:senha@host/banco` |
 | `SUCCESS_STATUS_CODES` | `200` | Códigos que confirmam entrega (o cliente pode sobrescrever por chave) |
