@@ -1,0 +1,407 @@
+"""API HTTP (FastAPI)."""
+
+import asyncio
+import contextlib
+import hmac
+import logging
+import re
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from importlib import resources
+from typing import Annotated, Any
+from urllib.parse import urlsplit
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.routing import Match
+
+from .. import __version__
+from ..crypto import is_valid_secret
+from ..db import current_revision, head_revision
+from ..hashing import encode_payload
+from ..policy import DeliveryOverrides, validate_overrides
+from ..repository import STATUSES, Filters, PutRequest, ServiceError
+from ..services import Services
+
+log = logging.getLogger(__name__)
+
+KEY_PATTERN = r"^[A-Za-z0-9._:\-]+$"
+LABEL_NAME = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
+
+
+class PutBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(min_length=1, max_length=2048)
+    payload: dict[str, Any]
+    source_version: int | None = Field(default=None, ge=0, le=2**63 - 1)
+    event: str | None = Field(default=None, min_length=1, max_length=255)
+    labels: dict[str, str] | None = None
+    delivery: DeliveryOverrides | None = None
+    secret: str | None = None
+
+    @field_validator("labels")
+    @classmethod
+    def _labels(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return value
+        for name, v in value.items():
+            if not LABEL_NAME.match(name):
+                raise ValueError(f"nome de label inválido: {name!r}")
+            if len(v) > 255:
+                raise ValueError(f"valor da label {name!r} excede 255 caracteres")
+        return value
+
+    @field_validator("secret")
+    @classmethod
+    def _secret(cls, value: str | None) -> str | None:
+        if value is not None and not is_valid_secret(value):
+            raise ValueError("secret deve ter o formato whsec_<base64 de 24 a 64 bytes>")
+        return value
+
+
+class PutResponse(BaseModel):
+    key: str
+    revision: int
+    status: str
+    changed: bool
+    source_version: int | None
+    message_id: str
+
+
+class RotateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    secret: str | None = None
+    grace_seconds: int | None = Field(default=None, ge=0, le=30 * 86_400)
+
+    @field_validator("secret")
+    @classmethod
+    def _secret(cls, value: str | None) -> str | None:
+        if value is not None and not is_valid_secret(value):
+            raise ValueError("secret deve ter o formato whsec_<base64 de 24 a 64 bytes>")
+        return value
+
+
+def create_app(services: Services, run_worker: bool = False) -> FastAPI:
+    settings = services.settings
+    repo = services.repo
+    tokens = [t.encode() for t in settings.api_tokens]
+    state: dict[str, Any] = {"worker": None, "loop": None}
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        state["loop"] = asyncio.get_running_loop()
+        task = None
+        if run_worker:
+            from ..worker import Worker
+
+            worker = Worker(
+                repo,
+                services.maintenance,
+                services.metrics,
+                mode="serve",
+                alerts_sync=services.alerts.sync_and_notify,
+            )
+            state["worker"] = worker
+            task = asyncio.create_task(worker.run())
+        try:
+            yield
+        finally:
+            if task is not None:
+                state["worker"].stop()
+                await task
+
+    app = FastAPI(
+        title="mensageiro",
+        version=__version__,
+        description="Fila persistente de webhooks com sobrescrita por chave.",
+        lifespan=lifespan,
+    )
+
+    # ------------------------------------------------------------ middleware
+    @app.middleware("http")
+    async def guard_and_measure(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > settings.max_body_bytes:
+            return JSONResponse(
+                {"error": "payload_too_large", "message": "corpo maior que o limite configurado"},
+                status_code=413,
+            )
+        route = "unmatched"
+        for r in request.app.router.routes:
+            match, _ = r.matches(request.scope)
+            if match == Match.FULL:
+                route = getattr(r, "path", "unmatched")
+                break
+        t0 = time.perf_counter()
+        response = await call_next(request)
+        services.metrics.http_requests.labels(
+            method=request.method, route=route, status=str(response.status_code)
+        ).inc()
+        services.metrics.http_latency.labels(route=route).observe(time.perf_counter() - t0)
+        return response
+
+    @app.exception_handler(ServiceError)
+    async def service_error(_: Request, exc: ServiceError) -> JSONResponse:
+        return JSONResponse(
+            {"error": exc.code, "message": exc.message, **exc.details},
+            status_code=exc.status_code,
+        )
+
+    @app.exception_handler(ValueError)
+    async def value_error(_: Request, exc: ValueError) -> JSONResponse:
+        return JSONResponse({"error": "bad_request", "message": str(exc)}, status_code=400)
+
+    # ------------------------------------------------------------ auth
+    def require_token(authorization: Annotated[str | None, Header()] = None) -> None:
+        if not authorization or not authorization.lower().startswith("bearer "):
+            raise HTTPException(401, "token ausente", headers={"WWW-Authenticate": "Bearer"})
+        given = authorization[7:].strip().encode()
+        if not any(hmac.compare_digest(given, t) for t in tokens):
+            raise HTTPException(401, "token inválido", headers={"WWW-Authenticate": "Bearer"})
+
+    auth = [Depends(require_token)]
+    KeyParam = Annotated[
+        str, Path(min_length=1, max_length=settings.max_key_length, pattern=KEY_PATTERN)
+    ]
+
+    def notify_worker() -> None:
+        worker, loop = state["worker"], state["loop"]
+        if worker is not None and loop is not None:
+            loop.call_soon_threadsafe(worker.notify)
+
+    def check_url(url: str) -> None:
+        parts = urlsplit(url)
+        if parts.scheme.lower() not in settings.allowed_url_schemes:
+            raise ServiceError(
+                f"esquema de URL não permitido; use {', '.join(settings.allowed_url_schemes)}"
+            )
+        host = (parts.hostname or "").lower()
+        if not host:
+            raise ServiceError("URL sem host")
+        if settings.allowed_hosts and not any(
+            host == h or (h.startswith(".") and host.endswith(h)) for h in settings.allowed_hosts
+        ):
+            raise ServiceError("host de destino não permitido", host=host)
+
+    # ------------------------------------------------------------ webhooks
+    @app.put("/v1/webhooks/{key}", dependencies=auth, response_model=PutResponse, tags=["webhooks"])
+    def put_webhook(key: KeyParam, body: PutBody, response: Response) -> PutResponse:
+        check_url(body.url)
+        if len(encode_payload(body.payload).encode()) > settings.max_payload_bytes:
+            raise ServiceError("payload maior que o limite configurado")
+        if body.labels and len(body.labels) > settings.max_labels:
+            raise ServiceError(f"no máximo {settings.max_labels} labels")
+        if body.delivery is not None:
+            errors = validate_overrides(body.delivery, settings)
+            if errors:
+                raise ServiceError("; ".join(errors))
+        try:
+            result = repo.put(
+                PutRequest(
+                    key=key,
+                    url=body.url,
+                    payload=body.payload,
+                    source_version=body.source_version,
+                    event=body.event,
+                    labels=body.labels,
+                    delivery=body.delivery,
+                    secret=body.secret,
+                )
+            )
+        except ServiceError as exc:
+            services.metrics.puts.labels(result=exc.code).inc()
+            raise
+        kind = "created" if result.created else ("changed" if result.changed else "unchanged")
+        services.metrics.puts.labels(result=kind).inc()
+        if result.changed:
+            notify_worker()
+        response.status_code = 201 if result.created else 200
+        return PutResponse(
+            key=result.key,
+            revision=result.revision,
+            status=result.status,
+            changed=result.changed,
+            source_version=result.source_version,
+            message_id=result.message_id,
+        )
+
+    @app.get("/v1/webhooks/{key}", dependencies=auth, tags=["webhooks"])
+    def get_webhook(
+        key: KeyParam, attempts: Annotated[int, Query(ge=0, le=100)] = 20
+    ) -> dict[str, Any]:
+        return repo.get(key, attempt_limit=attempts)
+
+    def filters_dep(
+        status: Annotated[list[str] | None, Query()] = None,
+        event: str | None = None,
+        host: str | None = None,
+        key_prefix: str | None = None,
+        label: Annotated[
+            list[str] | None, Query(description="nome:valor, pode repetir (ex.: user_id:42)")
+        ] = None,
+        min_attempts: Annotated[int | None, Query(ge=0)] = None,
+        in_flight: bool | None = None,
+        has_error: bool | None = None,
+        overdue_seconds: Annotated[
+            int | None, Query(ge=0, description="pendentes com revisão mais velha que N segundos")
+        ] = None,
+        created_after: int | None = None,
+        created_before: int | None = None,
+        updated_after: int | None = None,
+        updated_before: int | None = None,
+    ) -> Filters:
+        statuses: list[str] = []
+        for item in status or []:
+            statuses.extend(s.strip() for s in item.split(",") if s.strip())
+        bad = [s for s in statuses if s not in STATUSES]
+        if bad:
+            raise ServiceError(f"status inválido: {', '.join(bad)}")
+        label_map: dict[str, str] = {}
+        for item in label or []:
+            name, sep, value = item.partition(":")
+            if not sep or not name:
+                raise ServiceError("label deve ter o formato nome:valor")
+            label_map[name] = value
+        return Filters(
+            status=statuses,
+            event=event,
+            host=host,
+            key_prefix=key_prefix,
+            labels=label_map,
+            min_attempts=min_attempts,
+            in_flight=in_flight,
+            has_error=has_error,
+            overdue_seconds=overdue_seconds,
+            created_after=created_after,
+            created_before=created_before,
+            updated_after=updated_after,
+            updated_before=updated_before,
+        )
+
+    @app.get("/v1/webhooks", dependencies=auth, tags=["webhooks"])
+    def list_webhooks(
+        f: Annotated[Filters, Depends(filters_dep)],
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+        cursor: str | None = None,
+        include_total: bool = False,
+    ) -> dict[str, Any]:
+        cur = None
+        if cursor:
+            if not cursor.isdigit():
+                raise ServiceError("cursor inválido")
+            cur = int(cursor)
+        return repo.list(f, limit=limit, cursor=cur, include_total=include_total)
+
+    @app.post("/v1/webhooks/{key}/retry", dependencies=auth, tags=["webhooks"])
+    def retry_webhook(key: KeyParam) -> dict[str, Any]:
+        data = repo.retry(key)
+        notify_worker()
+        return data
+
+    @app.post("/v1/webhooks/{key}/replay", dependencies=auth, tags=["webhooks"])
+    def replay_webhook(key: KeyParam) -> dict[str, Any]:
+        data = repo.replay(key)
+        notify_worker()
+        return data
+
+    @app.delete("/v1/webhooks/{key}", dependencies=auth, tags=["webhooks"])
+    def cancel_webhook(key: KeyParam) -> dict[str, Any]:
+        return repo.cancel(key)
+
+    @app.get("/v1/webhooks/{key}/secret", dependencies=auth, tags=["secrets"])
+    def get_secret(key: KeyParam, response: Response) -> dict[str, Any]:
+        response.headers["cache-control"] = "no-store"
+        return repo.get_secret(key)
+
+    @app.post("/v1/webhooks/{key}/secret/rotate", dependencies=auth, tags=["secrets"])
+    def rotate_secret(
+        key: KeyParam, response: Response, body: RotateBody | None = None
+    ) -> dict[str, Any]:
+        response.headers["cache-control"] = "no-store"
+        body = body or RotateBody()
+        grace = (
+            body.grace_seconds
+            if body.grace_seconds is not None
+            else settings.secret_rotation_grace_seconds
+        )
+        return repo.rotate_secret(key, body.secret, grace)
+
+    # ------------------------------------------------------------ observabilidade
+    @app.get("/v1/stats/summary", dependencies=auth, tags=["observabilidade"])
+    def stats_summary(window: Annotated[int, Query(ge=60, le=7 * 86_400)] = 3600) -> dict[str, Any]:
+        return services.stats.summary(window_seconds=window)
+
+    @app.get("/v1/stats/groups", dependencies=auth, tags=["observabilidade"])
+    def stats_groups(
+        f: Annotated[Filters, Depends(filters_dep)],
+        by: Annotated[str, Query(description="host | event | status | label:<nome>")] = "host",
+        sort: str = "pending",
+        only_problems: bool = False,
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    ) -> dict[str, Any]:
+        return services.stats.groups(by, f, limit=limit, sort=sort, only_problems=only_problems)
+
+    @app.get("/v1/alerts", dependencies=auth, tags=["observabilidade"])
+    def list_alerts() -> dict[str, Any]:
+        alerts = services.alerts.evaluate()
+        return {
+            "status": "critical"
+            if any(a.severity == "critical" for a in alerts)
+            else ("warning" if alerts else "ok"),
+            "alerts": [a.as_dict() for a in alerts],
+        }
+
+    @app.get("/health", tags=["observabilidade"])
+    def health() -> dict[str, str]:
+        return {"status": "ok", "version": __version__}
+
+    @app.get("/ready", tags=["observabilidade"])
+    def ready() -> JSONResponse:
+        try:
+            services.db.ping()
+            current = current_revision(services.db)
+            head = head_revision(services.db)
+        except Exception as exc:
+            log.warning("ready: banco indisponível: %s", exc)
+            return JSONResponse({"status": "unavailable", "reason": "database"}, status_code=503)
+        if current != head:
+            return JSONResponse(
+                {"status": "unavailable", "reason": "migrations", "current": current, "head": head},
+                status_code=503,
+            )
+        return JSONResponse({"status": "ready", "backend": services.db.dialect, "schema": current})
+
+    @app.get("/metrics", tags=["observabilidade"])
+    def metrics(authorization: Annotated[str | None, Header()] = None) -> Response:
+        if not settings.metrics_public:
+            require_token(authorization)
+        return Response(generate_latest(services.metrics.registry), media_type=CONTENT_TYPE_LATEST)
+
+    # ------------------------------------------------------------ dashboard
+    dashboard_html = (
+        resources.files("mensageiro").joinpath("dashboard/index.html").read_text(encoding="utf-8")
+    )
+
+    @app.get("/", include_in_schema=False)
+    def root() -> RedirectResponse:
+        return RedirectResponse("/dashboard")
+
+    @app.get("/dashboard", include_in_schema=False)
+    def dashboard() -> HTMLResponse:
+        return HTMLResponse(
+            dashboard_html,
+            headers={
+                "cache-control": "no-store",
+                "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "script-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'",
+                "x-content-type-options": "nosniff",
+                "referrer-policy": "no-referrer",
+            },
+        )
+
+    return app

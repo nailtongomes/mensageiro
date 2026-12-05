@@ -1,0 +1,305 @@
+"""Agregações para dashboard, painéis externos e alertas."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import case, func, select, text
+
+from .repository import CANCELLED, DELIVERED, EXPIRED, PENDING, Filters, Repository
+from .schema import attempts, labels, webhooks, workers
+
+GROUP_SORTS = ("pending", "failing", "expired", "total", "oldest_pending_age", "delivered")
+
+
+def _percentile(sorted_values: list[float], p: float) -> float | None:
+    if not sorted_values:
+        return None
+    idx = min(len(sorted_values) - 1, max(0, round(p * (len(sorted_values) - 1))))
+    return sorted_values[idx]
+
+
+class Stats:
+    def __init__(self, repo: Repository) -> None:
+        self.repo = repo
+        self.db = repo.db
+        self.settings = repo.settings
+        self.clock = repo.clock
+
+    def db_size_bytes(self) -> int | None:
+        path = self.db.sqlite_path()
+        if path is not None:
+            total = 0
+            for suffix in ("", "-wal", "-shm"):
+                p = path.with_name(path.name + suffix)
+                if p.exists():
+                    total += p.stat().st_size
+            return total
+        if self.db.is_sqlite:
+            return None
+        with self.db.read() as conn:
+            return int(
+                conn.execute(text("SELECT pg_database_size(current_database())")).scalar_one()
+            )
+
+    def summary(self, window_seconds: int = 3600) -> dict[str, Any]:
+        now = self.clock.now_ms()
+        window_start = now - window_seconds * 1000
+        with self.db.read() as conn:
+            by_status = {s: 0 for s in (PENDING, DELIVERED, EXPIRED, CANCELLED)}
+            for status, count in conn.execute(
+                select(webhooks.c.status, func.count()).group_by(webhooks.c.status)
+            ):
+                by_status[status] = count
+
+            flying = (webhooks.c.lease_token.is_not(None)) & (webhooks.c.lease_expires_at > now)
+            due = (webhooks.c.next_attempt_at <= now) & ~flying
+            p = (
+                conn.execute(
+                    select(
+                        func.sum(case((due, 1), else_=0)).label("due"),
+                        func.sum(case((flying, 1), else_=0)).label("in_flight"),
+                        func.sum(case((webhooks.c.attempts > 0, 1), else_=0)).label("failing"),
+                        func.min(case((due, webhooks.c.next_attempt_at), else_=None)).label(
+                            "oldest_due"
+                        ),
+                        func.min(webhooks.c.revision_created_at).label("oldest_pending"),
+                        func.sum(
+                            case(
+                                (
+                                    webhooks.c.expires_at
+                                    <= now + self.settings.alert_expiring_within_seconds * 1000,
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ).label("expiring_soon"),
+                        func.max(webhooks.c.attempts).label("max_attempts"),
+                    ).where(webhooks.c.status == PENDING)
+                )
+                .mappings()
+                .one()
+            )
+            a = (
+                conn.execute(
+                    select(
+                        func.count().label("total"),
+                        func.sum(attempts.c.success).label("success"),
+                        func.sum(case((attempts.c.outcome == "superseded", 1), else_=0)).label(
+                            "superseded"
+                        ),
+                    ).where(attempts.c.started_at >= window_start)
+                )
+                .mappings()
+                .one()
+            )
+            durations = sorted(
+                float(d)
+                for (d,) in conn.execute(
+                    select(attempts.c.duration_ms)
+                    .where(attempts.c.started_at >= window_start)
+                    .order_by(attempts.c.id.desc())
+                    .limit(20_000)
+                )
+            )
+            lags = sorted(
+                (f - c) / 1000
+                for f, c in conn.execute(
+                    select(webhooks.c.finished_at, webhooks.c.revision_created_at)
+                    .where(webhooks.c.status == DELIVERED, webhooks.c.finished_at >= window_start)
+                    .order_by(webhooks.c.finished_at.desc())
+                    .limit(20_000)
+                )
+            )
+            finished: dict[str, int] = dict(
+                conn.execute(
+                    select(webhooks.c.status, func.count())
+                    .where(
+                        webhooks.c.finished_at >= window_start,
+                        webhooks.c.status.in_([DELIVERED, EXPIRED, CANCELLED]),
+                    )
+                    .group_by(webhooks.c.status)
+                ).all()
+            )
+            created_window = conn.execute(
+                select(func.count()).where(webhooks.c.revision_created_at >= window_start)
+            ).scalar_one()
+            worker_rows = (
+                conn.execute(select(workers).order_by(workers.c.heartbeat_at.desc()))
+                .mappings()
+                .all()
+            )
+
+        total_attempts = int(a["total"] or 0)
+        success = int(a["success"] or 0)
+        stale_ms = self.settings.alert_worker_stale_seconds * 1000
+        return {
+            "now": now,
+            "window_seconds": window_seconds,
+            "backend": self.db.dialect,
+            "by_status": by_status,
+            "pending": {
+                "total": by_status[PENDING],
+                "due": int(p["due"] or 0),
+                "in_flight": int(p["in_flight"] or 0),
+                "retrying": int(p["failing"] or 0),
+                "scheduled": by_status[PENDING] - int(p["due"] or 0) - int(p["in_flight"] or 0),
+                "expiring_soon": int(p["expiring_soon"] or 0),
+                "oldest_age_seconds": (now - p["oldest_pending"]) / 1000
+                if p["oldest_pending"]
+                else None,
+                "oldest_due_lag_seconds": (now - p["oldest_due"]) / 1000
+                if p["oldest_due"]
+                else None,
+                "max_attempts": int(p["max_attempts"] or 0),
+            },
+            "window": {
+                "revisions_created": int(created_window),
+                "delivered": int(finished.get(DELIVERED, 0)),
+                "expired": int(finished.get(EXPIRED, 0)),
+                "cancelled": int(finished.get(CANCELLED, 0)),
+                "attempts": total_attempts,
+                "attempts_success": success,
+                "attempts_failed": total_attempts - success,
+                "attempts_superseded": int(a["superseded"] or 0),
+                "failure_rate": (total_attempts - success) / total_attempts
+                if total_attempts
+                else None,
+                "attempt_duration_ms": {
+                    "p50": _percentile(durations, 0.5),
+                    "p95": _percentile(durations, 0.95),
+                    "p99": _percentile(durations, 0.99),
+                },
+                "delivery_lag_seconds": {
+                    "p50": _percentile(lags, 0.5),
+                    "p95": _percentile(lags, 0.95),
+                    "p99": _percentile(lags, 0.99),
+                },
+            },
+            "workers": [
+                {
+                    "id": w["id"],
+                    "hostname": w["hostname"],
+                    "mode": w["mode"],
+                    "version": w["version"],
+                    "in_flight": w["in_flight"],
+                    "heartbeat_age_seconds": (now - w["heartbeat_at"]) / 1000,
+                    "alive": now - w["heartbeat_at"] <= stale_ms,
+                }
+                for w in worker_rows
+            ],
+            "db_size_bytes": self.db_size_bytes(),
+        }
+
+    def groups(
+        self,
+        by: str,
+        f: Filters,
+        limit: int = 50,
+        sort: str = "pending",
+        only_problems: bool = False,
+    ) -> dict[str, Any]:
+        """Agrupa por ``host``, ``event``, ``status`` ou ``label:<nome>`` (ex.: label:user_id)."""
+        now = self.clock.now_ms()
+        conds = self.repo.filter_conditions(f)
+        source: Any = webhooks
+        if by == "host":
+            dim = webhooks.c.url_host
+        elif by == "event":
+            dim = webhooks.c.event
+        elif by == "status":
+            dim = webhooks.c.status
+        elif by.startswith("label:") and len(by) > 6:
+            name = by[6:]
+            source = webhooks.join(
+                labels, (labels.c.webhook_id == webhooks.c.id) & (labels.c.name == name)
+            )
+            dim = labels.c.value
+        else:
+            raise ValueError("by deve ser host, event, status ou label:<nome>")
+        if sort not in GROUP_SORTS:
+            raise ValueError(f"sort deve ser um de {', '.join(GROUP_SORTS)}")
+
+        pending = webhooks.c.status == PENDING
+        stuck_ms = now - self.settings.alert_stuck_pending_seconds * 1000
+        cols = {
+            "total": func.count(),
+            "pending": func.sum(case((pending, 1), else_=0)),
+            "delivered": func.sum(case((webhooks.c.status == DELIVERED, 1), else_=0)),
+            "expired": func.sum(case((webhooks.c.status == EXPIRED, 1), else_=0)),
+            "cancelled": func.sum(case((webhooks.c.status == CANCELLED, 1), else_=0)),
+            "failing": func.sum(case((pending & (webhooks.c.attempts > 0), 1), else_=0)),
+            "stuck": func.sum(
+                case((pending & (webhooks.c.revision_created_at <= stuck_ms), 1), else_=0)
+            ),
+            "max_attempts": func.max(case((pending, webhooks.c.attempts), else_=0)),
+            "oldest_pending": func.min(case((pending, webhooks.c.revision_created_at), else_=None)),
+            "last_error": func.max(case((pending, webhooks.c.last_error), else_=None)),
+        }
+        sort_expr = {
+            "pending": cols["pending"],
+            "failing": cols["failing"],
+            "expired": cols["expired"],
+            "total": cols["total"],
+            "delivered": cols["delivered"],
+            "oldest_pending_age": func.coalesce(cols["oldest_pending"], now),
+        }[sort]
+        order = sort_expr.asc() if sort == "oldest_pending_age" else sort_expr.desc()
+        stmt = (
+            select(dim.label("group"), *[c.label(n) for n, c in cols.items()])
+            .select_from(source)
+            .where(*conds)
+            .group_by(dim)
+        )
+        if only_problems:
+            stmt = stmt.having((cols["failing"] > 0) | (cols["expired"] > 0) | (cols["stuck"] > 0))
+        stmt = stmt.order_by(order, dim).limit(limit)
+
+        with self.db.read() as conn:
+            rows = conn.execute(stmt).mappings().all()
+            host_attempts: dict[str, dict[str, Any]] = {}
+            if by == "host" and rows:
+                window_start = now - self.settings.alert_failure_window_seconds * 1000
+                hosts = [r["group"] for r in rows]
+                for host, total, ok, last_ok in conn.execute(
+                    select(
+                        attempts.c.url_host,
+                        func.count(),
+                        func.sum(attempts.c.success),
+                        func.max(
+                            case((attempts.c.success == 1, attempts.c.started_at), else_=None)
+                        ),
+                    )
+                    .where(attempts.c.url_host.in_(hosts), attempts.c.started_at >= window_start)
+                    .group_by(attempts.c.url_host)
+                ):
+                    host_attempts[host] = {
+                        "attempts": int(total),
+                        "failures": int(total) - int(ok or 0),
+                        "last_success_at": last_ok,
+                    }
+
+        items = []
+        for r in rows:
+            item: dict[str, Any] = {
+                "group": r["group"],
+                "total": int(r["total"] or 0),
+                "pending": int(r["pending"] or 0),
+                "delivered": int(r["delivered"] or 0),
+                "expired": int(r["expired"] or 0),
+                "cancelled": int(r["cancelled"] or 0),
+                "failing": int(r["failing"] or 0),
+                "stuck": int(r["stuck"] or 0),
+                "max_attempts": int(r["max_attempts"] or 0),
+                "oldest_pending_age_seconds": (now - r["oldest_pending"]) / 1000
+                if r["oldest_pending"]
+                else None,
+                "sample_error": r["last_error"],
+            }
+            item["problem"] = bool(item["failing"] or item["expired"] or item["stuck"])
+            if by == "host":
+                item["recent"] = host_attempts.get(
+                    r["group"], {"attempts": 0, "failures": 0, "last_success_at": None}
+                )
+            items.append(item)
+        return {"by": by, "sort": sort, "items": items}

@@ -1,0 +1,847 @@
+"""Regras da fila: sobrescrita por chave, reserva, confirmação atômica, retry, replay, secrets.
+
+Toda alteração de estado de entrega compara ``(id, revision, message_id, lease_token)``.
+Qualquer mudança no que deve ser entregue (nova revisão, replay, cancelamento) limpa o
+``lease_token``; assim o resultado de um envio antigo nunca altera o estado atual.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+from sqlalchemy import (
+    Connection,
+    and_,
+    bindparam,
+    delete,
+    exists,
+    func,
+    insert,
+    not_,
+    or_,
+    select,
+    update,
+)
+from sqlalchemy.exc import IntegrityError
+
+from .clock import Clock
+from .config import Settings
+from .crypto import SecretBox, generate_secret, new_message_id, new_token
+from .db import Database
+from .hashing import content_hash, encode_payload, normalize_url, url_host
+from .policy import DeliveryOverrides, Policy, backoff_seconds, resolve
+from .schema import attempts, labels, revisions, webhooks
+
+PENDING = "pending"
+DELIVERED = "delivered"
+EXPIRED = "expired"
+CANCELLED = "cancelled"
+STATUSES = (PENDING, DELIVERED, EXPIRED, CANCELLED)
+
+
+class ServiceError(Exception):
+    status_code = 400
+    code = "bad_request"
+
+    def __init__(self, message: str, **details: Any) -> None:
+        super().__init__(message)
+        self.message = message
+        self.details = details
+
+
+class NotFound(ServiceError):
+    status_code = 404
+    code = "not_found"
+
+
+class Conflict(ServiceError):
+    status_code = 409
+    code = "conflict"
+
+
+@dataclass
+class PutRequest:
+    key: str
+    url: str
+    payload: dict[str, Any]
+    source_version: int | None = None
+    event: str | None = None
+    labels: dict[str, str] | None = None
+    delivery: DeliveryOverrides | None = None
+    secret: str | None = None
+
+
+@dataclass
+class PutResult:
+    key: str
+    revision: int
+    status: str
+    changed: bool
+    created: bool
+    source_version: int | None
+    message_id: str
+
+
+@dataclass
+class Claim:
+    id: int
+    key: str
+    revision: int
+    message_id: str
+    lease_token: str
+    url: str
+    url_host: str
+    body: bytes
+    secrets: list[str]
+    attempts: int
+    policy: Policy
+    source_version: int | None
+    replay_of_revision: int | None
+    expires_at: int | None
+    event: str | None
+
+
+@dataclass
+class AttemptResult:
+    started_at: int
+    duration_ms: int
+    status_code: int | None
+    success: bool
+    error: str | None = None
+    response_excerpt: str | None = None
+
+
+@dataclass
+class Filters:
+    status: list[str] = field(default_factory=list)
+    event: str | None = None
+    host: str | None = None
+    key_prefix: str | None = None
+    labels: dict[str, str] = field(default_factory=dict)
+    min_attempts: int | None = None
+    in_flight: bool | None = None
+    has_error: bool | None = None
+    overdue_seconds: int | None = None
+    created_after: int | None = None
+    created_before: int | None = None
+    updated_after: int | None = None
+    updated_before: int | None = None
+
+
+PUBLIC_COLUMNS = [
+    c
+    for c in webhooks.c
+    if c.name not in {"secret_enc", "secret_prev_enc", "lease_token", "payload", "policy"}
+]
+
+
+class Repository:
+    def __init__(self, db: Database, settings: Settings, box: SecretBox, clock: Clock) -> None:
+        self.db = db
+        self.settings = settings
+        self.box = box
+        self.clock = clock
+
+    # ------------------------------------------------------------------ PUT
+    def put(self, req: PutRequest) -> PutResult:
+        last_error: IntegrityError | None = None
+        for _ in range(3):
+            try:
+                with self.db.write() as conn:
+                    return self._put(conn, req)
+            except IntegrityError as exc:  # corrida de inserção da mesma chave nova
+                last_error = exc
+        assert last_error is not None
+        raise last_error
+
+    def _put(self, conn: Connection, req: PutRequest) -> PutResult:
+        now = self.clock.now_ms()
+        url = normalize_url(req.url)
+        digest = content_hash(url, req.payload)
+        policy_json = req.delivery.to_json() if req.delivery else None
+
+        row = (
+            conn.execute(select(webhooks).where(webhooks.c.key == req.key).with_for_update())
+            .mappings()
+            .first()
+        )
+
+        if row is None:
+            policy = resolve(policy_json, self.settings)
+            message_id = new_message_id()
+            secret = req.secret or generate_secret()
+            webhook_id = conn.execute(
+                insert(webhooks)
+                .values(
+                    key=req.key,
+                    status=PENDING,
+                    revision=1,
+                    source_version=req.source_version,
+                    content_hash=digest,
+                    url=url,
+                    url_host=url_host(url),
+                    payload=encode_payload(req.payload),
+                    event=req.event,
+                    policy=policy_json,
+                    message_id=message_id,
+                    secret_enc=self.box.encrypt(secret),
+                    attempts=0,
+                    next_attempt_at=now,
+                    expires_at=now + policy.ttl_seconds * 1000,
+                    revision_created_at=now,
+                    created_at=now,
+                    updated_at=now,
+                    compacted=0,
+                )
+                .returning(webhooks.c.id)
+            ).scalar_one()
+            self._replace_labels(conn, webhook_id, req.labels or {})
+            self._add_revision(
+                conn, webhook_id, 1, req.source_version, digest, message_id, "revision", now
+            )
+            return PutResult(req.key, 1, PENDING, True, True, req.source_version, message_id)
+
+        current_sv = row["source_version"]
+        same_content = row["content_hash"] == digest
+        if current_sv is not None:
+            if req.source_version is None:
+                raise Conflict(
+                    "esta chave usa source_version; envie a versão da origem",
+                    current_source_version=current_sv,
+                )
+            if req.source_version < current_sv:
+                raise Conflict(
+                    "source_version menor que a atual",
+                    current_source_version=current_sv,
+                )
+            if req.source_version == current_sv and not same_content:
+                raise Conflict(
+                    "mesma source_version com conteúdo diferente",
+                    current_source_version=current_sv,
+                )
+
+        if same_content:
+            # Repetição: sem nova revisão e sem reenvio. Só avança a versão da origem se maior.
+            sv = row["source_version"]
+            if req.source_version is not None and (sv is None or req.source_version > sv):
+                conn.execute(
+                    update(webhooks)
+                    .where(webhooks.c.id == row["id"])
+                    .values(source_version=req.source_version, updated_at=now)
+                )
+                sv = req.source_version
+            return PutResult(
+                req.key, row["revision"], row["status"], False, False, sv, row["message_id"]
+            )
+
+        # Conteúdo novo: nova revisão, envio imediato, histórico operacional reiniciado.
+        new_policy_json = policy_json if req.delivery is not None else row["policy"]
+        policy = resolve(new_policy_json, self.settings)
+        revision = row["revision"] + 1
+        message_id = new_message_id()
+        values: dict[str, Any] = {
+            "status": PENDING,
+            "revision": revision,
+            "source_version": req.source_version
+            if req.source_version is not None
+            else row["source_version"],
+            "content_hash": digest,
+            "url": url,
+            "url_host": url_host(url),
+            "payload": encode_payload(req.payload),
+            "policy": new_policy_json,
+            "message_id": message_id,
+            "replay_of_revision": None,
+            "attempts": 0,
+            "next_attempt_at": now,
+            "expires_at": now + policy.ttl_seconds * 1000,
+            "lease_token": None,
+            "lease_expires_at": None,
+            "last_attempt_at": None,
+            "last_status_code": None,
+            "last_error": None,
+            "revision_created_at": now,
+            "updated_at": now,
+            "finished_at": None,
+            "finish_reason": None,
+            "compacted": 0,
+        }
+        if req.event is not None:
+            values["event"] = req.event
+        if req.secret is not None:
+            values["secret_enc"] = self.box.encrypt(req.secret)
+        conn.execute(update(webhooks).where(webhooks.c.id == row["id"]).values(**values))
+        if row["status"] == PENDING:
+            self._set_outcome(conn, row["id"], row["message_id"], "superseded")
+        if req.labels is not None or row["compacted"]:
+            self._replace_labels(conn, row["id"], req.labels or {})
+        self._add_revision(
+            conn, row["id"], revision, values["source_version"], digest, message_id, "revision", now
+        )
+        return PutResult(
+            req.key, revision, PENDING, True, False, values["source_version"], message_id
+        )
+
+    def _replace_labels(self, conn: Connection, webhook_id: int, data: dict[str, str]) -> None:
+        conn.execute(delete(labels).where(labels.c.webhook_id == webhook_id))
+        if data:
+            conn.execute(
+                insert(labels),
+                [{"webhook_id": webhook_id, "name": k, "value": v} for k, v in data.items()],
+            )
+
+    def _add_revision(
+        self,
+        conn: Connection,
+        webhook_id: int,
+        revision: int,
+        source_version: int | None,
+        digest: str,
+        message_id: str,
+        kind: str,
+        now: int,
+    ) -> None:
+        conn.execute(
+            insert(revisions).values(
+                webhook_id=webhook_id,
+                revision=revision,
+                source_version=source_version,
+                content_hash=digest,
+                message_id=message_id,
+                kind=kind,
+                created_at=now,
+            )
+        )
+        keep = self.settings.max_revisions_kept_per_key
+        self._trim(conn, revisions, webhook_id, keep)
+
+    def _trim(self, conn: Connection, table: Any, webhook_id: int, keep: int) -> None:
+        """Mantém só os ``keep`` registros mais recentes da chave."""
+        boundary = conn.execute(
+            select(table.c.id)
+            .where(table.c.webhook_id == webhook_id)
+            .order_by(table.c.id.desc())
+            .offset(keep)
+            .limit(1)
+        ).scalar()
+        if boundary is not None:
+            conn.execute(
+                delete(table).where(table.c.webhook_id == webhook_id, table.c.id <= boundary)
+            )
+
+    def _set_outcome(
+        self, conn: Connection, webhook_id: int, message_id: str, outcome: str
+    ) -> None:
+        conn.execute(
+            update(revisions)
+            .where(
+                revisions.c.webhook_id == webhook_id,
+                revisions.c.message_id == message_id,
+                revisions.c.outcome.is_(None),
+            )
+            .values(outcome=outcome)
+        )
+
+    # ---------------------------------------------------------------- Worker
+    def claim(self, limit: int, exclude_hosts: set[str] | None = None) -> list[Claim]:
+        """Reserva até ``limit`` entregas vencidas (FOR UPDATE SKIP LOCKED no PostgreSQL)."""
+        if limit <= 0:
+            return []
+        with self.db.write() as conn:
+            now = self.clock.now_ms()
+            conds = [
+                webhooks.c.status == PENDING,
+                webhooks.c.next_attempt_at <= now,
+                or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now),
+                or_(webhooks.c.expires_at.is_(None), webhooks.c.expires_at > now),
+            ]
+            if exclude_hosts:
+                conds.append(not_(webhooks.c.url_host.in_(sorted(exclude_hosts))))
+            rows = (
+                conn.execute(
+                    select(webhooks)
+                    .where(*conds)
+                    .order_by(webhooks.c.next_attempt_at)
+                    .limit(limit)
+                    .with_for_update(skip_locked=True)
+                )
+                .mappings()
+                .all()
+            )
+            if not rows:
+                return []
+            claims: list[Claim] = []
+            params = []
+            for row in rows:
+                policy = resolve(row["policy"], self.settings)
+                token = new_token()
+                lease = now + int(
+                    (policy.timeout_seconds + self.settings.lease_margin_seconds) * 1000
+                )
+                params.append({"b_id": row["id"], "b_token": token, "b_lease": lease})
+                secrets_ = [self.box.decrypt(row["secret_enc"])]
+                if row["secret_prev_enc"] and (row["secret_prev_until"] or 0) > now:
+                    secrets_.append(self.box.decrypt(row["secret_prev_enc"]))
+                claims.append(
+                    Claim(
+                        id=row["id"],
+                        key=row["key"],
+                        revision=row["revision"],
+                        message_id=row["message_id"],
+                        lease_token=token,
+                        url=row["url"],
+                        url_host=row["url_host"],
+                        body=(row["payload"] or "{}").encode(),
+                        secrets=secrets_,
+                        attempts=row["attempts"],
+                        policy=policy,
+                        source_version=row["source_version"],
+                        replay_of_revision=row["replay_of_revision"],
+                        expires_at=row["expires_at"],
+                        event=row["event"],
+                    )
+                )
+            conn.execute(
+                update(webhooks)
+                .where(webhooks.c.id == bindparam("b_id"))
+                .values(lease_token=bindparam("b_token"), lease_expires_at=bindparam("b_lease")),
+                params,
+            )
+            return claims
+
+    def record_attempt(self, claim: Claim, result: AttemptResult) -> str:
+        """Registra o resultado de um envio. Retorna delivered | failed | expired | superseded."""
+        with self.db.write() as conn:
+            now = self.clock.now_ms()
+            match = and_(
+                webhooks.c.id == claim.id,
+                webhooks.c.revision == claim.revision,
+                webhooks.c.message_id == claim.message_id,
+                webhooks.c.lease_token == claim.lease_token,
+                webhooks.c.status == PENDING,
+            )
+            common = {
+                "attempts": webhooks.c.attempts + 1,
+                "lease_token": None,
+                "lease_expires_at": None,
+                "last_attempt_at": result.started_at,
+                "last_status_code": result.status_code,
+                "last_error": result.error,
+                "updated_at": now,
+            }
+            if result.success:
+                updated = conn.execute(
+                    update(webhooks)
+                    .where(match)
+                    .values(
+                        **common,
+                        status=DELIVERED,
+                        next_attempt_at=None,
+                        finished_at=now,
+                        finish_reason="delivered",
+                    )
+                ).rowcount
+                outcome = "delivered" if updated else "superseded"
+                if updated:
+                    self._set_outcome(conn, claim.id, claim.message_id, "delivered")
+            else:
+                failures = claim.attempts + 1
+                policy = claim.policy
+                next_at = now + int(backoff_seconds(policy, failures) * 1000)
+                reason: str | None = None
+                if policy.max_attempts is not None and failures >= policy.max_attempts:
+                    reason = "max_attempts"
+                elif claim.expires_at is not None:
+                    if now >= claim.expires_at - 1000:
+                        reason = "ttl"
+                    else:
+                        # Garante uma última tentativa antes de expirar.
+                        next_at = min(next_at, claim.expires_at - 1000)
+                if reason:
+                    values = {
+                        **common,
+                        "status": EXPIRED,
+                        "next_attempt_at": None,
+                        "finished_at": now,
+                        "finish_reason": reason,
+                    }
+                else:
+                    values = {**common, "next_attempt_at": next_at}
+                updated = conn.execute(update(webhooks).where(match).values(**values)).rowcount
+                if not updated:
+                    outcome = "superseded"
+                elif reason:
+                    outcome = "expired"
+                    self._set_outcome(conn, claim.id, claim.message_id, "expired")
+                else:
+                    outcome = "failed"
+
+            still_exists = conn.execute(
+                select(webhooks.c.id).where(webhooks.c.id == claim.id)
+            ).scalar()
+            if still_exists is not None:
+                conn.execute(
+                    insert(attempts).values(
+                        webhook_id=claim.id,
+                        revision=claim.revision,
+                        message_id=claim.message_id,
+                        attempt=claim.attempts + 1,
+                        url_host=claim.url_host,
+                        started_at=result.started_at,
+                        duration_ms=result.duration_ms,
+                        status_code=result.status_code,
+                        success=1 if result.success else 0,
+                        outcome="delivered"
+                        if outcome == "delivered"
+                        else ("superseded" if outcome == "superseded" else "failed"),
+                        error=result.error,
+                        response_excerpt=result.response_excerpt,
+                    )
+                )
+                self._trim(conn, attempts, claim.id, self.settings.max_attempts_kept_per_key)
+            return outcome
+
+    def release(self, claim: Claim) -> None:
+        """Devolve uma reserva não enviada (ex.: desligamento) sem contar tentativa."""
+        with self.db.write() as conn:
+            conn.execute(
+                update(webhooks)
+                .where(
+                    webhooks.c.id == claim.id,
+                    webhooks.c.lease_token == claim.lease_token,
+                )
+                .values(lease_token=None, lease_expires_at=None)
+            )
+
+    # ------------------------------------------------------------ Operações
+    def _load_for_update(self, conn: Connection, key: str) -> Any:
+        row = (
+            conn.execute(select(webhooks).where(webhooks.c.key == key).with_for_update())
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise NotFound("chave não encontrada", key=key)
+        return row
+
+    def retry(self, key: str) -> dict[str, Any]:
+        """Antecipa a tentativa pendente. Em ``expired`` reabre a mesma revisão e message_id."""
+        with self.db.write() as conn:
+            now = self.clock.now_ms()
+            row = self._load_for_update(conn, key)
+            if row["status"] == PENDING:
+                conn.execute(
+                    update(webhooks)
+                    .where(webhooks.c.id == row["id"])
+                    .values(next_attempt_at=now, updated_at=now)
+                )
+            elif row["status"] == EXPIRED:
+                if row["payload"] is None:
+                    raise Conflict("payload já removido pela retenção; envie um novo PUT")
+                policy = resolve(row["policy"], self.settings)
+                conn.execute(
+                    update(webhooks)
+                    .where(webhooks.c.id == row["id"])
+                    .values(
+                        status=PENDING,
+                        attempts=0,
+                        next_attempt_at=now,
+                        expires_at=now + policy.ttl_seconds * 1000,
+                        finished_at=None,
+                        finish_reason=None,
+                        updated_at=now,
+                    )
+                )
+                conn.execute(
+                    update(revisions)
+                    .where(
+                        revisions.c.webhook_id == row["id"],
+                        revisions.c.message_id == row["message_id"],
+                    )
+                    .values(outcome=None)
+                )
+            elif row["status"] == DELIVERED:
+                raise Conflict("revisão já entregue; use /replay para reenviar explicitamente")
+            else:
+                raise Conflict("solicitação cancelada; envie um novo PUT para reativar")
+        return self.get(key)
+
+    def replay(self, key: str) -> dict[str, Any]:
+        """Reenvia a revisão entregue com nova identidade de mensagem (referenciando a original)."""
+        with self.db.write() as conn:
+            now = self.clock.now_ms()
+            row = self._load_for_update(conn, key)
+            if row["status"] != DELIVERED:
+                raise Conflict("replay só se aplica a revisão entregue", status=row["status"])
+            if row["payload"] is None:
+                raise Conflict("payload já removido pela retenção; envie um novo PUT")
+            policy = resolve(row["policy"], self.settings)
+            message_id = new_message_id()
+            conn.execute(
+                update(webhooks)
+                .where(webhooks.c.id == row["id"])
+                .values(
+                    status=PENDING,
+                    message_id=message_id,
+                    replay_of_revision=row["revision"],
+                    attempts=0,
+                    next_attempt_at=now,
+                    expires_at=now + policy.ttl_seconds * 1000,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    finished_at=None,
+                    finish_reason=None,
+                    updated_at=now,
+                )
+            )
+            self._add_revision(
+                conn,
+                row["id"],
+                row["revision"],
+                row["source_version"],
+                row["content_hash"],
+                message_id,
+                "replay",
+                now,
+            )
+        return self.get(key)
+
+    def cancel(self, key: str) -> dict[str, Any]:
+        with self.db.write() as conn:
+            now = self.clock.now_ms()
+            row = self._load_for_update(conn, key)
+            if row["status"] == PENDING:
+                conn.execute(
+                    update(webhooks)
+                    .where(webhooks.c.id == row["id"])
+                    .values(
+                        status=CANCELLED,
+                        next_attempt_at=None,
+                        lease_token=None,
+                        lease_expires_at=None,
+                        finished_at=now,
+                        finish_reason="cancelled",
+                        updated_at=now,
+                    )
+                )
+                self._set_outcome(conn, row["id"], row["message_id"], "cancelled")
+        return self.get(key)
+
+    # ---------------------------------------------------------------- Secrets
+    def get_secret(self, key: str) -> dict[str, Any]:
+        with self.db.read() as conn:
+            row = (
+                conn.execute(
+                    select(
+                        webhooks.c.secret_enc,
+                        webhooks.c.secret_prev_enc,
+                        webhooks.c.secret_prev_until,
+                    ).where(webhooks.c.key == key)
+                )
+                .mappings()
+                .first()
+            )
+        if row is None:
+            raise NotFound("chave não encontrada", key=key)
+        now = self.clock.now_ms()
+        previous = None
+        if row["secret_prev_enc"] and (row["secret_prev_until"] or 0) > now:
+            previous = {
+                "secret": self.box.decrypt(row["secret_prev_enc"]),
+                "valid_until": row["secret_prev_until"],
+            }
+        return {"key": key, "secret": self.box.decrypt(row["secret_enc"]), "previous": previous}
+
+    def rotate_secret(self, key: str, new_secret: str | None, grace_seconds: int) -> dict[str, Any]:
+        with self.db.write() as conn:
+            now = self.clock.now_ms()
+            row = self._load_for_update(conn, key)
+            conn.execute(
+                update(webhooks)
+                .where(webhooks.c.id == row["id"])
+                .values(
+                    secret_enc=self.box.encrypt(new_secret or generate_secret()),
+                    secret_prev_enc=row["secret_enc"] if grace_seconds > 0 else None,
+                    secret_prev_until=now + grace_seconds * 1000 if grace_seconds > 0 else None,
+                    updated_at=now,
+                )
+            )
+        return self.get_secret(key)
+
+    # ---------------------------------------------------------------- Leitura
+    def get(self, key: str, attempt_limit: int = 20) -> dict[str, Any]:
+        with self.db.read() as conn:
+            row = conn.execute(select(webhooks).where(webhooks.c.key == key)).mappings().first()
+            if row is None:
+                raise NotFound("chave não encontrada", key=key)
+            label_rows = conn.execute(
+                select(labels.c.name, labels.c.value).where(labels.c.webhook_id == row["id"])
+            ).all()
+            attempt_rows = (
+                conn.execute(
+                    select(attempts)
+                    .where(attempts.c.webhook_id == row["id"])
+                    .order_by(attempts.c.id.desc())
+                    .limit(attempt_limit)
+                )
+                .mappings()
+                .all()
+            )
+            revision_rows = (
+                conn.execute(
+                    select(revisions)
+                    .where(revisions.c.webhook_id == row["id"])
+                    .order_by(revisions.c.id.desc())
+                )
+                .mappings()
+                .all()
+            )
+        now = self.clock.now_ms()
+        data = self._public(row, {n: v for n, v in label_rows}, now)
+        data["payload"] = json.loads(row["payload"]) if row["payload"] is not None else None
+        data["delivery"] = resolve(row["policy"], self.settings).as_dict()
+        data["delivery_overrides"] = json.loads(row["policy"]) if row["policy"] else {}
+        data["attempt_log"] = [
+            {
+                "attempt": a["attempt"],
+                "revision": a["revision"],
+                "message_id": a["message_id"],
+                "started_at": a["started_at"],
+                "duration_ms": a["duration_ms"],
+                "status_code": a["status_code"],
+                "success": bool(a["success"]),
+                "outcome": a["outcome"],
+                "error": a["error"],
+                "response_excerpt": a["response_excerpt"],
+            }
+            for a in attempt_rows
+        ]
+        data["revisions"] = [
+            {
+                "revision": r["revision"],
+                "kind": r["kind"],
+                "message_id": r["message_id"],
+                "source_version": r["source_version"],
+                "content_hash": r["content_hash"],
+                "created_at": r["created_at"],
+                "outcome": r["outcome"],
+            }
+            for r in revision_rows
+        ]
+        return data
+
+    def _public(self, row: Any, label_map: dict[str, str], now: int) -> dict[str, Any]:
+        in_flight = bool(row["lease_token"]) and (row["lease_expires_at"] or 0) > now
+        return {
+            "key": row["key"],
+            "status": row["status"],
+            "revision": row["revision"],
+            "source_version": row["source_version"],
+            "content_hash": row["content_hash"],
+            "url": row["url"],
+            "host": row["url_host"],
+            "event": row["event"],
+            "labels": label_map,
+            "message_id": row["message_id"],
+            "replay_of_revision": row["replay_of_revision"],
+            "attempts": row["attempts"],
+            "in_flight": in_flight,
+            "next_attempt_at": row["next_attempt_at"],
+            "expires_at": row["expires_at"],
+            "last_attempt_at": row["last_attempt_at"],
+            "last_status_code": row["last_status_code"],
+            "last_error": row["last_error"],
+            "revision_created_at": row["revision_created_at"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+            "finished_at": row["finished_at"],
+            "finish_reason": row["finish_reason"],
+            "compacted": bool(row["compacted"]),
+        }
+
+    def filter_conditions(self, f: Filters) -> list[Any]:
+        now = self.clock.now_ms()
+        conds: list[Any] = []
+        if f.status:
+            conds.append(webhooks.c.status.in_(f.status))
+        if f.event is not None:
+            conds.append(webhooks.c.event == f.event)
+        if f.host is not None:
+            conds.append(webhooks.c.url_host == f.host.lower())
+        if f.key_prefix:
+            escaped = f.key_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            conds.append(webhooks.c.key.like(escaped + "%", escape="\\"))
+        for name, value in f.labels.items():
+            conds.append(
+                exists().where(
+                    labels.c.webhook_id == webhooks.c.id,
+                    labels.c.name == name,
+                    labels.c.value == value,
+                )
+            )
+        if f.min_attempts is not None:
+            conds.append(webhooks.c.attempts >= f.min_attempts)
+        if f.in_flight is not None:
+            flying = and_(webhooks.c.lease_token.is_not(None), webhooks.c.lease_expires_at > now)
+            conds.append(flying if f.in_flight else not_(flying))
+        if f.has_error is not None:
+            conds.append(
+                webhooks.c.last_error.is_not(None) | (webhooks.c.attempts > 0)
+                if f.has_error
+                else and_(webhooks.c.last_error.is_(None), webhooks.c.attempts == 0)
+            )
+        if f.overdue_seconds is not None:
+            conds.append(webhooks.c.status == PENDING)
+            conds.append(webhooks.c.revision_created_at <= now - f.overdue_seconds * 1000)
+        if f.created_after is not None:
+            conds.append(webhooks.c.created_at >= f.created_after)
+        if f.created_before is not None:
+            conds.append(webhooks.c.created_at < f.created_before)
+        if f.updated_after is not None:
+            conds.append(webhooks.c.updated_at >= f.updated_after)
+        if f.updated_before is not None:
+            conds.append(webhooks.c.updated_at < f.updated_before)
+        return conds
+
+    def list(
+        self, f: Filters, limit: int = 50, cursor: int | None = None, include_total: bool = False
+    ) -> dict[str, Any]:
+        conds = self.filter_conditions(f)
+        page_conds = list(conds)
+        if cursor is not None:
+            page_conds.append(webhooks.c.id < cursor)
+        with self.db.read() as conn:
+            rows = (
+                conn.execute(
+                    select(*PUBLIC_COLUMNS, webhooks.c.lease_token)
+                    .where(*page_conds)
+                    .order_by(webhooks.c.id.desc())
+                    .limit(limit + 1)
+                )
+                .mappings()
+                .all()
+            )
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            ids = [r["id"] for r in rows]
+            label_map: dict[int, dict[str, str]] = {i: {} for i in ids}
+            if ids:
+                for wid, name, value in conn.execute(
+                    select(labels.c.webhook_id, labels.c.name, labels.c.value).where(
+                        labels.c.webhook_id.in_(ids)
+                    )
+                ):
+                    label_map[wid][name] = value
+            total = None
+            if include_total:
+                total = conn.execute(
+                    select(func.count()).select_from(webhooks).where(*conds)
+                ).scalar_one()
+        now = self.clock.now_ms()
+        return {
+            "items": [self._public(r, label_map[r["id"]], now) for r in rows],
+            "next_cursor": str(rows[-1]["id"]) if has_more and rows else None,
+            "total": total,
+        }

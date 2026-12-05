@@ -1,0 +1,259 @@
+"""Worker de entrega: reserva snapshots, envia POST assinado e registra o resultado atomicamente."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import secrets
+import time
+from collections import Counter
+from collections.abc import Callable
+
+import httpx
+
+from . import __version__
+from .crypto import signature_header
+from .maintenance import Maintenance
+from .metrics import Metrics
+from .repository import AttemptResult, Claim, Repository
+
+log = logging.getLogger(__name__)
+
+HEARTBEAT_SECONDS = 10.0
+
+
+class Worker:
+    def __init__(
+        self,
+        repo: Repository,
+        maintenance: Maintenance,
+        metrics: Metrics,
+        mode: str = "worker",
+        transport: httpx.AsyncBaseTransport | None = None,
+        run_maintenance: bool = True,
+        alerts_sync: Callable[[], object] | None = None,
+    ) -> None:
+        self.repo = repo
+        self.settings = repo.settings
+        self.maintenance = maintenance
+        self.metrics = metrics
+        self.mode = mode
+        self.transport = transport
+        self.run_maintenance = run_maintenance
+        self.alerts_sync = alerts_sync
+        self.id = f"w_{secrets.token_hex(6)}"
+        self.started_at = repo.clock.now_ms()
+        self.wake = asyncio.Event()
+        self._inflight: set[asyncio.Task[None]] = set()
+        self._host_counts: Counter[str] = Counter()
+        self._stop = asyncio.Event()
+
+    def notify(self) -> None:
+        """Acorda o loop (chamado pela API no modo ``serve`` após um PUT)."""
+        self.wake.set()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.wake.set()
+
+    @property
+    def in_flight(self) -> int:
+        return len(self._inflight)
+
+    async def run(self) -> None:
+        s = self.settings
+        limits = httpx.Limits(
+            max_connections=s.concurrency, max_keepalive_connections=s.concurrency
+        )
+        async with httpx.AsyncClient(
+            limits=limits,
+            follow_redirects=False,
+            transport=self.transport,
+            headers={"user-agent": f"{s.user_agent}/{__version__}"},
+        ) as client:
+            background = [asyncio.create_task(self._heartbeat_loop())]
+            if self.run_maintenance:
+                background.append(asyncio.create_task(self._maintenance_loop()))
+            log.info("worker %s iniciado (concorrência %d)", self.id, s.concurrency)
+            try:
+                await self._loop(client)
+            finally:
+                await self._drain()
+                for task in background:
+                    task.cancel()
+                for task in background:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(self.maintenance.unregister, self.id)
+                log.info("worker %s finalizado", self.id)
+
+    async def _loop(self, client: httpx.AsyncClient) -> None:
+        s = self.settings
+        while not self._stop.is_set():
+            free = s.concurrency - len(self._inflight)
+            claimed = 0
+            if free > 0:
+                saturated = {h for h, c in self._host_counts.items() if c >= s.per_host_concurrency}
+                try:
+                    claims = await asyncio.to_thread(
+                        self.repo.claim, min(free, s.claim_batch), saturated
+                    )
+                except Exception:
+                    log.exception("falha ao reservar entregas")
+                    claims = []
+                claimed = len(claims)
+                for claim in claims:
+                    if self._host_counts[claim.url_host] >= s.per_host_concurrency:
+                        await asyncio.to_thread(self.repo.release, claim)
+                        continue
+                    self._start(client, claim)
+            if claimed and claimed >= min(free, s.claim_batch):
+                await asyncio.sleep(0)  # ainda há trabalho: continua sem esperar
+                continue
+            self.wake.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self.wake.wait(), timeout=s.poll_interval)
+
+    def _start(self, client: httpx.AsyncClient, claim: Claim) -> None:
+        self._host_counts[claim.url_host] += 1
+        task = asyncio.create_task(self._deliver(client, claim))
+        self._inflight.add(task)
+
+        def _done(t: asyncio.Task[None]) -> None:
+            self._inflight.discard(t)
+            self._host_counts[claim.url_host] -= 1
+            if self._host_counts[claim.url_host] <= 0:
+                del self._host_counts[claim.url_host]
+            self.wake.set()
+
+        task.add_done_callback(_done)
+
+    async def _deliver(self, client: httpx.AsyncClient, claim: Claim) -> None:
+        result = await self.send(client, claim)
+        try:
+            outcome = await asyncio.to_thread(self.repo.record_attempt, claim, result)
+        except Exception:
+            # A reserva expira sozinha e a entrega é tentada de novo (at-least-once).
+            log.exception("falha ao registrar resultado de %s", claim.key)
+            return
+        self.metrics.deliveries.labels(outcome=outcome).inc()
+        self.metrics.delivery_duration.observe(result.duration_ms / 1000)
+        if outcome != "delivered":
+            log.info(
+                "entrega %s rev=%d tentativa=%d -> %s (%s)",
+                claim.key,
+                claim.revision,
+                claim.attempts + 1,
+                outcome,
+                result.error or result.status_code,
+            )
+
+    async def send(self, client: httpx.AsyncClient, claim: Claim) -> AttemptResult:
+        timestamp = int(time.time())
+        headers = {
+            "content-type": "application/json",
+            "webhook-id": claim.message_id,
+            "webhook-timestamp": str(timestamp),
+            "webhook-signature": signature_header(
+                claim.secrets, claim.message_id, timestamp, claim.body
+            ),
+            "x-mensageiro-key": claim.key,
+            "x-mensageiro-revision": str(claim.revision),
+            "x-mensageiro-attempt": str(claim.attempts + 1),
+        }
+        if claim.source_version is not None:
+            headers["x-mensageiro-source-version"] = str(claim.source_version)
+        if claim.replay_of_revision is not None:
+            headers["x-mensageiro-replay-of-revision"] = str(claim.replay_of_revision)
+        if claim.event:
+            headers["x-mensageiro-event"] = claim.event
+
+        started_at = self.repo.clock.now_ms()
+        t0 = time.perf_counter()
+        status_code: int | None = None
+        error: str | None = None
+        excerpt: str | None = None
+        timeout = claim.policy.timeout_seconds
+        try:
+            async with asyncio.timeout(timeout):
+                async with client.stream(
+                    "POST", claim.url, content=claim.body, headers=headers, timeout=timeout
+                ) as response:
+                    status_code = response.status_code
+                    excerpt = await self._read_excerpt(response)
+        except TimeoutError:
+            error = f"timeout após {timeout:g}s"
+        except httpx.TimeoutException as exc:
+            error = f"timeout: {type(exc).__name__}"
+        except httpx.HTTPError as exc:
+            error = f"{type(exc).__name__}: {exc}"[:500]
+        except Exception as exc:  # nunca derruba o worker por um destino
+            error = f"{type(exc).__name__}: {exc}"[:500]
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        success = status_code is not None and status_code in claim.policy.success_status_codes
+        if status_code is not None and not success:
+            error = f"HTTP {status_code}"
+        if success:
+            excerpt = None  # só guardamos resposta de falhas
+        return AttemptResult(
+            started_at=started_at,
+            duration_ms=duration_ms,
+            status_code=status_code,
+            success=success,
+            error=error,
+            response_excerpt=excerpt,
+        )
+
+    async def _read_excerpt(self, response: httpx.Response) -> str | None:
+        limit = self.settings.response_excerpt_bytes
+        if limit <= 0:
+            return None
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in response.aiter_raw():
+            chunks.append(chunk)
+            size += len(chunk)
+            if size >= limit:
+                break
+        data = b"".join(chunks)[:limit]
+        return data.decode("utf-8", errors="replace") if data else None
+
+    async def _drain(self) -> None:
+        if not self._inflight:
+            return
+        log.info("aguardando %d entregas em trânsito", len(self._inflight))
+        _, pending = await asyncio.wait(
+            set(self._inflight), timeout=self.settings.shutdown_grace_seconds
+        )
+        for task in pending:
+            task.cancel()  # a reserva expira e outra tentativa acontece depois
+
+    async def _heartbeat_loop(self) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(
+                    self.maintenance.heartbeat,
+                    self.id,
+                    self.mode,
+                    len(self._inflight),
+                    self.started_at,
+                )
+            except Exception:
+                log.exception("falha no heartbeat")
+            await asyncio.sleep(HEARTBEAT_SECONDS)
+
+    async def _maintenance_loop(self) -> None:
+        await asyncio.sleep(1)
+        while True:
+            try:
+                result = await asyncio.to_thread(self.maintenance.run_once)
+                for kind, value in result.items():
+                    if isinstance(value, int) and value:
+                        self.metrics.maintenance_runs.labels(kind=kind).inc(value)
+                if self.alerts_sync is not None and not result.get("skipped"):
+                    await asyncio.to_thread(self.alerts_sync)
+            except Exception:
+                log.exception("falha na manutenção")
+            await asyncio.sleep(self.settings.maintenance_interval)

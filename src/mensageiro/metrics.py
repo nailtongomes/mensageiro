@@ -1,0 +1,119 @@
+"""Métricas Prometheus: contadores do processo + gauges lidos do banco (com cache curto)."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
+
+from prometheus_client import CollectorRegistry, Counter, Histogram
+from prometheus_client.core import GaugeMetricFamily, Metric
+from prometheus_client.registry import Collector
+
+if TYPE_CHECKING:
+    from .alerts import Alerts
+    from .stats import Stats
+
+
+class Metrics:
+    def __init__(self) -> None:
+        self.registry = CollectorRegistry(auto_describe=True)
+        self.puts = Counter(
+            "mensageiro_puts_total",
+            "Solicitações PUT por resultado",
+            ["result"],
+            registry=self.registry,
+        )
+        self.deliveries = Counter(
+            "mensageiro_delivery_attempts_total",
+            "Tentativas de entrega por resultado",
+            ["outcome"],
+            registry=self.registry,
+        )
+        self.delivery_duration = Histogram(
+            "mensageiro_delivery_duration_seconds",
+            "Duração das chamadas HTTP de entrega",
+            buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60),
+            registry=self.registry,
+        )
+        self.http_requests = Counter(
+            "mensageiro_http_requests_total",
+            "Requisições recebidas pela API",
+            ["method", "route", "status"],
+            registry=self.registry,
+        )
+        self.http_latency = Histogram(
+            "mensageiro_http_request_duration_seconds",
+            "Latência da API",
+            ["route"],
+            buckets=(0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5),
+            registry=self.registry,
+        )
+        self.maintenance_runs = Counter(
+            "mensageiro_maintenance_items_total",
+            "Itens processados pela manutenção",
+            ["kind"],
+            registry=self.registry,
+        )
+
+    def attach_db(self, stats: Stats, alerts: Alerts, cache_seconds: float = 5.0) -> None:
+        self.registry.register(_DbCollector(stats, alerts, cache_seconds))
+
+
+class _DbCollector(Collector):
+    def __init__(self, stats: Stats, alerts: Alerts, cache_seconds: float) -> None:
+        self.stats = stats
+        self.alerts = alerts
+        self.cache_seconds = cache_seconds
+        self._cached: tuple[float, list[Metric]] | None = None
+
+    def describe(self) -> Iterable[Metric]:
+        return []
+
+    def collect(self) -> Iterable[Metric]:
+        now = time.monotonic()
+        if self._cached and now - self._cached[0] < self.cache_seconds:
+            return self._cached[1]
+        metrics = self._build()
+        self._cached = (now, metrics)
+        return metrics
+
+    def _build(self) -> list[Metric]:
+        summary: dict[str, Any] = self.stats.summary(
+            window_seconds=self.stats.settings.alert_failure_window_seconds
+        )
+        out: list[Metric] = []
+        g = GaugeMetricFamily("mensageiro_webhooks", "Chaves por status", labels=["status"])
+        for status, count in summary["by_status"].items():
+            g.add_metric([status], count)
+        out.append(g)
+        p = summary["pending"]
+        for name, help_, value in (
+            ("mensageiro_pending_due", "Pendentes vencidos aguardando worker", p["due"]),
+            ("mensageiro_pending_in_flight", "Entregas em trânsito", p["in_flight"]),
+            ("mensageiro_pending_retrying", "Pendentes com ao menos uma falha", p["retrying"]),
+            ("mensageiro_pending_expiring_soon", "Pendentes perto de expirar", p["expiring_soon"]),
+            (
+                "mensageiro_pending_oldest_age_seconds",
+                "Idade da revisão pendente mais antiga",
+                p["oldest_age_seconds"] or 0,
+            ),
+            (
+                "mensageiro_pending_oldest_due_lag_seconds",
+                "Espera da entrega vencida mais antiga",
+                p["oldest_due_lag_seconds"] or 0,
+            ),
+            (
+                "mensageiro_workers_alive",
+                "Workers com heartbeat recente",
+                sum(1 for w in summary["workers"] if w["alive"]),
+            ),
+            ("mensageiro_db_size_bytes", "Tamanho do banco", summary["db_size_bytes"] or 0),
+        ):
+            out.append(GaugeMetricFamily(name, help_, value=value))
+        alerts = self.alerts.evaluate(summary)
+        a = GaugeMetricFamily("mensageiro_alerts_firing", "Alertas ativos", labels=["severity"])
+        for sev in ("critical", "warning"):
+            a.add_metric([sev], sum(1 for x in alerts if x.severity == sev))
+        out.append(a)
+        return out

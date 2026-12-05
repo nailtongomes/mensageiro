@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mensageiro · painel</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --text: #1d2330; --muted: #667085; --line: #e4e7ec;
+    --ok: #12805c; --warn: #b54708; --crit: #c01048; --accent: #2e5aac; --chip: #eef2f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1218; --panel: #171b23; --text: #e6e9ef; --muted: #98a2b3; --line: #2a303b;
+      --ok: #3ccb8f; --warn: #f5a524; --crit: #f0507a; --accent: #7aa2f7; --chip: #222835;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px;
+           border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 650; }
+  header .grow { flex: 1; }
+  main { padding: 16px 20px 40px; max-width: 1400px; margin: 0 auto; display: grid; gap: 16px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+               margin: 0 0 10px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px;
+          font-weight: 600; font-size: 12px; background: var(--chip); }
+  .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .ok { color: var(--ok); } .warning { color: var(--warn); } .critical { color: var(--crit); }
+  .muted { color: var(--muted); }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .kpi { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  .kpi .label { color: var(--muted); font-size: 12px; }
+  .kpi .value { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .kpi.warn .value { color: var(--warn); } .kpi.crit .value { color: var(--crit); }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; }
+  tr.click { cursor: pointer; } tr.click:hover { background: var(--chip); }
+  td.num, th.num { text-align: right; }
+  .err { color: var(--crit); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  input, select, button { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line);
+                          border-radius: 6px; padding: 5px 8px; }
+  button { cursor: pointer; } button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.danger { color: var(--crit); }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
+  .filters input { width: 150px; }
+  .alert { border-left: 4px solid; padding: 8px 12px; margin-bottom: 8px; border-radius: 4px; background: var(--chip); }
+  .alert.critical { border-color: var(--crit); } .alert.warning { border-color: var(--warn); }
+  .alert b { color: var(--text); } .alert div { color: var(--text); }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+  #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(720px, 100%); background: var(--panel);
+            border-left: 1px solid var(--line); box-shadow: -8px 0 24px rgba(0,0,0,.15); padding: 16px 20px;
+            overflow: auto; transform: translateX(100%); transition: transform .15s; z-index: 5; }
+  #drawer.open { transform: none; }
+  pre { background: var(--chip); padding: 10px; border-radius: 6px; overflow: auto; max-height: 280px; font-size: 12px; }
+  dl { display: grid; grid-template-columns: 170px 1fr; gap: 4px 12px; margin: 0; }
+  dt { color: var(--muted); } dd { margin: 0; word-break: break-all; }
+  #login { max-width: 420px; margin: 80px auto; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .chip { background: var(--chip); border-radius: 4px; padding: 1px 6px; font-size: 12px; margin-right: 4px; }
+  .empty { color: var(--muted); padding: 8px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>mensageiro</h1>
+  <span id="overall" class="pill ok">carregando</span>
+  <span id="meta" class="muted"></span>
+  <span class="grow"></span>
+  <label class="muted"><input type="checkbox" id="auto" checked> atualizar a cada 10s</label>
+  <button id="refresh">Atualizar</button>
+  <button id="logout">Sair</button>
+</header>
+
+<div id="login" hidden>
+  <section>
+    <h2>Acesso</h2>
+    <p class="muted">Informe um token de <code>MENSAGEIRO_API_TOKENS</code>. Ele fica só neste navegador.</p>
+    <div class="row"><input id="token" type="password" placeholder="token" style="flex:1">
+      <button class="primary" id="enter">Entrar</button></div>
+    <p id="loginerr" class="critical"></p>
+  </section>
+</div>
+
+<main id="app" hidden>
+  <section>
+    <h2>Saúde <span id="window" class="muted"></span></h2>
+    <div class="kpis" id="kpis"></div>
+  </section>
+
+  <section>
+    <h2>Alertas</h2>
+    <div id="alerts"></div>
+  </section>
+
+  <div class="grid2">
+    <section>
+      <h2>Agrupar</h2>
+      <div class="filters">
+        <select id="g-by">
+          <option value="host">destino (host)</option>
+          <option value="event">evento</option>
+          <option value="status">status</option>
+          <option value="label">label…</option>
+        </select>
+        <input id="g-label" placeholder="nome da label (ex.: user_id)" hidden>
+        <select id="g-sort">
+          <option value="pending">mais pendentes</option>
+          <option value="failing">mais falhando</option>
+          <option value="expired">mais expirados</option>
+          <option value="oldest_pending_age">pendência mais antiga</option>
+          <option value="total">total</option>
+        </select>
+        <label class="muted"><input type="checkbox" id="g-problems"> só com problemas</label>
+      </div>
+      <table><thead><tr><th>grupo</th><th class="num">pend.</th><th class="num">falhando</th>
+        <th class="num">expirados</th><th class="num">entregues</th><th class="num">mais antigo</th></tr></thead>
+        <tbody id="groups"></tbody></table>
+    </section>
+
+    <section>
+      <h2>Workers</h2>
+      <table><thead><tr><th>id</th><th>modo</th><th>host</th><th class="num">em trânsito</th><th class="num">heartbeat</th></tr></thead>
+        <tbody id="workers"></tbody></table>
+    </section>
+  </div>
+
+  <section>
+    <h2>Webhooks <span id="total" class="muted"></span></h2>
+    <div class="filters">
+      <select id="f-status">
+        <option value="">todos os status</option>
+        <option value="pending" selected>pending</option>
+        <option value="delivered">delivered</option>
+        <option value="expired">expired</option>
+        <option value="cancelled">cancelled</option>
+      </select>
+      <input id="f-key" placeholder="prefixo da chave">
+      <input id="f-event" placeholder="evento">
+      <input id="f-host" placeholder="host destino">
+      <input id="f-label" placeholder="label nome:valor">
+      <input id="f-min" placeholder="mín. tentativas" type="number" min="0" style="width:120px">
+      <button class="primary" id="f-apply">Filtrar</button>
+      <button id="f-clear">Limpar</button>
+    </div>
+    <table><thead><tr><th>chave</th><th>status</th><th class="num">rev</th><th class="num">tent.</th>
+      <th>evento</th><th>destino</th><th>último erro</th><th>próxima</th><th>atualizado</th></tr></thead>
+      <tbody id="list"></tbody></table>
+    <div class="row" style="margin-top:10px"><button id="more" hidden>Carregar mais</button></div>
+  </section>
+</main>
+
+<aside id="drawer"></aside>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const store = window.localStorage;
+let token = store.getItem("mensageiro.token") || "";
+let cursor = null;
+let timer = null;
+
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === "class") el.className = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (v !== undefined && v !== null && v !== false) el.setAttribute(k, v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { ...opts, headers: { authorization: "Bearer " + token, ...(opts.headers || {}) } });
+  if (res.status === 401) { showLogin("Token inválido."); throw new Error("401"); }
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.message || body.detail || ("HTTP " + res.status));
+  return body;
+}
+
+function age(seconds) {
+  if (seconds === null || seconds === undefined) return "—";
+  const s = Math.abs(seconds);
+  if (s < 60) return Math.round(s) + "s";
+  if (s < 3600) return Math.round(s / 60) + "min";
+  if (s < 86400) return (s / 3600).toFixed(1) + "h";
+  return (s / 86400).toFixed(1) + "d";
+}
+function when(ms) {
+  if (!ms) return "—";
+  const d = (ms - Date.now()) / 1000;
+  return d >= 0 ? "em " + age(d) : "há " + age(d);
+}
+function dt(ms) { return ms ? new Date(ms).toLocaleString() : "—"; }
+function bytes(n) {
+  if (n === null || n === undefined) return "—";
+  const u = ["B", "KiB", "MiB", "GiB", "TiB"]; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return n.toFixed(i ? 1 : 0) + " " + u[i];
+}
+function pct(x) { return x === null || x === undefined ? "—" : (x * 100).toFixed(1) + "%"; }
+
+function showLogin(msg) {
+  $("app").hidden = true; $("login").hidden = false; $("loginerr").textContent = msg || "";
+  if (timer) clearInterval(timer);
+}
+
+async function loadSummary() {
+  const [s, a] = await Promise.all([api("/v1/stats/summary"), api("/v1/alerts")]);
+  const p = s.pending, w = s.window;
+  const overall = $("overall");
+  overall.className = "pill " + a.status;
+  overall.textContent = { ok: "saudável", warning: "atenção", critical: "crítico" }[a.status];
+  const alive = s.workers.filter((x) => x.alive).length;
+  $("meta").textContent = `${s.backend} · ${alive} worker(s) ativo(s) · ${new Date().toLocaleTimeString()}`;
+  $("window").textContent = "(janela: última " + age(s.window_seconds) + ")";
+  const k = (label, value, cls) => h("div", { class: "kpi " + (cls || "") }, h("div", { class: "label" }, label), h("div", { class: "value" }, value));
+  $("kpis").replaceChildren(
+    k("Pendentes", p.total),
+    k("Vencidos aguardando", p.due, p.due > 0 && (p.oldest_due_lag_seconds || 0) > 60 ? "warn" : ""),
+    k("Em trânsito", p.in_flight),
+    k("Em retentativa", p.retrying, p.retrying ? "warn" : ""),
+    k("Expiram em breve", p.expiring_soon, p.expiring_soon ? "crit" : ""),
+    k("Pendente mais antigo", age(p.oldest_age_seconds)),
+    k("Entregues", w.delivered),
+    k("Expirados", w.expired, w.expired ? "crit" : ""),
+    k("Taxa de falha", pct(w.failure_rate), (w.failure_rate || 0) > 0.5 ? "warn" : ""),
+    k("Atraso p95 até entrega", age(w.delivery_lag_seconds.p95)),
+    k("HTTP p95", w.attempt_duration_ms.p95 === null ? "—" : Math.round(w.attempt_duration_ms.p95) + " ms"),
+    k("Banco", bytes(s.db_size_bytes)),
+  );
+  $("alerts").replaceChildren(...(a.alerts.length ? a.alerts.map((x) =>
+    h("div", { class: "alert " + x.severity },
+      h("b", {}, x.title), " ", h("span", { class: "pill " + x.severity }, x.severity),
+      x.since ? h("span", { class: "muted" }, " desde " + dt(x.since)) : null,
+      h("div", {}, x.message),
+      x.labels && x.labels.host ? h("button", { onclick: () => { $("f-host").value = x.labels.host; $("f-status").value = "pending"; loadList(true); } }, "ver webhooks deste destino") : null,
+    )) : [h("div", { class: "empty" }, "Nenhum alerta. Tudo certo.")]));
+  $("workers").replaceChildren(...(s.workers.length ? s.workers.map((x) =>
+    h("tr", {}, h("td", {}, x.id), h("td", {}, x.mode), h("td", {}, x.hostname), h("td", { class: "num" }, x.in_flight),
+      h("td", { class: "num " + (x.alive ? "ok" : "critical") }, "há " + age(x.heartbeat_age_seconds))))
+    : [h("tr", {}, h("td", { colspan: 5, class: "critical" }, "Nenhum worker registrado."))]));
+}
+
+async function loadGroups() {
+  let by = $("g-by").value;
+  $("g-label").hidden = by !== "label";
+  if (by === "label") {
+    const name = $("g-label").value.trim();
+    if (!name) { $("groups").replaceChildren(h("tr", {}, h("td", { colspan: 6, class: "empty" }, "Informe o nome da label."))); return; }
+    by = "label:" + name;
+  }
+  const q = new URLSearchParams({ by, sort: $("g-sort").value, only_problems: $("g-problems").checked, limit: 30 });
+  const g = await api("/v1/stats/groups?" + q);
+  $("groups").replaceChildren(...(g.items.length ? g.items.map((x) =>
+    h("tr", { class: "click", onclick: () => filterByGroup(by, x.group) },
+      h("td", {}, x.group === null ? "(vazio)" : x.group, x.problem ? h("span", { class: "chip critical" }, "problema") : null),
+      h("td", { class: "num" }, x.pending), h("td", { class: "num " + (x.failing ? "warning" : "") }, x.failing),
+      h("td", { class: "num " + (x.expired ? "critical" : "") }, x.expired), h("td", { class: "num" }, x.delivered),
+      h("td", { class: "num" }, age(x.oldest_pending_age_seconds))))
+    : [h("tr", {}, h("td", { colspan: 6, class: "empty" }, "Nada aqui."))]));
+}
+
+function filterByGroup(by, value) {
+  ["f-host", "f-event", "f-label"].forEach((id) => $(id).value = "");
+  if (by === "host") $("f-host").value = value;
+  else if (by === "event") $("f-event").value = value || "";
+  else if (by === "status") $("f-status").value = value;
+  else if (by.startsWith("label:")) $("f-label").value = by.slice(6) + ":" + value;
+  loadList(true);
+  $("list").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function listQuery() {
+  const q = new URLSearchParams({ limit: 50, include_total: true });
+  const st = $("f-status").value; if (st) q.append("status", st);
+  if ($("f-key").value) q.set("key_prefix", $("f-key").value);
+  if ($("f-event").value) q.set("event", $("f-event").value);
+  if ($("f-host").value) q.set("host", $("f-host").value);
+  if ($("f-label").value) q.append("label", $("f-label").value);
+  if ($("f-min").value) q.set("min_attempts", $("f-min").value);
+  return q;
+}
+
+async function loadList(reset) {
+  const q = listQuery();
+  if (!reset && cursor) q.set("cursor", cursor);
+  const r = await api("/v1/webhooks?" + q);
+  const rows = r.items.map((x) => h("tr", { class: "click", onclick: () => openDetail(x.key) },
+    h("td", {}, x.key), h("td", { class: { delivered: "ok", expired: "critical", pending: x.attempts ? "warning" : "" }[x.status] || "muted" }, x.status + (x.in_flight ? " ↗" : "")),
+    h("td", { class: "num" }, x.revision), h("td", { class: "num" }, x.attempts), h("td", {}, x.event || "—"),
+    h("td", {}, x.host), h("td", { class: "err", title: x.last_error || "" }, x.last_error || ""),
+    h("td", {}, x.status === "pending" ? when(x.next_attempt_at) : "—"), h("td", {}, when(x.updated_at))));
+  if (reset) $("list").replaceChildren(...rows); else $("list").append(...rows);
+  if (reset && !rows.length) $("list").replaceChildren(h("tr", {}, h("td", { colspan: 9, class: "empty" }, "Nenhum webhook com esses filtros.")));
+  cursor = r.next_cursor; $("more").hidden = !cursor;
+  if (r.total !== null) $("total").textContent = "(" + r.total + ")";
+}
+
+async function act(key, path, method, confirmMsg) {
+  if (confirmMsg && !confirm(confirmMsg)) return;
+  try { await api("/v1/webhooks/" + encodeURIComponent(key) + path, { method }); await openDetail(key); refresh(); }
+  catch (e) { alert(e.message); }
+}
+
+async function openDetail(key) {
+  const d = await api("/v1/webhooks/" + encodeURIComponent(key) + "?attempts=50");
+  const field = (k, v) => [h("dt", {}, k), h("dd", {}, v === null || v === undefined || v === "" ? "—" : v)];
+  const drawer = $("drawer");
+  drawer.replaceChildren(
+    h("div", { class: "row" }, h("h2", { style: "margin:0;flex:1" }, d.key), h("button", { onclick: () => drawer.classList.remove("open") }, "Fechar")),
+    h("div", { class: "row", style: "margin:12px 0" },
+      d.status === "pending" || d.status === "expired" ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST") }, d.status === "expired" ? "Reabrir (retry)" : "Tentar agora") : null,
+      d.status === "delivered" ? h("button", { onclick: () => act(d.key, "/replay", "POST", "Reenviar a revisão entregue com nova identidade de mensagem?") }, "Replay") : null,
+      d.status === "pending" ? h("button", { class: "danger", onclick: () => act(d.key, "", "DELETE", "Cancelar esta solicitação?") }, "Cancelar") : null),
+    h("dl", {},
+      field("status", d.status + (d.finish_reason ? " (" + d.finish_reason + ")" : "")), field("revisão", d.revision),
+      field("source_version", d.source_version), field("message_id", d.message_id),
+      field("replay da revisão", d.replay_of_revision), field("evento", d.event), field("destino", d.url),
+      field("labels", Object.entries(d.labels).map(([k, v]) => h("span", { class: "chip" }, k + "=" + v))),
+      field("tentativas", d.attempts), field("próxima tentativa", d.status === "pending" ? dt(d.next_attempt_at) + " (" + when(d.next_attempt_at) + ")" : null),
+      field("expira", d.status === "pending" ? dt(d.expires_at) + " (" + when(d.expires_at) + ")" : null),
+      field("último status HTTP", d.last_status_code), field("último erro", d.last_error),
+      field("revisão criada", dt(d.revision_created_at)), field("criado", dt(d.created_at)), field("finalizado", dt(d.finished_at)),
+      field("política", JSON.stringify(d.delivery))),
+    h("h3", {}, "Payload atual"), h("pre", {}, d.payload === null ? "(removido pela retenção)" : JSON.stringify(d.payload, null, 2)),
+    h("h3", {}, "Tentativas"),
+    d.attempt_log.length ? h("table", {}, h("thead", {}, h("tr", {}, ["#", "rev", "início", "ms", "HTTP", "resultado", "erro"].map((t) => h("th", {}, t)))),
+      h("tbody", {}, d.attempt_log.map((a) => h("tr", {}, h("td", {}, a.attempt), h("td", {}, a.revision), h("td", {}, dt(a.started_at)),
+        h("td", {}, a.duration_ms), h("td", {}, a.status_code ?? "—"),
+        h("td", { class: a.outcome === "delivered" ? "ok" : (a.outcome === "failed" ? "critical" : "muted") }, a.outcome),
+        h("td", { title: a.response_excerpt || "" }, a.error || ""))))) : h("div", { class: "empty" }, "Sem tentativas registradas."),
+    h("h3", {}, "Revisões"),
+    h("table", {}, h("thead", {}, h("tr", {}, ["rev", "tipo", "source_version", "criada", "resultado"].map((t) => h("th", {}, t)))),
+      h("tbody", {}, d.revisions.map((r) => h("tr", {}, h("td", {}, r.revision), h("td", {}, r.kind), h("td", {}, r.source_version ?? "—"),
+        h("td", {}, dt(r.created_at)), h("td", {}, r.outcome || "em aberto"))))),
+  );
+  drawer.classList.add("open");
+}
+
+async function refresh() {
+  try { await Promise.all([loadSummary(), loadGroups()]); } catch (e) { if (e.message !== "401") $("meta").textContent = "erro: " + e.message; }
+}
+
+async function start() {
+  $("login").hidden = true; $("app").hidden = false;
+  await refresh(); await loadList(true).catch(() => {});
+  if (timer) clearInterval(timer);
+  timer = setInterval(() => { if ($("auto").checked) refresh(); }, 10000);
+}
+
+$("enter").onclick = () => { token = $("token").value.trim(); store.setItem("mensageiro.token", token); start(); };
+$("token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("enter").click(); });
+$("logout").onclick = () => { store.removeItem("mensageiro.token"); token = ""; showLogin(); };
+$("refresh").onclick = () => { refresh(); loadList(true); };
+$("f-apply").onclick = () => loadList(true);
+$("f-clear").onclick = () => { ["f-key", "f-event", "f-host", "f-label", "f-min"].forEach((id) => $(id).value = ""); $("f-status").value = ""; loadList(true); };
+$("more").onclick = () => loadList(false);
+["g-by", "g-sort", "g-problems"].forEach((id) => $(id).addEventListener("change", loadGroups));
+$("g-label").addEventListener("change", loadGroups);
+if (token) start(); else showLogin();
+</script>
+</body>
+</html>

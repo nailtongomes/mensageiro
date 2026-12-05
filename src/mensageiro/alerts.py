@@ -1,0 +1,319 @@
+"""Alertas calculados do estado do banco, com histórico de início e notificação opcional."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import httpx
+from sqlalchemy import case, delete, func, insert, select, update
+
+from . import __version__
+from .repository import EXPIRED, PENDING, Filters
+from .schema import alert_state, webhooks
+from .stats import Stats
+
+log = logging.getLogger(__name__)
+
+SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
+
+
+@dataclass
+class Alert:
+    id: str
+    severity: str
+    title: str
+    message: str
+    value: float | int | None = None
+    threshold: float | int | None = None
+    labels: dict[str, str] = field(default_factory=dict)
+    since: int | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+class Alerts:
+    def __init__(self, stats: Stats) -> None:
+        self.stats = stats
+        self.settings = stats.settings
+        self.db = stats.db
+        self.clock = stats.clock
+
+    def evaluate(self, summary: dict[str, Any] | None = None) -> list[Alert]:
+        s = self.settings
+        now = self.clock.now_ms()
+        summary = summary or self.stats.summary(window_seconds=s.alert_failure_window_seconds)
+        pending = summary["pending"]
+        alerts: list[Alert] = []
+
+        alive = [w for w in summary["workers"] if w["alive"]]
+        if not alive:
+            alerts.append(
+                Alert(
+                    "worker_down",
+                    "critical",
+                    "Nenhum worker ativo",
+                    f"Nenhum worker enviou heartbeat nos últimos {s.alert_worker_stale_seconds}s. "
+                    "Nada está sendo entregue.",
+                    value=0,
+                    threshold=1,
+                )
+            )
+
+        lag = pending["oldest_due_lag_seconds"]
+        if lag is not None and lag > s.alert_delivery_lag_seconds:
+            alerts.append(
+                Alert(
+                    "delivery_lag",
+                    "critical" if lag > 4 * s.alert_delivery_lag_seconds else "warning",
+                    "Entregas atrasadas na fila",
+                    f"A entrega vencida mais antiga espera há {lag:.0f}s por um worker "
+                    "(capacidade insuficiente ou worker travado).",
+                    value=round(lag, 1),
+                    threshold=s.alert_delivery_lag_seconds,
+                )
+            )
+
+        if pending["due"] > s.alert_backlog_due:
+            alerts.append(
+                Alert(
+                    "backlog_due",
+                    "warning",
+                    "Backlog de entregas vencidas",
+                    f"{pending['due']} entregas aguardando envio agora.",
+                    value=pending["due"],
+                    threshold=s.alert_backlog_due,
+                )
+            )
+
+        oldest = pending["oldest_age_seconds"]
+        if oldest is not None and oldest > s.alert_stuck_pending_seconds:
+            stuck = self._count_stuck(now)
+            alerts.append(
+                Alert(
+                    "stuck_pending",
+                    "warning",
+                    "Webhooks pendentes há muito tempo",
+                    f"{stuck} webhooks seguem sem confirmação há mais de "
+                    f"{s.alert_stuck_pending_seconds // 3600}h.",
+                    value=stuck,
+                    threshold=0,
+                )
+            )
+
+        if pending["expiring_soon"] > 0:
+            alerts.append(
+                Alert(
+                    "expiring_soon",
+                    "warning",
+                    "Webhooks perto de expirar",
+                    f"{pending['expiring_soon']} webhooks expiram nas próximas "
+                    f"{s.alert_expiring_within_seconds // 3600}h sem confirmação.",
+                    value=pending["expiring_soon"],
+                    threshold=0,
+                )
+            )
+
+        expired_recent = self._count_expired_since(now - 86_400_000)
+        if expired_recent:
+            alerts.append(
+                Alert(
+                    "expired_recently",
+                    "critical",
+                    "Webhooks expirados sem entrega",
+                    f"{expired_recent} webhooks expiraram sem confirmação nas últimas 24h. "
+                    "Use /retry para reabrir se ainda fizer sentido.",
+                    value=expired_recent,
+                    threshold=0,
+                )
+            )
+
+        window = summary["window"]
+        rate = window["failure_rate"]
+        if (
+            rate is not None
+            and window["attempts"] >= s.alert_failure_rate_min_attempts
+            and rate > s.alert_failure_rate
+        ):
+            alerts.append(
+                Alert(
+                    "failure_rate",
+                    "warning",
+                    "Taxa de falha alta",
+                    f"{rate:.0%} das {window['attempts']} tentativas falharam nos últimos "
+                    f"{s.alert_failure_window_seconds // 60} min.",
+                    value=round(rate, 3),
+                    threshold=s.alert_failure_rate,
+                )
+            )
+
+        groups = self.stats.groups(
+            "host", Filters(status=[PENDING]), limit=20, sort="failing", only_problems=True
+        )
+        for g in groups["items"]:
+            if g["max_attempts"] < s.alert_destination_min_attempts:
+                continue
+            alerts.append(
+                Alert(
+                    f"destination_failing:{g['group']}",
+                    "warning",
+                    f"Destino falhando: {g['group']}",
+                    f"{g['failing']} webhooks pendentes com falha para {g['group']} "
+                    f"(até {g['max_attempts']} tentativas). Último erro: {g['sample_error']}",
+                    value=g["failing"],
+                    threshold=0,
+                    labels={"host": str(g["group"])},
+                )
+            )
+
+        size = summary.get("db_size_bytes")
+        if size is not None and size > s.alert_db_size_bytes:
+            alerts.append(
+                Alert(
+                    "db_size",
+                    "warning",
+                    "Banco de dados grande",
+                    f"O banco ocupa {size / 1024**2:.0f} MiB. Revise a retenção.",
+                    value=size,
+                    threshold=s.alert_db_size_bytes,
+                )
+            )
+
+        self._attach_since(alerts)
+        alerts.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.id))
+        return alerts
+
+    def _count_stuck(self, now: int) -> int:
+        limit = now - self.settings.alert_stuck_pending_seconds * 1000
+        with self.db.read() as conn:
+            return int(
+                conn.execute(
+                    select(func.count()).where(
+                        webhooks.c.status == PENDING, webhooks.c.revision_created_at <= limit
+                    )
+                ).scalar_one()
+            )
+
+    def _count_expired_since(self, since: int) -> int:
+        with self.db.read() as conn:
+            return int(
+                conn.execute(
+                    select(func.sum(case((webhooks.c.status == EXPIRED, 1), else_=0))).where(
+                        webhooks.c.finished_at >= since
+                    )
+                ).scalar()
+                or 0
+            )
+
+    def _attach_since(self, alerts: list[Alert]) -> None:
+        if not alerts:
+            return
+        with self.db.read() as conn:
+            known = dict(
+                conn.execute(
+                    select(alert_state.c.id, alert_state.c.since).where(
+                        alert_state.c.id.in_([a.id for a in alerts])
+                    )
+                ).all()
+            )
+        for a in alerts:
+            a.since = known.get(a.id)
+
+    # ------------------------------------------------------------ Notificação
+    def sync_and_notify(self) -> dict[str, int]:
+        """Persiste início/fim dos alertas e notifica transições (chamado pela manutenção)."""
+        now = self.clock.now_ms()
+        current = {a.id: a for a in self.evaluate()}
+        to_notify: list[tuple[str, Alert]] = []
+        repeat_ms = self.settings.alert_repeat_seconds * 1000
+        with self.db.write() as conn:
+            stored = {r["id"]: r for r in conn.execute(select(alert_state)).mappings().all()}
+            for alert_id, alert in current.items():
+                row = stored.get(alert_id)
+                if row is None:
+                    conn.execute(
+                        insert(alert_state).values(
+                            id=alert_id,
+                            severity=alert.severity,
+                            since=now,
+                            last_seen=now,
+                            summary=alert.message,
+                        )
+                    )
+                    alert.since = now
+                    to_notify.append(("firing", alert))
+                else:
+                    notify_again = (
+                        row["notified_at"] is None or now - row["notified_at"] >= repeat_ms
+                    )
+                    conn.execute(
+                        update(alert_state)
+                        .where(alert_state.c.id == alert_id)
+                        .values(last_seen=now, severity=alert.severity, summary=alert.message)
+                    )
+                    if notify_again:
+                        to_notify.append(("firing", alert))
+            resolved = [r for i, r in stored.items() if i not in current]
+            if resolved:
+                conn.execute(
+                    delete(alert_state).where(alert_state.c.id.in_([r["id"] for r in resolved]))
+                )
+            for r in resolved:
+                to_notify.append(
+                    (
+                        "resolved",
+                        Alert(r["id"], r["severity"], r["id"], r["summary"], since=r["since"]),
+                    )
+                )
+
+        sent = 0
+        if self.settings.alert_webhook_url and to_notify:
+            notified_ids = []
+            for status, alert in to_notify:
+                if self._send(status, alert):
+                    sent += 1
+                    if status == "firing":
+                        notified_ids.append(alert.id)
+            if notified_ids:
+                with self.db.write() as conn:
+                    conn.execute(
+                        update(alert_state)
+                        .where(alert_state.c.id.in_(notified_ids))
+                        .values(notified_at=now)
+                    )
+        return {"firing": len(current), "resolved": len(resolved), "notified": sent}
+
+    def _send(self, status: str, alert: Alert) -> bool:
+        url = self.settings.alert_webhook_url
+        assert url
+        fmt = self.settings.alert_webhook_format
+        label = "RESOLVIDO" if status == "resolved" else alert.severity.upper()
+        line = f"[mensageiro][{label}] {alert.title}: {alert.message}"
+        try:
+            if fmt == "text":
+                resp = httpx.post(url, content=line.encode(), timeout=10)
+            elif fmt == "slack":
+                resp = httpx.post(url, json={"text": line}, timeout=10)
+            else:
+                body = {
+                    "service": "mensageiro",
+                    "version": __version__,
+                    "status": status,
+                    "alert": alert.as_dict(),
+                }
+                resp = httpx.post(
+                    url,
+                    content=json.dumps(body).encode(),
+                    headers={"content-type": "application/json"},
+                    timeout=10,
+                )
+            if resp.status_code >= 300:
+                log.warning("notificação de alerta recusada: HTTP %s", resp.status_code)
+                return False
+            return True
+        except httpx.HTTPError as exc:
+            log.warning("falha ao notificar alerta: %s", exc)
+            return False

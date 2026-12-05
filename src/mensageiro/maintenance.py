@@ -1,0 +1,263 @@
+"""Manutenção incremental: expiração por TTL, prune, compactação, checkpoint do SQLite.
+
+Regra de ouro: uma revisão atual pendente nunca é apagada por idade. Ela só sai de
+``pending`` por entrega, cancelamento ou expiração (TTL/max_attempts), e só depois
+disso entra nas janelas de retenção.
+"""
+
+from __future__ import annotations
+
+import logging
+import socket
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
+from sqlalchemy import delete, insert, select, text, update
+
+from . import __version__
+from .db import MAINTENANCE_LOCK_ID
+from .repository import CANCELLED, DELIVERED, EXPIRED, PENDING, Repository
+from .schema import attempts, labels, revisions, webhooks, workers
+
+log = logging.getLogger(__name__)
+
+TERMINAL = (DELIVERED, CANCELLED, EXPIRED)
+
+
+class Maintenance:
+    def __init__(self, repo: Repository) -> None:
+        self.repo = repo
+        self.db = repo.db
+        self.settings = repo.settings
+        self.clock = repo.clock
+        self._last_sqlite_maintenance = 0
+
+    # ------------------------------------------------------------ Heartbeat
+    def heartbeat(self, worker_id: str, mode: str, in_flight: int, started_at: int) -> None:
+        now = self.clock.now_ms()
+        with self.db.write() as conn:
+            updated = conn.execute(
+                update(workers)
+                .where(workers.c.id == worker_id)
+                .values(heartbeat_at=now, in_flight=in_flight)
+            ).rowcount
+            if not updated:
+                conn.execute(
+                    insert(workers).values(
+                        id=worker_id,
+                        hostname=socket.gethostname(),
+                        mode=mode,
+                        version=__version__,
+                        started_at=started_at,
+                        heartbeat_at=now,
+                        in_flight=in_flight,
+                    )
+                )
+
+    def unregister(self, worker_id: str) -> None:
+        with self.db.write() as conn:
+            conn.execute(delete(workers).where(workers.c.id == worker_id))
+
+    # ------------------------------------------------------------ Lock
+    @contextmanager
+    def leader(self) -> Iterator[bool]:
+        """No PostgreSQL só um worker executa a manutenção por vez (advisory lock)."""
+        if self.db.is_sqlite:
+            yield True
+            return
+        with self.db.engine.connect() as conn:
+            got = bool(
+                conn.execute(
+                    text("SELECT pg_try_advisory_lock(:id)"), {"id": MAINTENANCE_LOCK_ID}
+                ).scalar()
+            )
+            conn.commit()
+            try:
+                yield got
+            finally:
+                if got:
+                    conn.execute(
+                        text("SELECT pg_advisory_unlock(:id)"), {"id": MAINTENANCE_LOCK_ID}
+                    )
+                    conn.commit()
+
+    # ------------------------------------------------------------ Rodada completa
+    def run_once(self) -> dict[str, Any]:
+        with self.leader() as is_leader:
+            if not is_leader:
+                return {"skipped": True}
+            result: dict[str, Any] = {"expired": self.expire_due()}
+            result.update(self.prune())
+            if self.db.is_sqlite:
+                result["sqlite"] = self.sqlite_maintenance()
+            return result
+
+    def expire_due(self) -> int:
+        """Marca como ``expired`` pendentes cujo prazo acabou (e que não estão em trânsito)."""
+        total = 0
+        for _ in range(self._max_batches()):
+            now = self.clock.now_ms()
+            with self.db.write() as conn:
+                rows = conn.execute(
+                    select(webhooks.c.id, webhooks.c.message_id)
+                    .where(
+                        webhooks.c.status == PENDING,
+                        webhooks.c.expires_at <= now,
+                        (webhooks.c.lease_token.is_(None)) | (webhooks.c.lease_expires_at <= now),
+                    )
+                    .limit(self.settings.prune_batch)
+                    .with_for_update(skip_locked=True)
+                ).all()
+                if not rows:
+                    break
+                ids = [r[0] for r in rows]
+                conn.execute(
+                    update(webhooks)
+                    .where(webhooks.c.id.in_(ids), webhooks.c.status == PENDING)
+                    .values(
+                        status=EXPIRED,
+                        next_attempt_at=None,
+                        lease_token=None,
+                        lease_expires_at=None,
+                        finished_at=now,
+                        finish_reason="ttl",
+                        updated_at=now,
+                    )
+                )
+                for wid, mid in rows:
+                    self.repo._set_outcome(conn, wid, mid, "expired")
+                total += len(rows)
+            if len(rows) < self.settings.prune_batch:
+                break
+        if total:
+            log.warning("%d webhooks expiraram sem confirmação", total)
+        return total
+
+    def _max_batches(self) -> int:
+        return 20
+
+    def prune(self) -> dict[str, int]:
+        s = self.settings
+        now = self.clock.now_ms()
+        batch = s.prune_batch
+        counts = {
+            "attempts_deleted": 0,
+            "compacted": 0,
+            "tombstones_deleted": 0,
+            "workers_deleted": 0,
+        }
+
+        # 1) Tentativas antigas (a quantidade por chave já é limitada na inserção).
+        cutoff = now - s.attempt_retention_seconds * 1000
+        for _ in range(self._max_batches()):
+            with self.db.write() as conn:
+                ids = (
+                    conn.execute(
+                        select(attempts.c.id).where(attempts.c.started_at < cutoff).limit(batch)
+                    )
+                    .scalars()
+                    .all()
+                )
+                if ids:
+                    conn.execute(delete(attempts).where(attempts.c.id.in_(ids)))
+            counts["attempts_deleted"] += len(ids)
+            if len(ids) < batch:
+                break
+
+        # 2) Compacta finalizadas após a retenção: fica só chave, versão, hash e status.
+        cutoff = now - s.terminal_retention_seconds * 1000
+        for _ in range(self._max_batches()):
+            with self.db.write() as conn:
+                ids = (
+                    conn.execute(
+                        select(webhooks.c.id)
+                        .where(
+                            webhooks.c.status.in_(TERMINAL),
+                            webhooks.c.finished_at < cutoff,
+                            webhooks.c.compacted == 0,
+                        )
+                        .limit(batch)
+                        .with_for_update(skip_locked=True)
+                    )
+                    .scalars()
+                    .all()
+                )
+                if ids:
+                    conn.execute(
+                        update(webhooks)
+                        .where(webhooks.c.id.in_(ids), webhooks.c.status.in_(TERMINAL))
+                        .values(payload=None, compacted=1, last_error=None)
+                    )
+                    conn.execute(delete(attempts).where(attempts.c.webhook_id.in_(ids)))
+                    conn.execute(delete(labels).where(labels.c.webhook_id.in_(ids)))
+                    conn.execute(delete(revisions).where(revisions.c.webhook_id.in_(ids)))
+            counts["compacted"] += len(ids)
+            if len(ids) < batch:
+                break
+
+        # 3) Remove registros mínimos após a janela de deduplicação.
+        cutoff = now - s.dedup_window_seconds * 1000
+        for _ in range(self._max_batches()):
+            with self.db.write() as conn:
+                ids = (
+                    conn.execute(
+                        select(webhooks.c.id)
+                        .where(
+                            webhooks.c.status.in_(TERMINAL),
+                            webhooks.c.compacted == 1,
+                            webhooks.c.finished_at < cutoff,
+                        )
+                        .limit(batch)
+                        .with_for_update(skip_locked=True)
+                    )
+                    .scalars()
+                    .all()
+                )
+                if ids:
+                    conn.execute(
+                        delete(webhooks).where(
+                            webhooks.c.id.in_(ids), webhooks.c.status.in_(TERMINAL)
+                        )
+                    )
+            counts["tombstones_deleted"] += len(ids)
+            if len(ids) < batch:
+                break
+
+        # 4) Workers que sumiram há mais de um dia.
+        with self.db.write() as conn:
+            counts["workers_deleted"] = conn.execute(
+                delete(workers).where(workers.c.heartbeat_at < now - 86_400_000)
+            ).rowcount
+        return counts
+
+    def sqlite_maintenance(self, force: bool = False) -> dict[str, Any] | None:
+        """Checkpoint do WAL e devolução incremental de páginas livres ao sistema de arquivos."""
+        now = self.clock.now_ms()
+        interval_ms = self.settings.sqlite_checkpoint_interval * 1000
+        if not force and now - self._last_sqlite_maintenance < interval_ms:
+            return None
+        self._last_sqlite_maintenance = now
+        raw = self.db.engine.raw_connection()
+        try:
+            cur: Any = raw.cursor()
+            cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            busy, wal_pages, checkpointed = cur.fetchone()
+            cur.execute("PRAGMA freelist_count")
+            free_before = cur.fetchone()[0]
+            cur.execute(
+                f"PRAGMA incremental_vacuum({int(self.settings.sqlite_incremental_vacuum_pages)})"
+            )
+            cur.fetchall()
+            cur.execute("PRAGMA freelist_count")
+            free_after = cur.fetchone()[0]
+            cur.execute("PRAGMA optimize")
+            cur.close()
+        finally:
+            raw.close()
+        return {
+            "checkpoint_busy": busy,
+            "wal_pages": wal_pages,
+            "checkpointed_pages": checkpointed,
+            "pages_released": free_before - free_after,
+        }

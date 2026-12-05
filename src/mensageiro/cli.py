@@ -1,0 +1,152 @@
+"""Linha de comando: ``mensageiro serve|api|worker|migrate|maintenance|...``."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import signal
+import sys
+
+from . import __version__
+from .config import Settings
+
+
+def _setup_logging(level: str) -> None:
+    logging.basicConfig(
+        level=level.upper(),
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        stream=sys.stdout,
+    )
+
+
+def _require_tokens(settings: Settings) -> None:
+    if not settings.api_tokens:
+        sys.exit("MENSAGEIRO_API_TOKENS não definido: configure ao menos um token para a API.")
+
+
+def _run_http(settings: Settings, run_worker: bool) -> None:
+    import uvicorn
+
+    from .api.app import create_app
+    from .services import build_services
+
+    _require_tokens(settings)
+    services = build_services(settings)
+    app = create_app(services, run_worker=run_worker)
+    limit = settings.http_limit_concurrency
+    if limit is None and settings.is_sqlite:
+        limit = 64  # SQLite: um escritor por vez; limitar evita filas longas de busy_timeout
+    uvicorn.run(
+        app,
+        host=settings.host,
+        port=settings.port,
+        log_level=settings.log_level,
+        limit_concurrency=limit,
+        proxy_headers=True,
+        forwarded_allow_ips="*",
+        access_log=False,
+        timeout_graceful_shutdown=int(settings.shutdown_grace_seconds) + 5,
+    )
+
+
+def _run_worker(settings: Settings) -> None:
+    from .services import build_services
+    from .worker import Worker
+
+    services = build_services(settings)
+    worker = Worker(
+        services.repo,
+        services.maintenance,
+        services.metrics,
+        mode="worker",
+        alerts_sync=services.alerts.sync_and_notify,
+    )
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(sig, worker.stop)
+        await worker.run()
+
+    asyncio.run(main())
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(prog="mensageiro", description="Fila de webhooks por chave")
+    parser.add_argument("--version", action="version", version=__version__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("serve", help="API + worker no mesmo processo (instalação simples)")
+    sub.add_parser("api", help="somente API")
+    sub.add_parser("worker", help="somente processamento de entregas e manutenção")
+    mig = sub.add_parser("migrate", help="aplica migrations")
+    mig.add_argument("--revision", default="head")
+    sub.add_parser("maintenance", help="executa uma rodada de manutenção/prune agora")
+    sub.add_parser("gen-key", help="gera uma chave de criptografia (MENSAGEIRO_ENCRYPTION_KEYS)")
+    sub.add_parser("gen-token", help="gera um token aleatório para MENSAGEIRO_API_TOKENS")
+    sub.add_parser(
+        "reencrypt-secrets", help="recifra todos os secrets com a primeira chave configurada"
+    )
+    args = parser.parse_args(argv)
+
+    if args.command == "gen-key":
+        from cryptography.fernet import Fernet
+
+        print(Fernet.generate_key().decode())
+        return
+    if args.command == "gen-token":
+        import secrets
+
+        print(secrets.token_urlsafe(32))
+        return
+
+    settings = Settings()
+    _setup_logging(settings.log_level)
+
+    if args.command == "serve":
+        _run_http(settings, run_worker=True)
+    elif args.command == "api":
+        _run_http(settings, run_worker=False)
+    elif args.command == "worker":
+        _run_worker(settings)
+    elif args.command == "migrate":
+        from .db import Database, migrate
+
+        migrate(Database(settings), args.revision)
+    elif args.command == "maintenance":
+        from .services import build_services
+
+        services = build_services(settings)
+        result = services.maintenance.run_once()
+        result["sqlite"] = (
+            services.maintenance.sqlite_maintenance(force=True) if services.db.is_sqlite else None
+        )
+        print(json.dumps(result, indent=2))
+    elif args.command == "reencrypt-secrets":
+        from sqlalchemy import select, update
+
+        from .schema import webhooks
+        from .services import build_services
+
+        services = build_services(settings)
+        box = services.repo.box
+        count = 0
+        with services.db.write() as conn:
+            for wid, cur, prev in conn.execute(
+                select(webhooks.c.id, webhooks.c.secret_enc, webhooks.c.secret_prev_enc)
+            ).all():
+                conn.execute(
+                    update(webhooks)
+                    .where(webhooks.c.id == wid)
+                    .values(
+                        secret_enc=box.reencrypt(cur),
+                        secret_prev_enc=box.reencrypt(prev) if prev else None,
+                    )
+                )
+                count += 1
+        print(f"{count} secrets recifrados")
+
+
+if __name__ == "__main__":
+    main()

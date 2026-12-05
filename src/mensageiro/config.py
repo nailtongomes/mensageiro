@@ -1,0 +1,140 @@
+"""Configuração via variáveis de ambiente (prefixo ``MENSAGEIRO_``)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Annotated
+
+from pydantic import Field, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+DAY = 86_400
+
+
+def _split_csv(value: object) -> object:
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    return value
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="MENSAGEIRO_", extra="ignore")
+
+    # --- Banco -----------------------------------------------------------
+    database_url: str = "sqlite:///./data/mensageiro.db"
+    data_dir: Path = Path("./data")
+    auto_migrate: bool = True
+    db_pool_size: int = 10
+    sqlite_busy_timeout_ms: int = 5_000
+
+    # --- Segurança -------------------------------------------------------
+    api_tokens: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    encryption_keys: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    metrics_public: bool = False
+    allowed_url_schemes: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: ["https", "http"]
+    )
+    allowed_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
+
+    # --- Limites de entrada ----------------------------------------------
+    max_body_bytes: int = 2 * 1024 * 1024
+    max_payload_bytes: int = 1024 * 1024
+    max_key_length: int = 255
+    max_labels: int = 16
+
+    # --- Política de entrega (padrões; o cliente pode sobrescrever por chave) ---
+    success_status_codes: Annotated[list[int], NoDecode] = Field(default_factory=lambda: [200])
+    retry_schedule: Annotated[list[int], NoDecode] = Field(
+        default_factory=lambda: [60, 300, 1800, 7200, 21600]
+    )
+    retry_max_interval: int = 21_600
+    retry_jitter: float = 0.2
+    ttl_seconds: int = 7 * DAY
+    max_attempts: int | None = None
+    timeout_seconds: float = 10.0
+    secret_rotation_grace_seconds: int = DAY
+
+    # --- Limites que o cliente não pode ultrapassar -----------------------
+    min_retry_interval: int = 1
+    max_ttl_seconds: int = 30 * DAY
+    max_timeout_seconds: float = 60.0
+
+    # --- Worker ----------------------------------------------------------
+    concurrency: int = 32
+    per_host_concurrency: int = 8
+    poll_interval: float = 1.0
+    claim_batch: int = 32
+    lease_margin_seconds: float = 30.0
+    response_excerpt_bytes: int = 1024
+    shutdown_grace_seconds: float = 20.0
+    user_agent: str = "mensageiro"
+
+    # --- API -------------------------------------------------------------
+    host: str = "0.0.0.0"  # noqa: S104 - serviço roda em container
+    port: int = 8080
+    http_limit_concurrency: int | None = None
+    log_level: str = "info"
+
+    # --- Retenção / prune ------------------------------------------------
+    maintenance_interval: float = 30.0
+    prune_batch: int = 500
+    attempt_retention_seconds: int = 3 * DAY
+    max_attempts_kept_per_key: int = 20
+    max_revisions_kept_per_key: int = 20
+    terminal_retention_seconds: int = 7 * DAY
+    dedup_window_seconds: int = 30 * DAY
+    sqlite_checkpoint_interval: float = 300.0
+    sqlite_incremental_vacuum_pages: int = 2_000
+
+    # --- Alertas ---------------------------------------------------------
+    alert_worker_stale_seconds: int = 90
+    alert_backlog_due: int = 1_000
+    alert_delivery_lag_seconds: int = 300
+    alert_stuck_pending_seconds: int = DAY
+    alert_expiring_within_seconds: int = DAY
+    alert_failure_rate: float = 0.5
+    alert_failure_rate_min_attempts: int = 20
+    alert_failure_window_seconds: int = 900
+    alert_destination_min_attempts: int = 3
+    alert_db_size_bytes: int = 5 * 1024**3
+    alert_webhook_url: str | None = None
+    alert_webhook_format: str = "json"  # json | text | slack
+    alert_repeat_seconds: int = 6 * 3600
+
+    @field_validator(
+        "api_tokens",
+        "encryption_keys",
+        "allowed_url_schemes",
+        "allowed_hosts",
+        "success_status_codes",
+        "retry_schedule",
+        mode="before",
+    )
+    @classmethod
+    def _csv(cls, value: object) -> object:
+        return _split_csv(value)
+
+    @field_validator("alert_webhook_format")
+    @classmethod
+    def _fmt(cls, value: str) -> str:
+        if value not in {"json", "text", "slack"}:
+            raise ValueError("alert_webhook_format deve ser json, text ou slack")
+        return value
+
+    @model_validator(mode="after")
+    def _check(self) -> Settings:
+        if not self.retry_schedule:
+            raise ValueError("retry_schedule não pode ser vazio")
+        if not self.success_status_codes:
+            raise ValueError("success_status_codes não pode ser vazio")
+        return self
+
+    @property
+    def is_sqlite(self) -> bool:
+        return self.database_url.startswith("sqlite")
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
