@@ -108,11 +108,16 @@ Kuma procurando `"status":"ok"`).
 | `expired_recently` | crítico | Alguma expirou sem confirmação nas últimas 24h | — |
 | `failure_rate` | aviso | Mais de 50% de falhas na janela (com mínimo de 20 tentativas) | `ALERT_FAILURE_RATE`, `ALERT_FAILURE_WINDOW_SECONDS` |
 | `destination_failing:<host>` | aviso | Destino com pendentes que já falharam 3+ vezes | `ALERT_DESTINATION_MIN_ATTEMPTS` |
+| `client_failing:<user_id>` | aviso | Cliente com 5+ entregas falhando há mais de 30 min; a mensagem aponta o relatório de falhas com o texto pronto ([D-48](decisoes.md)) | `ALERT_CLIENT_FAILING_MIN`, `ALERT_CLIENT_FAILING_SECONDS` |
+| `canary` | crítico | O canário `test://ok` não foi entregue a tempo (só com `TEST_CANARY_INTERVAL`) | `TEST_CANARY_MAX_SECONDS` (120) |
 | `db_size` | aviso | Banco acima de 5 GiB | `ALERT_DB_SIZE_BYTES` |
 | `database_unavailable` | crítico | O banco principal não respondeu; pedidos novos vão para o spool | — |
 | `spool_backlog` | aviso/crítico | Pedidos no spool local há mais de 60s (crítico com 600s) | `ALERT_SPOOL_AGE_SECONDS` |
 | `spool_ignored` | aviso | Pedidos aceitos pelo spool (202) que viraram ignorados na consolidação nas últimas 24h (versão antiga ou obsoletos); revise em `GET /v1/ignored` | — |
 | `spool_rejected` | aviso | Rede de segurança: entrada do spool recusada por outro motivo (registro local do contêiner, `GET /v1/spool`) | — |
+
+O `user_id` de teste (`TEST_USER_ID`, D-45) fica fora de `expiring_soon`, `expired_recently`,
+`failure_rate`, `destination_failing` e `client_failing` (`ALERTS_IGNORE_TEST_USER`, [D-48](decisoes.md)).
 
 O worker grava o início de cada alerta (`since`) e, se configurado, notifica por webhook (ver
 [operacao.md](operacao.md#alertas-no-celular)).

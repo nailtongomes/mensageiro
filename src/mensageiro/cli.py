@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import signal
+import sqlite3
 import sys
 
 from . import __version__
@@ -116,6 +117,11 @@ def main(argv: list[str] | None = None) -> None:
         "test-run", help="cria cenários de teste (test://) para ver no painel (D-45)"
     )
     trun.add_argument("--user-id", help="user_id de teste (padrão: MENSAGEIRO_TEST_USER_ID)")
+    bkp = sub.add_parser(
+        "backup", help="cópia online do SQLite, conferida com integrity_check (PostgreSQL: pg_dump)"
+    )
+    bkp.add_argument("arquivo", help="arquivo de destino (ex.: /backup/mensageiro-2026-12-05.db)")
+    bkp.add_argument("--force", action="store_true", help="sobrescreve o arquivo se existir")
     args = parser.parse_args(argv)
 
     if args.command == "gen-key":
@@ -166,6 +172,25 @@ def main(argv: list[str] | None = None) -> None:
                 raise SystemExit(f"falha ao criar cenário: {outcome}")
         services.repo.audit("cli", "test_run", user_id, len(requests), run)
         print(json.dumps(summary(user_id, run, requests), indent=2, ensure_ascii=False))
+    elif args.command == "backup":
+        from pathlib import Path
+
+        from .backup import backup_sqlite
+        from .db import Database
+
+        db = Database(settings)
+        source = db.sqlite_path()
+        db.dispose()
+        if source is None:
+            raise SystemExit(
+                "backup só para SQLite em arquivo; no PostgreSQL use pg_dump (e guarde também "
+                "MENSAGEIRO_ENCRYPTION_KEYS)."
+            )
+        try:
+            result = backup_sqlite(source, Path(args.arquivo), overwrite=args.force)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            raise SystemExit(f"backup falhou: {exc}") from exc
+        print(json.dumps(result, indent=2, ensure_ascii=False))
     elif args.command == "reencrypt-secrets":
         from sqlalchemy import select, update
 

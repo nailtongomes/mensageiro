@@ -34,7 +34,12 @@ estava pendente quando chegou `entregue`, só `entregue` é entregue.
 - **Painel compartilhado por cliente:** um link único por `user_id`, substituível e revogável,
   só leitura e sem payload, para o cliente acompanhar as entregas ou incorporar num iframe.
 - **Testes em produção:** destinos `test://` resolvidos sem rede e `POST /v1/test-run` (ou
-  `mensageiro test-run`) para ver entregas, retentativas, expirações e ignorados no painel.
+  `mensageiro test-run`) para ver entregas, retentativas, expirações e ignorados no painel;
+  canário opcional, retenção curta e fora dos alertas.
+- **Versão por data e entrega ordenada:** `source_version` aceita data RFC 3339; empate na mesma
+  versão pode ser resolvido pelo serviço (vence o último, auditado); a mesma chave nunca tem dois
+  envios em voo ao mesmo tempo.
+- `mensageiro backup <arquivo>`: cópia online do SQLite conferida com `integrity_check`.
 - Cada PR recebe um relatório de desempenho (base × PR) e segurança; a `main` guarda o
   histórico no branch `metrics`.
 
@@ -96,12 +101,15 @@ Abra `http://localhost:8080/dashboard` e informe o token.
 - **Última versão vence.** Conteúdo novo para a mesma chave cria nova revisão, substitui URL e
   payload pendentes e agenda envio imediato. Conteúdo idêntico (hash canônico de URL + payload)
   não cria revisão nem reenvia algo já entregue.
-- **`source_version` impede regressão.** Maior: aceita. Igual com mesmo conteúdo: repetição sem
-  efeito. Igual com conteúdo diferente ou menor: `409`.
+- **`source_version` impede regressão.** Inteiro ou data RFC 3339. Maior: aceita. Igual com
+  mesmo conteúdo: repetição sem efeito. Menor: `409`. Igual com conteúdo diferente: `409`, ou
+  nova revisão com `on_version_tie: "replace"`.
 - **Confirmação atômica.** Cada envio é um snapshot reservado por `(revisão, message_id,
   lease_token)`. A confirmação de uma revisão antiga nunca marca a revisão nova como entregue.
-- **Pelo menos uma vez.** Uma chamada HTTP iniciada não pode ser desfeita: uma versão anterior em
-  trânsito ainda pode chegar, e uma entrega pode repetir após queda do worker. O receptor
+- **Em ordem por chave.** A revisão nova só sai depois que a tentativa em voo da anterior
+  termina (no máximo `timeout_seconds` de espera).
+- **Pelo menos uma vez.** Uma chamada HTTP iniciada não pode ser desfeita: uma entrega pode
+  repetir (ou uma versão anterior chegar depois) após queda do worker. O receptor
   deduplica por `webhook-id` e ignora `source_version` menor que a já aplicada.
 - **Prazo.** Pendentes são tentadas até a confirmação ou até `ttl_seconds` (padrão 7 dias). Uma
   revisão pendente nunca é apagada por idade; ela expira para `expired`, aparece nos alertas e

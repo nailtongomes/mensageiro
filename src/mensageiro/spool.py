@@ -111,6 +111,7 @@ def encode_request(req: PutRequest, box: SecretBox) -> str:
             "labels": req.labels,
             "user_id": req.user_id,
             "terminal": req.terminal,
+            "on_version_tie": req.on_version_tie,
             "delivery": req.delivery.model_dump(exclude_none=True) if req.delivery else None,
             # O secret opcional do cliente nunca fica em texto puro no disco.
             "secret_enc": box.encrypt(req.secret) if req.secret else None,
@@ -139,6 +140,7 @@ def decode_request(key: str, body: str, received_at: int, box: SecretBox) -> Put
         secret=box.decrypt(data["secret_enc"]) if data.get("secret_enc") else None,
         user_id=data.get("user_id"),
         terminal=bool(data.get("terminal")),
+        on_version_tie=data.get("on_version_tie"),
         received_at=received_at,
     )
 

@@ -1,8 +1,10 @@
 """Regras da fila: sobrescrita por chave, reserva, confirmação atômica, retry, replay, secrets.
 
-Toda alteração de estado de entrega compara ``(id, revision, message_id, lease_token)``.
-Qualquer mudança no que deve ser entregue (nova revisão, replay, cancelamento) limpa o
-``lease_token``; assim o resultado de um envio antigo nunca altera o estado atual.
+Toda alteração de estado de entrega compara ``(id, revision, message_id, lease_token)``;
+assim o resultado de um envio antigo nunca altera o estado atual. Replay e cancelamento limpam o
+``lease_token``. Uma nova revisão com entrega ordenada (D-47, padrão) **mantém** a reserva do
+envio em voo: a chave só volta a ser reservada quando o resultado dele for gravado (que solta a
+reserva sem tocar na revisão nova) ou quando a reserva expirar.
 """
 
 from __future__ import annotations
@@ -114,6 +116,9 @@ class PutRequest:
     # Caminhos do payload guardados cifrados e mascarados nas leituras (D-36). None: mantém os
     # que a chave já tem.
     sensitive_paths: list[str] | None = None
+    # Mesma source_version com conteúdo diferente (D-46): "reject" (409) ou "replace" (vence o
+    # último a chegar). None: usa VERSION_TIE.
+    on_version_tie: str | None = None
 
 
 @dataclass
@@ -182,6 +187,8 @@ class Filters:
     terminal: bool | None = None
     finished_after: int | None = None
     finished_before: int | None = None
+    # Interno (alertas): tira um user_id das contas, ex.: o de teste (D-45).
+    exclude_user_id: str | None = None
 
     def is_empty(self) -> bool:
         return self == Filters()
@@ -271,6 +278,8 @@ _NEW_REVISION_COLUMNS = (
     "url",
     "url_host",
     "payload",
+    "sensitive_enc",
+    "sensitive_paths",
     "policy",
     "message_id",
     "replay_of_revision",
@@ -481,8 +490,18 @@ class Repository:
                 ignored_id=ignored_id,
             )
 
+        # Empate de versão (D-46): com "replace", mesma versão e conteúdo diferente vira nova
+        # revisão (vence o último a chegar), em vez de 409.
+        tie_replace = (req.on_version_tie or self.settings.version_tie) == "replace"
+        tie = (
+            not same_content
+            and req.source_version is not None
+            and req.source_version == current_sv
+            and not req.force
+        )
         # Complemento do estado terminal (D-39): o mesmo estado final, de novo terminal, com
-        # source_version maior (ex.: "entregue" + recibo em PDF que chegou depois).
+        # source_version maior (ex.: "entregue" + recibo em PDF que chegou depois); com a
+        # política de empate "replace", também com a mesma versão (D-46).
         complement = (
             bool(row["terminal"])
             and req.terminal
@@ -490,7 +509,7 @@ class Repository:
             and req.event == row["event"]
             and req.source_version is not None
             and current_sv is not None
-            and req.source_version > current_sv
+            and (req.source_version > current_sv or (tie and tie_replace))
         )
         if row["terminal"] and not same_content and not req.force and not complement:
             # A origem já sinalizou um estado final para esta chave: um reenvio atrasado de um
@@ -506,7 +525,7 @@ class Repository:
                 message = "esta chave usa source_version; envie a versão da origem"
             elif req.source_version < current_sv:
                 message = "source_version menor que a atual"
-            elif req.source_version == current_sv and not same_content:
+            elif tie and not tie_replace:
                 message = "mesma source_version com conteúdo diferente"
             if message is not None:
                 if req.received_at is not None:
@@ -570,6 +589,14 @@ class Repository:
         else:
             new_sv = req.source_version
         stored, sensitive_enc, sensitive_paths = self._protect(req.payload, self._paths(req, row))
+        # Entrega ordenada (D-47): com um envio da revisão anterior em voo, a reserva continua
+        # com ele; a revisão nova só é reservada depois do resultado (ou da expiração da reserva).
+        keep_lease = (
+            policy.ordered
+            and row["status"] == PENDING
+            and row["lease_token"] is not None
+            and (row["lease_expires_at"] or 0) > now
+        )
         values: dict[str, Any] = {
             "status": PENDING,
             "revision": revision,
@@ -586,8 +613,8 @@ class Repository:
             "attempts": 0,
             "next_attempt_at": now,
             "expires_at": now + policy.ttl_seconds * 1000,
-            "lease_token": None,
-            "lease_expires_at": None,
+            "lease_token": row["lease_token"] if keep_lease else None,
+            "lease_expires_at": row["lease_expires_at"] if keep_lease else None,
             "last_attempt_at": None,
             "last_status_code": None,
             "last_error": None,
@@ -621,6 +648,18 @@ class Repository:
             now,
             terminal,
         )
+        if tie:
+            # Empate resolvido pelo serviço: fica registrado (raro; a origem deve ter precisão).
+            self._audit(
+                conn,
+                "origem",
+                "version_tie",
+                req.key,
+                1,
+                f"source_version {current_sv}: revisão {row['revision']} substituída pela "
+                f"{revision} (vence o último a chegar)",
+                now,
+            )
         return PutResult(
             req.key, revision, PENDING, True, False, values["source_version"], message_id
         )
@@ -881,6 +920,10 @@ class Repository:
             else:
                 outcome = "failed"
 
+        if not updated:
+            # Revisão substituída durante o envio: solta a reserva que ficou com este envio
+            # (entrega ordenada, D-47) para a revisão nova ser reservada já.
+            conn.execute(_RELEASE_LEASE, {"r_id": claim.id, "r_token": claim.lease_token})
         # Se a linha foi atualizada ela existe; senão confere (pode ter sido removida).
         exists_now = updated or (
             conn.execute(select(webhooks.c.id).where(webhooks.c.id == claim.id)).scalar()
@@ -1234,6 +1277,8 @@ class Repository:
             conds.append(webhooks.c.revision_created_at <= now - f.overdue_seconds * 1000)
         if f.created_after is not None:
             conds.append(webhooks.c.created_at >= f.created_after)
+        if f.exclude_user_id is not None:
+            conds.append(or_(webhooks.c.user_id.is_(None), webhooks.c.user_id != f.exclude_user_id))
         if f.created_before is not None:
             conds.append(webhooks.c.created_at < f.created_before)
         if f.updated_after is not None:

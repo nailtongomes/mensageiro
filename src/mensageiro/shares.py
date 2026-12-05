@@ -12,10 +12,14 @@ import hashlib
 import logging
 import re
 import secrets
+import threading
+import time
+from collections import OrderedDict
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import and_, case, delete, func, insert, or_, select, update
 
+from .hashing import mask_urls
 from .repository import (
     CANCELLED,
     DELIVERED,
@@ -36,6 +40,7 @@ VIEW_WINDOW_SECONDS = 86_400
 RECENT_LIMIT = 50
 ATTENTION_LIMIT = 20
 ERROR_CHARS = 200
+VIEW_CACHE_MAX_USERS = 1_000
 
 
 def new_token() -> str:
@@ -57,6 +62,30 @@ class Shares:
         self.repo = repo
         self.db = repo.db
         self.clock = repo.clock
+        # Visão por user_id em cache (SHARE_VIEW_CACHE_SECONDS): cada iframe aberto atualiza
+        # sozinho, e várias abas do mesmo cliente não viram várias leituras do banco.
+        self._cache: OrderedDict[str, tuple[int, dict[str, Any]]] = OrderedDict()
+        self._cache_lock = threading.Lock()
+
+    def cached_view(self, user_id: str) -> dict[str, Any]:
+        ttl_ms = int(self.repo.settings.share_view_cache_seconds * 1000)
+        now = self.clock.now_ms()
+        with self._cache_lock:
+            hit = self._cache.get(user_id)
+            if hit is not None and now - hit[0] < ttl_ms:
+                return hit[1]
+        data = self.view(user_id)
+        if ttl_ms > 0:
+            with self._cache_lock:
+                self._cache[user_id] = (now, data)
+                self._cache.move_to_end(user_id)
+                while len(self._cache) > VIEW_CACHE_MAX_USERS:
+                    self._cache.popitem(last=False)
+        return data
+
+    def forget(self, user_id: str) -> None:
+        with self._cache_lock:
+            self._cache.pop(user_id, None)
 
     # ------------------------------------------------------------ gestão (token completo)
     def create(self, user_id: str, actor: str) -> dict[str, Any]:
@@ -273,13 +302,42 @@ def _item(row: Any) -> dict[str, Any]:
         "attempts": row["attempts"],
         "host": row["url_host"],
         "last_status_code": row["last_status_code"],
-        "last_error": error[:ERROR_CHARS] if error else None,
+        # A URL completa não aparece (D-44): nem query (tokens) nem usuário/senha.
+        "last_error": mask_urls(error)[:ERROR_CHARS] if error else None,
         "last_attempt_at": row["last_attempt_at"],
         "next_attempt_at": row["next_attempt_at"] if row["status"] == PENDING else None,
         "expires_at": row["expires_at"] if row["status"] == PENDING else None,
         "revision_created_at": row["revision_created_at"],
         "finished_at": row["finished_at"],
     }
+
+
+class RateLimiter:
+    """Limite por IP em memória (janela fixa de 1 minuto) para ``/share/*``."""
+
+    def __init__(self, per_minute: int, max_ips: int = 10_000) -> None:
+        self.per_minute = per_minute
+        self.max_ips = max_ips
+        self._hits: dict[str, tuple[int, int]] = {}
+        self._lock = threading.Lock()
+
+    def allow(self, ip: str, now: float | None = None) -> tuple[bool, int]:
+        """``(permitido, segundos até a próxima janela)``."""
+        if self.per_minute <= 0:
+            return True, 0
+        t = time.monotonic() if now is None else now
+        window = int(t // 60)
+        with self._lock:
+            if len(self._hits) > self.max_ips:
+                self._hits = {k: v for k, v in self._hits.items() if v[0] == window}
+                if len(self._hits) > self.max_ips:
+                    self._hits.clear()
+            w, n = self._hits.get(ip, (window, 0))
+            if w != window:
+                n = 0
+            n += 1
+            self._hits[ip] = (window, n)
+        return n <= self.per_minute, 60 - int(t % 60)
 
 
 _SHARE_PATH = re.compile(r"/share/[^/?\s]+")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -38,3 +39,25 @@ def content_hash(url: str, payload: Any) -> str:
 def encode_payload(payload: Any) -> str:
     """Corpo enviado ao destino: JSON compacto, preservando a ordem das chaves do cliente."""
     return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+
+
+_URL_QUERY = re.compile(r"(\b[a-z][a-z0-9+.-]*://)([^\s/?#@]*@)?([^\s?#]*)(\?[^\s#]*)?", re.I)
+
+
+def mask_urls(text: str) -> str:
+    """Tira usuário/senha e a query das URLs de um texto (``?token=...`` → ``?***``)."""
+
+    def sub(m: re.Match[str]) -> str:
+        return (
+            m.group(1)
+            + ("***@" if m.group(2) else "")
+            + m.group(3)
+            + ("?***" if m.group(4) else "")
+        )
+
+    return _URL_QUERY.sub(sub, text)
+
+
+def canary_key(test_user_id: str) -> str:
+    """Chave do canário (TEST_CANARY_INTERVAL) sob o user_id de teste."""
+    return f"{test_user_id}:canario"

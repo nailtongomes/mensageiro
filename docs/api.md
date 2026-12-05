@@ -46,7 +46,8 @@ Content-Type: application/json
 | `url` | sim | `http` ou `https` (configurável), até 2048 caracteres. Destino da versão atual. |
 | `payload` | sim | Objeto JSON livre, até `MENSAGEIRO_MAX_PAYLOAD_BYTES` (1 MiB por padrão). |
 | `user_id` | não | Dono do pedido na origem (o cliente que recebe). Indexado: filtros, grupos, abort em lote, exportação e relatório de falhas. Omitido: mantém o anterior. |
-| `source_version` | não | Inteiro crescente da origem (≥ 0), para impedir sobrescrita por atualização atrasada. |
+| `source_version` | não | Versão da origem, para impedir sobrescrita por atualização atrasada: inteiro crescente (≥ 0) **ou** data RFC 3339 com fuso, até microssegundos (`"2026-12-05T10:00:00.123456-03:00"`), convertida para epoch em µs; a resposta traz o inteiro ([D-46](decisoes.md)). Sem fuso: `422`. Não misture inteiro e data na mesma chave. |
+| `on_version_tie` | não | Mesma `source_version` com conteúdo diferente: `"reject"` (`409`) ou `"replace"` (nova revisão, vence o último a chegar, auditado como `version_tie`). Omitido: `MENSAGEIRO_VERSION_TIE` (padrão `reject`) ([D-46](decisoes.md)). |
 | `terminal` | não | `true` quando este é um estado final do pedido (ex.: pago, entregue, cancelado). Fecha a chave: PUTs seguintes com conteúdo diferente são ignorados (ver abaixo). |
 | `event` | não | Tipo do evento, para filtros e para o cabeçalho `x-mensageiro-event`. |
 | `labels` | não | Até 16 pares `nome → valor` livres (ex.: `user_id`), para filtros e agrupamentos. |
@@ -154,13 +155,14 @@ ordenadas>}`. A normalização da URL coloca esquema e host em minúsculas e rem
 | Conteúdo diferente | Nova revisão: substitui URL e payload, zera tentativas e erros, gera novo `message_id`, agenda envio imediato e reinicia o prazo |
 | `source_version` maior | Aceita (nova revisão se o conteúdo mudou; se o conteúdo for igual, só avança a versão) |
 | `source_version` igual e mesmo conteúdo | Repetição, sem efeito |
-| `source_version` igual e conteúdo diferente | `409` |
+| `source_version` igual e conteúdo diferente | `409`; com `on_version_tie: "replace"`, nova revisão (auditada) |
 | `source_version` menor | `409` |
 | Chave já usa `source_version` e o PUT veio sem ela | `409` |
 | Chave cancelada, conteúdo idêntico | `changed: false`, continua `cancelled` |
 | Chave cancelada, conteúdo novo ou versão maior | Nova revisão, volta para `pending` |
 | Chave `expired`, conteúdo idêntico | `changed: false`. Use `/retry` para reabrir. |
-| Chave terminal, conteúdo diferente | `200` com `status: "ignored"` (qualquer `source_version`) |
+| Chave terminal, conteúdo diferente | `200` com `status: "ignored"` (qualquer `source_version`), salvo o complemento do mesmo estado final ([D-39](decisoes.md)) |
+| Revisão nova com a anterior em voo | Aceita na hora; o envio sai quando a tentativa em voo termina (entrega ordenada, [D-47](decisoes.md)) |
 
 O `409` traz a versão atual:
 
@@ -226,6 +228,7 @@ valem.
 | `ttl_seconds` | 604800 (7 dias) | `MENSAGEIRO_MAX_TTL_SECONDS` (30 dias) |
 | `timeout_seconds` | 10 | `MENSAGEIRO_MAX_TIMEOUT_SECONDS` (60) |
 | `jitter` | 0.2 (±20%) | 0 a 1 |
+| `ordered` | `true` | Entrega ordenada por chave ([D-47](decisoes.md)): a revisão nova espera a tentativa em voo da anterior terminar. `false`: sai na hora, em paralelo. |
 
 ## Consultar
 
@@ -375,7 +378,7 @@ sem payload, URL nem detalhes internos. Com `format=csv`, uma linha por item.
 pelo painel ou pela linha de comando: `retry`, `replay`, `cancel`, `bulk_retry`, `bulk_abort`,
 `export_with_secret`, `export_handoff`, `release_ignored`, `dismiss_ignored`,
 `bulk_release_ignored`, `bulk_dismiss_ignored`, `share_create`, `share_replace`, `share_revoke`,
-`test_run` e, da CLI (D-29), `maintenance`, `reencrypt_secrets` e `test_run`. Cada item traz `at`, `actor` (impressão digital do token, nunca o token, ou
+`test_run`, `version_tie` (empate resolvido pelo serviço, ator `origem`, [D-46](decisoes.md)) e, da CLI (D-29), `maintenance`, `reencrypt_secrets` e `test_run`. Cada item traz `at`, `actor` (impressão digital do token, nunca o token, ou
 `cli`), `target` (chave, id ou filtros em JSON), `count` e `note`. Aceita `format=csv`.
 
 ## Painel compartilhado por cliente
@@ -404,8 +407,15 @@ A página mostra, para aquele `user_id` (últimas 24 h): entregues, aguardando, 
 expirados, taxa de falha das tentativas, tempo até entregar (p95) e o pendente mais antigo; a
 lista "precisam de atenção" (em retentativa ou expirados) e as 50 chaves mais recentes, com
 situação, evento, tentativas, último retorno e o **host** do destino. Nunca mostra payload, URL
-completa, cabeçalhos nem secrets, e não tem ações. Atualiza sozinha a cada 30 s
-(`?atualizar=60` muda; mínimo 10) e segue o tema do sistema (`?tema=escuro` ou `?tema=claro`).
+completa, cabeçalhos nem secrets, e não tem ações; no último retorno, URLs aparecem sem query
+nem usuário/senha (`?***`). Atualiza sozinha a cada 60 s (`?atualizar=120` muda; mínimo 10) e
+segue o tema do sistema (`?tema=escuro` ou `?tema=claro`). Os dados ficam em cache por até 5 min
+por cliente (`MENSAGEIRO_SHARE_VIEW_CACHE_SECONDS`); revogar vale na hora. Cada IP faz até 120
+requisições por minuto em `/share/*` (`MENSAGEIRO_SHARE_RATE_LIMIT_PER_MINUTE`), depois `429`
+com `Retry-After` ([D-48](decisoes.md)).
+
+No painel interno: filtre por `user_id` e use **Compartilhar painel deste cliente…**, ou a aba
+**Links compartilhados** (gerar, gerar de novo, revogar).
 
 - Quem pode incorporar: `MENSAGEIRO_SHARE_FRAME_ANCESTORS` (padrão `*`; ex.:
   `https://painel.cliente.com`; `'none'` proíbe iframe).
@@ -439,10 +449,14 @@ Destinos `test://` são resolvidos pelo worker **sem rede**, pelo mesmo caminho 
 | `terminal` | entregue com estado final; um aviso atrasado vira ignorado |
 
 Pela linha de comando: `mensageiro test-run [--user-id ...]`. Filtre por `user_id` no painel e
-gere um link compartilhado do `user_id` de teste para ver a visão do cliente. Os cenários somem
-pela retenção normal. `erro` e `timeout` expiram e podem acender os alertas de expiração e de
-taxa de falha, como um cliente real. `MENSAGEIRO_TEST_DESTINATIONS=false` desliga `test://` e a
-rota.
+gere um link compartilhado do `user_id` de teste para ver a visão do cliente. O `user_id` de
+teste tem retenção curta (`MENSAGEIRO_TEST_RETENTION_SECONDS`, 1 dia) e fica fora dos alertas
+(`MENSAGEIRO_ALERTS_IGNORE_TEST_USER`) ([D-48](decisoes.md)). `MENSAGEIRO_TEST_DESTINATIONS=false`
+desliga `test://` e a rota.
+
+Canário: com `MENSAGEIRO_TEST_CANARY_INTERVAL=300`, a manutenção cria um `test://ok` a cada 5 min
+na chave `{user_id de teste}:canario`; o alerta crítico `canary` acende se ele não for entregue em
+`MENSAGEIRO_TEST_CANARY_MAX_SECONDS` (120 s).
 
 ## Secrets
 
@@ -483,9 +497,10 @@ aparecem em listagens nem em logs. Sobrescrever o payload preserva o secret.
 
 1. Verificar a assinatura com qualquer biblioteca Standard Webhooks.
 2. Deduplicar por `webhook-id` (retentativas repetem o mesmo id).
-3. Ignorar `x-mensageiro-source-version` menor que a já aplicada: uma versão anterior que estava
-   em trânsito pode chegar depois da nova. O serviço descarta versões intermediárias ainda não
-   enviadas, mas não consegue desfazer uma chamada HTTP já iniciada.
+3. Ignorar `x-mensageiro-source-version` menor que a já aplicada. Com a entrega ordenada
+   ([D-47](decisoes.md)), a revisão nova só sai depois que a tentativa da anterior termina; mas,
+   se o worker cair no meio de um envio, a anterior pode ser repetida depois. O serviço descarta
+   versões intermediárias ainda não enviadas.
 4. Responder `200` só depois de aplicar.
 
 Exemplo: [`examples/receiver_flask.py`](../examples/receiver_flask.py).

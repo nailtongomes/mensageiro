@@ -11,14 +11,21 @@ import time
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
 from importlib import resources
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 import anyio.to_thread
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+)
 from sqlalchemy.exc import SQLAlchemyError
 
 from .. import __version__
@@ -39,11 +46,12 @@ from ..repository import (
     ServiceError,
 )
 from ..services import Services
-from ..shares import Shares, install_access_log_filter
+from ..shares import RateLimiter, Shares, install_access_log_filter
 from ..spool import DB_ERRORS, DatabaseUnavailable
 from ..stats import REPORT_KINDS
 from ..testrun import check_test_url, is_test_url, run_id, scenario_requests
 from ..testrun import summary as test_run_summary
+from ..versions import parse_source_version
 
 log = logging.getLogger(__name__)
 
@@ -112,7 +120,13 @@ class PutBody(BaseModel):
 
     url: str = Field(min_length=1, max_length=2048)
     payload: dict[str, Any]
-    source_version: int | None = Field(default=None, ge=0, le=2**63 - 1)
+    # Inteiro ou data RFC 3339 com fuso (vira epoch em µs, D-46).
+    source_version: Annotated[int, BeforeValidator(parse_source_version)] | None = Field(
+        default=None, ge=0, le=2**63 - 1
+    )
+    # Mesma source_version com conteúdo diferente: "reject" (409) ou "replace" (vence o último a
+    # chegar, auditado). Omitido: VERSION_TIE do servidor (D-46).
+    on_version_tie: Literal["reject", "replace"] | None = None
     event: str | None = Field(default=None, min_length=1, max_length=255)
     labels: dict[str, str] | None = None
     delivery: DeliveryOverrides | None = None
@@ -472,6 +486,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             user_id=body.user_id,
             terminal=body.terminal,
             sensitive_paths=body.sensitive_paths,
+            on_version_tie=body.on_version_tie,
         )
 
     def count_outcome(outcome: Outcome) -> None:
@@ -1102,6 +1117,21 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         "x-robots-tag": "noindex, nofollow",
     }
 
+    share_limiter = RateLimiter(settings.share_rate_limit_per_minute)
+
+    def share_limit(request: Request) -> None:
+        """Limite por IP em /share/* (inclusive tokens inválidos)."""
+        ip = request.client.host if request.client else "?"
+        allowed, retry_after = share_limiter.allow(ip)
+        if not allowed:
+            raise HTTPException(
+                429,
+                "muitas requisições; tente de novo em instantes",
+                headers={**share_headers, "retry-after": str(retry_after)},
+            )
+
+    share_limited = [Depends(share_limit)]
+
     def share_url(request: Request, token: str) -> str:
         base = settings.public_url or str(request.base_url).rstrip("/")
         return f"{base}/share/{token}"
@@ -1118,6 +1148,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         """Cria (ou substitui) o link do painel deste ``user_id``. O anterior para na hora."""
         response.headers["cache-control"] = "no-store"
         data = shares.create(user_id, who)
+        shares.forget(user_id)
         data["path"] = f"/share/{data['token']}"
         data["url"] = share_url(request, data["token"])
         return data
@@ -1135,9 +1166,10 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     )
     def revoke_share(user_id: UserIdParam, who: Actor) -> Response:
         shares.revoke(user_id, who)
+        shares.forget(user_id)
         return Response(status_code=204)
 
-    @app.get("/share/{token}", include_in_schema=False)
+    @app.get("/share/{token}", include_in_schema=False, dependencies=share_limited)
     def share_page(token: str) -> HTMLResponse:
         if shares.resolve(token) is None:
             return HTMLResponse(
@@ -1156,13 +1188,13 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             },
         )
 
-    @app.get("/share/{token}/data", include_in_schema=False)
+    @app.get("/share/{token}/data", include_in_schema=False, dependencies=share_limited)
     def share_data(token: str, response: Response) -> dict[str, Any]:
         user_id = shares.resolve(token)
         if user_id is None:
             raise HTTPException(404, "link inválido ou revogado")
         response.headers.update(share_headers)
-        return shares.view(user_id)
+        return shares.cached_view(user_id)
 
     # ------------------------------------------------------------ testes em produção (D-45)
     class TestRunBody(BaseModel):

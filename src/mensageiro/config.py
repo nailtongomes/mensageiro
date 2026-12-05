@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -118,6 +118,23 @@ class Settings(BaseSettings):
     # Destinos de teste test:// resolvidos pelo worker sem rede (D-45).
     test_destinations: bool = True
     test_user_id: str = "teste-mensageiro"
+    # O user_id de teste fica fora dos alertas de expiração, taxa de falha e por cliente.
+    alerts_ignore_test_user: bool = True
+    # Retenção curta para o user_id de teste (entregues, expiradas e ignorados): 1 dia.
+    test_retention_seconds: int = DAY
+    # Canário: um test://ok a cada N segundos sob o user_id de teste (0 = desligado). Alerta se
+    # não for entregue em TEST_CANARY_MAX_SECONDS.
+    test_canary_interval: int = Field(default=0, ge=0)
+    test_canary_max_seconds: int = Field(default=120, ge=10)
+    # Painel compartilhado: a visão de cada user_id fica em cache por este tempo (segundos), e
+    # cada IP pode fazer até N requisições por minuto em /share/*.
+    share_view_cache_seconds: float = Field(default=300.0, ge=0)
+    share_rate_limit_per_minute: int = Field(default=120, ge=0)
+
+    # --- Versão da origem (D-46) -----------------------------------------
+    # Mesma source_version com conteúdo diferente: "reject" (409, D-05) ou "replace" (vence o
+    # último a chegar, auditado). O PUT pode escolher com on_version_tie.
+    version_tie: Literal["reject", "replace"] = "reject"
 
     # --- Retenção / prune ------------------------------------------------
     maintenance_interval: float = 30.0
@@ -149,6 +166,9 @@ class Settings(BaseSettings):
     alert_webhook_url: str | None = None
     alert_webhook_format: str = "json"  # json | text | slack
     alert_repeat_seconds: int = 6 * 3600
+    # Alerta por cliente: N ou mais entregas do mesmo user_id falhando há mais de X segundos.
+    alert_client_failing_min: int = Field(default=5, ge=1)
+    alert_client_failing_seconds: int = Field(default=1_800, ge=60)
 
     @field_validator(
         "api_tokens",
