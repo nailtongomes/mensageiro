@@ -12,8 +12,9 @@
         --sha "$GITHUB_SHA" >> history.jsonl
 
 O desempenho é medido no mesmo runner, em sequência, para a comparação ser justa. Mesmo assim,
-runner compartilhado tem ruído: variações de até ~20% costumam ser ruído. ``--fail-above``
-faz o comando ``render`` sair com erro só em regressões grosseiras.
+runner compartilhado tem ruído: variações de até ~20% costumam ser ruído. A comparação com a base
+é informativa (D-43): o comando ``render`` sai com erro só abaixo do piso de vazão (``FLOORS``),
+em invariante quebrada ou em problema de segurança novo.
 """
 
 from __future__ import annotations
@@ -87,6 +88,13 @@ PERF: list[tuple[str, str, bool, str]] = [
         False,
         " MiB",
     ),
+]
+
+# Piso de vazão (D-43), em SQLite no runner do CI: (nome, caminho, mínimo, meta) em itens/s.
+# Abaixo do mínimo (600/min) o PR falha; abaixo da meta (90/s) só aparece o aviso.
+FLOORS: list[tuple[str, str, float, float]] = [
+    ("Entregas/s (backlog)", "delivery_fast_receiver.deliveries_per_second", 10.0, 90.0),
+    ("Ingestão (PUT/s)", "ingest_new_keys.ingest.requests_per_second", 10.0, 90.0),
 ]
 
 # Invariantes: qualquer valor diferente do esperado é falha, sem tolerância.
@@ -213,7 +221,7 @@ def render(
     head_sec: dict[str, Any],
     history: list[dict[str, Any]],
     warn_above: float,
-    fail_above: float,
+    gross_above: float = 0.5,
 ) -> tuple[str, list[str]]:
     failures: list[str] = []
     lines = ["<!-- mensageiro:pr-report -->", "## Desempenho e segurança deste PR", ""]
@@ -235,15 +243,40 @@ def render(
             delta = (h - b) / b
             worse = -delta if higher else delta
             change = f"{delta:+.0%}"
-            if worse > fail_above:
-                change += " ❌ regressão grosseira"
-                failures.append(f"{name}: {delta:+.0%}")
+            if worse > gross_above:
+                change += " ⚠️ bem pior (informativo)"
             elif worse > warn_above:
                 change += " ⚠️ pior"
             elif -worse > warn_above:
                 change += " ✅ melhor"
         lines.append(f"| {name} | {fmt(b, unit)} | {fmt(h, unit)} | {change or '—'} |")
     lines.append("")
+
+    floor_lines = []
+    for name, path, minimum, target in FLOORS:
+        value = num(dig(hb, path))
+        if value is None:
+            mark = "—"
+        elif value < minimum:
+            mark = "❌ abaixo do mínimo"
+            failures.append(f"{name}: {value:.0f}/s abaixo do mínimo de {minimum:.0f}/s")
+        elif value < target:
+            mark = "⚠️ abaixo da meta"
+        else:
+            mark = "✅"
+        floor_lines.append(
+            f"| {name} | {fmt(value)} | {minimum:.0f}/s ({minimum * 60:.0f}/min) | "
+            f"{target:.0f}/s | {mark} |"
+        )
+    lines += [
+        "**Piso de vazão** (D-43: a comparação acima é só acompanhamento; o PR falha abaixo do "
+        "mínimo)",
+        "",
+        "| Métrica | PR | mínimo | meta | |",
+        "|---|---:|---:|---:|---|",
+        *floor_lines,
+        "",
+    ]
 
     inv_lines = []
     for name, path, expected in INVARIANTS:
@@ -317,7 +350,7 @@ def render(
             )
     lines += [
         "",
-        f"**Resultado:** {'❌ ' + '; '.join(failures) if failures else '✅ sem regressões grosseiras nem problemas de segurança novos'}",
+        f"**Resultado:** {'❌ ' + '; '.join(failures) if failures else '✅ vazão acima do mínimo, invariantes ok e sem problemas de segurança novos'}",
     ]
     return "\n".join(lines) + "\n", failures
 
@@ -362,7 +395,6 @@ def main() -> None:
     p_ren.add_argument("--head-sec", type=Path, required=True)
     p_ren.add_argument("--history", type=Path)
     p_ren.add_argument("--warn-above", type=float, default=0.2)
-    p_ren.add_argument("--fail-above", type=float, default=0.5)
     p_ren.add_argument("--out", type=Path)
     p_his = sub.add_parser("history-line")
     p_his.add_argument("--bench", type=Path, required=True)
@@ -386,7 +418,6 @@ def main() -> None:
         load(args.head_sec),
         history,
         args.warn_above,
-        args.fail_above,
     )
     if args.out:
         args.out.write_text(text)

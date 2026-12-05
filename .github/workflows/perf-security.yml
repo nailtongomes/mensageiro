@@ -99,10 +99,10 @@ jobs:
             sec-*.json
             report.md
 
-      - name: falhar em regressão grosseira ou problema de segurança novo
+      - name: falhar abaixo do piso de vazão, em invariante quebrada ou problema de segurança novo
         if: steps.report.outputs.status != '0'
         run: |
-          echo "::error::regressão grosseira de desempenho ou problema de segurança novo; veja o resumo"
+          echo "::error::vazão abaixo do mínimo, invariante quebrada ou problema de segurança novo; veja o resumo"
           exit 1
 
   comment:

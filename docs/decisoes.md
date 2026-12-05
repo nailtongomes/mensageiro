@@ -129,7 +129,7 @@ A mesma suíte de testes roda nos dois bancos. SQLite: uma instância, volume lo
 
 **D-24. Cada PR mede desempenho (base × PR no mesmo runner) e segurança**, e falha em regressão
 grosseira (>50%), invariante quebrada ou achado de segurança novo. A `main` guarda o histórico no
-branch `metrics`.
+branch `metrics`. A parte de desempenho foi substituída por D-43.
 
 **D-25. Prints do painel são gerados por automação**, nunca à mão: `scripts/screenshots.py`
 com dados de `scripts/demo_seed.py`; publicados no GitHub Pages a cada merge e anexados como
@@ -245,3 +245,12 @@ menos do que conseguia enviar e a fila de entrega crescia (medido no gate de des
 p95 do PUT à entrega de 135 ms para 1 s). Entregas que só aguardam gravação ficam limitadas a
 `2 × CONCURRENCY` em memória. O resultado continua gravado antes de a tarefa terminar e a reserva
 segue valendo até lá (at-least-once não muda).
+
+**D-43. Desempenho tem piso, não gate de regressão.** O desempenho aceitável, em SQLite com
+recursos limitados, é **90 webhooks/s** (meta) e no mínimo **10/s (600 por minuto)**. Cada PR
+continua medindo base × PR e a `main` continua registrando o histórico (D-24), mas a variação em
+relação à base é só acompanhamento: o PR falha apenas com entregas/s ou PUT/s abaixo do mínimo,
+com invariante quebrada (pedido recusado, duplicidade, cenário com erro) ou com problema de
+segurança novo. Abaixo da meta, aviso. Motivo: o gate relativo (>50%) travava PRs por latência
+de fila sob saturação artificial, num runner com muito ruído, enquanto a vazão real ficava várias
+vezes acima do necessário (FlaskHub: 1 a 3 req/s). Substitui a parte de desempenho de D-24.
