@@ -10,7 +10,10 @@ Destinos:
 - ``test://ok``: responde 200;
 - ``test://status/500``: responde o código do caminho (100 a 599);
 - ``test://flaky/2``: 503 nas 2 primeiras tentativas, depois 200;
-- ``test://timeout``: estoura o timeout da política (sem esperar de verdade).
+- ``test://timeout``: estoura o timeout da política (sem esperar de verdade);
+- ``test://delay/2000``: espera 2.000 ms **de verdade** e responde 200 (até 60.000 ms; acima do
+  timeout da política, vira timeout depois de esperar o timeout). Serve para provar a entrega
+  ordenada (D-47) e a substituição de um pendente com um envio em voo.
 """
 
 from __future__ import annotations
@@ -26,7 +29,8 @@ if TYPE_CHECKING:
     from .repository import Claim
 
 SCHEME = "test"
-KINDS = ("ok", "status", "flaky", "timeout")
+KINDS = ("ok", "status", "flaky", "timeout", "delay")
+MAX_DELAY_MS = 60_000
 
 
 def is_test_url(url: str) -> bool:
@@ -44,7 +48,18 @@ def check_test_url(url: str) -> str | None:
         return "use test://status/<código entre 100 e 599>"
     if kind == "flaky" and arg and not (arg.isdigit() and int(arg) <= 100):
         return "use test://flaky/<falhas, até 100>"
+    if kind == "delay" and not (arg.isdigit() and int(arg) <= MAX_DELAY_MS):
+        return f"use test://delay/<milissegundos, até {MAX_DELAY_MS}>"
     return None
+
+
+def delay_seconds(url: str) -> float:
+    """Espera real de um ``test://delay/<ms>`` (0 para os outros destinos de teste)."""
+    parts = urlsplit(url)
+    arg = parts.path.strip("/")
+    if (parts.hostname or "").lower() == "delay" and arg.isdigit():
+        return min(int(arg), MAX_DELAY_MS) / 1000
+    return 0.0
 
 
 def simulate(claim: Claim, started_at: int) -> AttemptResult:
@@ -62,6 +77,26 @@ def simulate(claim: Claim, started_at: int) -> AttemptResult:
             status_code=None,
             success=False,
             error=f"timeout após {timeout:g}s (destino de teste)",
+        )
+    if kind == "delay":
+        waited = delay_seconds(claim.url)
+        timeout = claim.policy.timeout_seconds
+        if waited > timeout:
+            return AttemptResult(
+                started_at=started_at,
+                duration_ms=int(timeout * 1000),
+                status_code=None,
+                success=False,
+                error=f"timeout após {timeout:g}s (destino de teste)",
+            )
+        return AttemptResult(
+            started_at=started_at,
+            duration_ms=max(1, int(waited * 1000)),
+            status_code=200,
+            success=200 in claim.policy.success_status_codes,
+            error=None
+            if 200 in claim.policy.success_status_codes
+            else "HTTP 200 (destino de teste)",
         )
     if kind == "ok":
         code: int | None = 200

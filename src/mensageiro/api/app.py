@@ -7,6 +7,7 @@ import hmac
 import json
 import logging
 import re
+import secrets
 import time
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
@@ -29,10 +30,11 @@ from pydantic import (
 from sqlalchemy.exc import SQLAlchemyError
 
 from .. import __version__
+from ..bans import OPEN_PATHS
 from ..crypto import is_valid_secret
 from ..csvout import to_csv
 from ..db import current_revision, head_revision
-from ..hashing import encode_payload
+from ..hashing import canonical_json, encode_payload, mask_urls
 from ..ingest import Ingestor, Outcome, Spooled
 from ..policy import DeliveryOverrides, validate_overrides
 from ..repository import (
@@ -40,11 +42,14 @@ from ..repository import (
     IGNORED_STATUSES,
     SITUATIONS,
     STATUSES,
+    Conflict,
     Filters,
+    InvalidItem,
     PutRequest,
     PutResult,
     ServiceError,
 )
+from ..sensitive import split as split_sensitive
 from ..services import Services
 from ..shares import RateLimiter, Shares, install_access_log_filter
 from ..spool import DB_ERRORS, DatabaseUnavailable
@@ -215,12 +220,27 @@ class _GuardAndMeasure:
         self.app = app
         self.settings = services.settings
         self.metrics = services.metrics
+        self.bans = services.bans
         self.paths: dict[Any, str] = {}
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
+        if self.bans.enabled and scope["path"] not in OPEN_PATHS:
+            ip = self.bans.ip_of(scope)
+            if self.bans.is_banned(ip):
+                self.metrics.auth_failures.labels(result="blocked").inc()
+                response = JSONResponse(
+                    {
+                        "error": "ip_banned",
+                        "message": "IP bloqueado por tentativas com token inválido; peça ao "
+                        "administrador para revisar e remover o banimento",
+                    },
+                    status_code=403,
+                )
+                await response(scope, receive, send)
+                return
         for name, value in scope["headers"]:
             if name == b"content-length":
                 if value.isdigit() and int(value) > self.settings.max_body_bytes:
@@ -285,6 +305,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         anyio.to_thread.current_default_thread_limiter().total_tokens = pool
         task = None
         consolidator = None
+        refresher = asyncio.create_task(refresh_bans()) if services.bans.enabled else None
         if services.spool is not None:
             consolidator = asyncio.create_task(consolidate_spool())
         if run_worker:
@@ -306,12 +327,25 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 state["worker"].stop()
                 await task
             await ingestor.aclose()
+            if refresher is not None:
+                refresher.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await refresher
             if consolidator is not None:
                 consolidator.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await consolidator
             if services.spool is not None:
                 services.spool.close()
+
+    async def refresh_bans() -> None:
+        """Relê os banimentos do banco (outros processos, remoção pela CLI) (D-51)."""
+        while True:
+            try:
+                await asyncio.to_thread(services.bans.refresh)
+            except Exception as exc:
+                log.debug("banimentos: releitura falhou (%s); mantém a lista em memória", exc)
+            await asyncio.sleep(settings.auth_ban_refresh_seconds)
 
     async def consolidate_spool() -> None:
         """Aplica o spool no banco principal; com backoff enquanto o banco estiver fora."""
@@ -395,10 +429,31 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return JSONResponse({"error": "bad_request", "message": str(exc)}, status_code=400)
 
     # ------------------------------------------------------------ auth
-    def token_role(authorization: str | None) -> str:
-        """``admin`` (API_TOKENS) ou ``read`` (API_READONLY_TOKENS); 401 se nenhum."""
+    bans = services.bans
+
+    async def auth_failure(request: Request | None, route: str | None = None) -> None:
+        """Token errado (D-51): conta por IP e bane ao atingir AUTH_BAN_MAX_FAILURES."""
+        services.metrics.auth_failures.labels(result="invalid").inc()
+        if request is None:
+            return
+        ip = bans.ip_of(request.scope)
+        total = bans.count_failure(ip)
+        if total is not None:
+            services.metrics.auth_failures.labels(result="banned").inc()
+            path = route or request.scope.get("route_path") or request.url.path
+            await anyio.to_thread.run_sync(
+                bans.persist,
+                ip,
+                total,
+                f"{request.method} {path}",
+                request.headers.get("user-agent"),
+            )
+
+    def match_role(authorization: str | None) -> str | None:
+        """``admin`` (API_TOKENS), ``read`` (API_READONLY_TOKENS), ``""`` (token errado) ou
+        ``None`` (sem token)."""
         if not authorization or not authorization.lower().startswith("bearer "):
-            raise HTTPException(401, "token ausente", headers={"WWW-Authenticate": "Bearer"})
+            return None
         given = authorization[7:].strip().encode()
         # Compara com todos (sem curto-circuito) para não vazar pelo tempo qual lista casou.
         admin = [hmac.compare_digest(given, t) for t in tokens]
@@ -407,15 +462,29 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             return "admin"
         if any(read):
             return "read"
-        raise HTTPException(401, "token inválido", headers={"WWW-Authenticate": "Bearer"})
+        return ""
 
-    async def require_token(authorization: Annotated[str | None, Header()] = None) -> str:
+    async def token_role(authorization: str | None, request: Request | None = None) -> str:
+        """``admin`` ou ``read``; 401 se nenhum (token errado conta para o banimento)."""
+        role = match_role(authorization)
+        if role is None:
+            raise HTTPException(401, "token ausente", headers={"WWW-Authenticate": "Bearer"})
+        if not role:
+            await auth_failure(request)
+            raise HTTPException(401, "token inválido", headers={"WWW-Authenticate": "Bearer"})
+        return role
+
+    async def require_token(
+        request: Request, authorization: Annotated[str | None, Header()] = None
+    ) -> str:
         """Leitura: aceita token completo ou só de leitura."""
-        return token_role(authorization)
+        return await token_role(authorization, request)
 
-    async def require_admin(authorization: Annotated[str | None, Header()] = None) -> None:
+    async def require_admin(
+        request: Request, authorization: Annotated[str | None, Header()] = None
+    ) -> None:
         """Escrita, ações, exportação e secrets: só token completo (D-28)."""
-        if token_role(authorization) != "admin":
+        if await token_role(authorization, request) != "admin":
             raise HTTPException(403, "token só de leitura não pode fazer esta operação")
 
     auth = [Depends(require_token)]
@@ -621,6 +690,165 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             assert r is not None
             counts[str(r["status_code"])] = counts.get(str(r["status_code"]), 0) + 1
         return {"total": len(results), "counts": counts, "results": results}
+
+    # ------------------------------------------------------------ ingestão de filas legadas (D-49)
+    ingest_tokens = [t.encode() for t in settings.ingest_tokens]
+
+    def invalid_item(raw: Any, detail: str) -> InvalidItem:
+        """O item recusado, guardado para revisão sem valores sensíveis e com tamanho limitado."""
+        item = raw if isinstance(raw, dict) else {}
+        key = item.get("key")
+        key = key[:255] if isinstance(key, str) and key else "?"
+        user_id = item.get("user_id")
+        url = item.get("url")
+        event = item.get("event")
+        payload = item.get("payload")
+        paths = item.get("sensitive_paths")
+        if isinstance(payload, dict) and isinstance(paths, list):
+            payload, _ = split_sensitive(payload, [p for p in paths if isinstance(p, str)])
+        stored = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(stored.encode()) > settings.max_payload_bytes:
+            stored = json.dumps({"_omitido": f"payload com {len(stored.encode())} bytes"})
+        return InvalidItem(
+            key=key,
+            user_id=user_id[:255] if isinstance(user_id, str) else None,
+            url=url[:2048] if isinstance(url, str) else "",
+            event=event[:255] if isinstance(event, str) else None,
+            payload=stored,
+            detail=detail,
+            material=canonical_json({"item": raw, "detail": detail}),
+        )
+
+    def validation_text(exc: ValidationError) -> str:
+        # Sem os valores recebidos: o payload pode ter dados sensíveis.
+        return "; ".join(
+            f"{'.'.join(str(p) for p in e['loc']) or 'item'}: {e['msg']}"
+            for e in exc.errors(include_url=False, include_input=False, include_context=False)
+        )
+
+    @app.post("/v1/ingest/{token}", tags=["webhooks"])
+    async def ingest_legacy(token: str, request: Request) -> JSONResponse:
+        """Ingestão para filas legadas sem ``Authorization`` (D-49): token só de ingestão no
+        caminho, corpo ``{"items": [...]}`` igual ao lote.
+
+        Responde ``200`` sempre que cada item foi **resolvido** (aplicado, repetido, versão
+        menor, ignorado por terminal, ou inválido: registrado em ``/v1/ignored?reason=invalid``),
+        para a fila de origem apagar o item. ``503`` com ``Retry-After`` só para condição
+        temporária (banco fora sem spool, spool cheio): a fila repete, e repetir é seguro.
+        """
+        given = token.encode()
+        if not any([hmac.compare_digest(given, t) for t in ingest_tokens]):
+            await auth_failure(request, "/v1/ingest/{token}")
+            raise HTTPException(401, "token de ingestão inválido")
+        actor_id = "ingest:" + hashlib.sha256(given).hexdigest()[:10]
+        raw_body = await request.body()
+        try:
+            data = json.loads(raw_body)
+        except ValueError:
+            data = None
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not items or len(items) > settings.max_batch_items:
+            reason = (
+                f"mais de {settings.max_batch_items} itens"
+                if isinstance(items, list) and items
+                else 'corpo deve ser {"items": [...]} com ao menos um item'
+            )
+            bad = InvalidItem(
+                key="?",
+                user_id=None,
+                url="",
+                event=None,
+                payload=json.dumps({"_omitido": f"corpo de {len(raw_body)} bytes"}),
+                detail=f"corpo inválido: {reason}",
+                material=hashlib.sha256(raw_body).hexdigest(),
+            )
+            try:
+                await anyio.to_thread.run_sync(repo.record_invalid, [bad], actor_id)
+            except DB_ERRORS:
+                return JSONResponse(
+                    {"error": "database_unavailable", "message": "tente de novo"},
+                    status_code=503,
+                    headers={"Retry-After": "30"},
+                )
+            services.metrics.puts.labels(result="ingest_invalid").inc()
+            return JSONResponse(
+                {"total": 0, "resolved": 0, "invalid_body": True, "message": bad.detail}
+            )
+
+        received_at = repo.clock.now_ms()
+        results: list[dict[str, Any]] = [{} for _ in items]
+        invalid: list[tuple[int, InvalidItem]] = []
+        valid: list[tuple[int, PutRequest]] = []
+        for index, raw in enumerate(items):
+            try:
+                item = BatchItem.model_validate(raw)
+                if len(item.key) > settings.max_key_length:
+                    raise ServiceError(f"key maior que {settings.max_key_length} caracteres")
+                check_put(item)
+            except ValidationError as exc:
+                invalid.append((index, invalid_item(raw, validation_text(exc))))
+                continue
+            except ServiceError as exc:
+                invalid.append((index, invalid_item(raw, exc.message)))
+                continue
+            valid.append((index, to_request(item.key, item)))
+        outcomes = await ingest([(req, received_at) for _, req in valid])
+        temporary = False
+        for (index, req), outcome in zip(valid, outcomes, strict=True):
+            entry: dict[str, Any] = {"index": index, "key": req.key}
+            if isinstance(outcome, Conflict):
+                entry.update(status_code=409, outcome="stale", message=outcome.message)
+            elif isinstance(outcome, ServiceError) and outcome.status_code < 500:
+                invalid.append((index, invalid_item(items[index], outcome.message)))
+                continue
+            elif isinstance(outcome, Exception):
+                if not isinstance(outcome, (ServiceError, SQLAlchemyError, DatabaseUnavailable)):
+                    log.error("ingestão: item %s falhou", req.key, exc_info=outcome)
+                temporary = True
+                entry.update(status_code=503, outcome="temporary")
+            else:
+                code, put = put_response(outcome)
+                if isinstance(outcome, Spooled):
+                    kind = "queued"
+                elif outcome.ignored:
+                    kind = "ignored"
+                else:
+                    kind = "applied" if outcome.changed else "unchanged"
+                entry.update(status_code=code, outcome=kind, **put.model_dump())
+            results[index] = entry
+        if invalid:
+            ids: list[int | None]
+            try:
+                ids = list(
+                    await anyio.to_thread.run_sync(
+                        repo.record_invalid, [i for _, i in invalid], actor_id
+                    )
+                )
+            except DB_ERRORS:
+                temporary = True
+                ids = [None for _ in invalid]
+            for (index, bad), ignored_id in zip(invalid, ids, strict=True):
+                services.metrics.puts.labels(result="ingest_invalid").inc()
+                results[index] = {
+                    "index": index,
+                    "key": bad.key,
+                    "status_code": 200 if ignored_id is not None else 503,
+                    "outcome": "invalid" if ignored_id is not None else "temporary",
+                    "ignored_id": ignored_id,
+                    "message": bad.detail,
+                }
+        counts: dict[str, int] = {}
+        for r in results:
+            counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
+        body = {
+            "total": len(results),
+            "resolved": len(results) - counts.get("temporary", 0),
+            "counts": counts,
+            "results": results,
+        }
+        if temporary:
+            return JSONResponse(body, status_code=503, headers={"Retry-After": "30"})
+        return JSONResponse(body)
 
     @app.get("/v1/webhooks/{key}", dependencies=auth, tags=["webhooks"])
     def get_webhook(
@@ -999,9 +1227,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return data
 
     @app.get("/v1/whoami", tags=["relatórios"])
-    def whoami(authorization: Annotated[str | None, Header()] = None) -> dict[str, Any]:
+    async def whoami(
+        request: Request, authorization: Annotated[str | None, Header()] = None
+    ) -> dict[str, Any]:
         """Papel do token (``admin`` ou ``read``) e como ele aparece na auditoria."""
-        role = token_role(authorization)
+        role = await token_role(authorization, request)
         return {"role": role, "actor": actor_of(authorization), "can_write": role == "admin"}
 
     @app.get("/v1/webhooks/{key}/secret", dependencies=admin, tags=["secrets"])
@@ -1098,10 +1328,13 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return JSONResponse({"status": "ready", "backend": services.db.dialect, "schema": current})
 
     @app.get("/metrics", tags=["observabilidade"])
-    def metrics(authorization: Annotated[str | None, Header()] = None) -> Response:
+    async def metrics(
+        request: Request, authorization: Annotated[str | None, Header()] = None
+    ) -> Response:
         if not settings.metrics_public:
-            token_role(authorization)
-        return Response(generate_latest(services.metrics.registry), media_type=CONTENT_TYPE_LATEST)
+            await token_role(authorization, request)
+        body = await anyio.to_thread.run_sync(generate_latest, services.metrics.registry)
+        return Response(body, media_type=CONTENT_TYPE_LATEST)
 
     # ------------------------------------------------------------ painel compartilhado (D-44)
     shares = Shares(repo)
@@ -1216,6 +1449,116 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 raise outcome
         await anyio.to_thread.run_sync(repo.audit, who, "test_run", user_id, len(requests), run)
         return test_run_summary(user_id, run, requests)
+
+    # ------------------------------------------------------------ informações do servidor
+    @app.get("/v1/info", dependencies=auth, tags=["observabilidade"])
+    def info() -> dict[str, Any]:
+        """Configuração relevante para integrações (sem segredos): versão, política de empate,
+        códigos de sucesso, destinos de teste... O roteiro de adequação confere isto."""
+        from ..worker import user_agent
+
+        return {
+            "version": __version__,
+            "demo": settings.demo,
+            "backend": services.db.dialect,
+            "version_tie": settings.version_tie,
+            "ordered_delivery": True,
+            "success_status_codes": settings.success_status_codes,
+            "user_agent": user_agent(settings.user_agent),
+            "timeout_seconds": settings.timeout_seconds,
+            "max_batch_items": settings.max_batch_items,
+            "max_payload_bytes": settings.max_payload_bytes,
+            "spool_enabled": services.spool is not None,
+            "test_destinations": settings.test_destinations,
+            "test_user_id": settings.test_user_id,
+            "ingest_enabled": bool(settings.ingest_tokens),
+            "auth_ban": {
+                "max_failures": settings.auth_ban_max_failures,
+                "window_seconds": settings.auth_ban_window_seconds,
+                "client_ip_header": settings.client_ip_header,
+            },
+        }
+
+    # ------------------------------------------------------------ banimentos (D-51)
+    @app.get("/v1/bans", dependencies=auth, tags=["administração"])
+    def list_bans() -> dict[str, Any]:
+        """IPs banidos por token inválido; ficam até alguém remover."""
+        return {"items": bans.list(), "enabled": bans.enabled}
+
+    @app.delete("/v1/bans/{ip}", dependencies=admin, status_code=204, tags=["administração"])
+    def unban(ip: Annotated[str, Path(min_length=1, max_length=64)], who: Actor) -> Response:
+        """Remove o banimento (auditado). Corrija o token do cliente antes, senão ele volta."""
+        if not bans.unban(ip, who):
+            raise HTTPException(404, "IP não está banido")
+        return Response(status_code=204)
+
+    # ------------------------------------------------------------ smoke de produção (D-52)
+    class SmokeBody(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        # Padrão: test://ok (sem rede). Uma URL real faz uma entrega de verdade (só token
+        # completo): testa também a saída para a internet e o destino.
+        url: str | None = Field(default=None, min_length=1, max_length=2048)
+        timeout_seconds: float = Field(default=15.0, ge=1, le=60)
+
+    @app.post("/v1/smoke", tags=["testes em produção"])
+    async def smoke(
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+        body: SmokeBody | None = None,
+    ) -> JSONResponse:
+        """Teste de ponta a ponta: grava um webhook sob o ``user_id`` de teste e espera a
+        entrega (reserva, envio, gravação do resultado). ``200`` se entregou no prazo; ``503``
+        com o passo que falhou (``database``, ``worker`` ou ``destination``)."""
+        role = await token_role(authorization, request)
+        body = body or SmokeBody()
+        url = body.url or "test://ok"
+        if body.url and role != "admin":
+            raise HTTPException(403, "smoke com URL real exige token completo")
+        if is_test_url(url) and not settings.test_destinations:
+            raise HTTPException(404, "destinos de teste desligados (MENSAGEIRO_TEST_DESTINATIONS)")
+        check_url(url)
+        t0 = time.perf_counter()
+        now = repo.clock.now_ms()
+        key = f"{settings.test_user_id}:smoke-{run_id(now)}-{secrets.token_hex(3)}"
+        timeout = min(body.timeout_seconds, settings.max_timeout_seconds)
+        req = PutRequest(
+            key=key,
+            url=url,
+            payload={"smoke": True, "key": key, "at": now, "version": __version__},
+            user_id=settings.test_user_id,
+            event="mensageiro.smoke",
+            labels={"origem": "smoke"},
+            delivery=DeliveryOverrides(
+                retry_schedule=[max(settings.min_retry_interval, 5)],
+                ttl_seconds=600,
+                timeout_seconds=min(10.0, timeout, settings.max_timeout_seconds),
+            ),
+        )
+        checks: dict[str, Any] = {"version": __version__, "key": key, "url": url}
+        (outcome,) = await ingest([(req, now)])
+        if isinstance(outcome, (Exception, Spooled)):
+            checks.update(ok=False, failed="database", message="o banco não gravou o pedido")
+            return JSONResponse(checks, status_code=503, headers={"Retry-After": "10"})
+        checks["accepted_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+        deadline = time.perf_counter() + timeout
+        data: dict[str, Any] = {}
+        while time.perf_counter() < deadline:
+            data = await anyio.to_thread.run_sync(repo.get, key, 5)
+            if data["status"] != "pending":
+                break
+            await asyncio.sleep(0.1)
+        elapsed = round((time.perf_counter() - t0) * 1000, 1)
+        checks.update(status=data.get("status"), attempts=data.get("attempts"), total_ms=elapsed)
+        if data.get("status") == "delivered":
+            checks.update(ok=True)
+            return JSONResponse(checks)
+        if not data.get("attempts"):
+            failed, message = "worker", "nenhuma tentativa no prazo: worker parado ou atrasado"
+        else:
+            failed = "destination"
+            message = f"destino não confirmou: {mask_urls(data.get('last_error') or '')}"
+        checks.update(ok=False, failed=failed, message=message)
+        return JSONResponse(checks, status_code=503, headers={"Retry-After": "10"})
 
     # ------------------------------------------------------------ dashboard
     dashboard_html = (

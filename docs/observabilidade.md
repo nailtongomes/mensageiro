@@ -22,6 +22,10 @@ externos (Grafana, Metabase, Uptime Kuma, planilhas) sem depender do `/dashboard
   marca de terminal) e botões de tentar agora, reativar (expirado/cancelado), replay e cancelar.
 - Aba **Ignorados**: pedidos não aplicados, com motivo, detalhe e repetições; liberar (falso
   positivo) ou descartar um a um ou todos os do filtro (conta antes e pede uma nota); CSV.
+- Aba **Bloqueios**: IPs banidos por token inválido, com tentativas, última rota e user agent;
+  remover o banimento ([D-51](decisoes.md)). Os itens inválidos da rota de ingestão aparecem em
+  **Ignorados** com o motivo "inválido (rota de ingestão)".
+- Selo **DEMO** quando o serviço roda com `mensageiro demo` (dados fictícios).
 - Aba **Auditoria**: quem fez cada ação administrativa (token ou `cli`), quando, sobre o quê e
   com qual nota; CSV.
 - **Links com filtros:** aba, filtros e agrupamento ficam no fragmento da URL
@@ -110,6 +114,8 @@ Kuma procurando `"status":"ok"`).
 | `destination_failing:<host>` | aviso | Destino com pendentes que já falharam 3+ vezes | `ALERT_DESTINATION_MIN_ATTEMPTS` |
 | `client_failing:<user_id>` | aviso | Cliente com 5+ entregas falhando há mais de 30 min; a mensagem aponta o relatório de falhas com o texto pronto ([D-48](decisoes.md)) | `ALERT_CLIENT_FAILING_MIN`, `ALERT_CLIENT_FAILING_SECONDS` |
 | `canary` | crítico | O canário `test://ok` não foi entregue a tempo (só com `TEST_CANARY_INTERVAL`) | `TEST_CANARY_MAX_SECONDS` (120) |
+| `ip_banned` | aviso | Há IP banido por token inválido; revise na aba Bloqueios ([D-51](decisoes.md)) | `AUTH_BAN_MAX_FAILURES`, `AUTH_BAN_WINDOW_SECONDS` |
+| `ingest_invalid` | aviso | Itens inválidos na rota de ingestão nas últimas 24 h (a fila de origem não repete) ([D-49](decisoes.md)) | — |
 | `db_size` | aviso | Banco acima de 5 GiB | `ALERT_DB_SIZE_BYTES` |
 | `database_unavailable` | crítico | O banco principal não respondeu; pedidos novos vão para o spool | — |
 | `spool_backlog` | aviso/crítico | Pedidos no spool local há mais de 60s (crítico com 600s) | `ALERT_SPOOL_AGE_SECONDS` |
@@ -163,6 +169,7 @@ cache de 5 s, e valem para o serviço inteiro. Os contadores são do processo.
 | `mensageiro_admin_actions_total{action}`, `mensageiro_admin_items_total{action}` (ações auditadas e itens afetados) | counter |
 | `mensageiro_ingest_batch_size` (PUTs por transação no commit em grupo, D-35) | histogram |
 | `mensageiro_ingest_queue` (PUTs esperando o escritor da ingestão neste processo) | gauge |
+| `mensageiro_auth_failures_total{result}` (`invalid`: token errado; `banned`: IP banido; `blocked`: requisição recusada de IP banido) | counter |
 
 Exemplo de regra: avisar quando há ignorados esperando revisão há mais de um dia
 (`max_over_time(sum(mensageiro_ignored_awaiting_review)[1d:]) > 0 and
@@ -171,7 +178,10 @@ sum(mensageiro_ignored_awaiting_review) > 0`), ou quando alguém abortou ou tran
 
 ### Saúde
 
-- `GET /health`: processo vivo (liveness).
+- `GET /health`: processo vivo (liveness), com a versão. Aberto até para IP banido.
+- `POST /v1/smoke`: ponta a ponta (grava um `test://ok` e espera a entrega); `200` ou `503` com
+  o passo que falhou ([D-52](decisoes.md)). Aceita token só de leitura: bom para o n8n e outros
+  monitores.
 - `GET /ready`: banco acessível e migrations aplicadas (readiness). Com o banco fora e o spool
   ativo, responde `200 {"status": "degraded"}` (o serviço continua aceitando pedidos); com
   migrations pendentes ou sem spool, `503`.

@@ -6,7 +6,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import case, func, or_, select, text
+from sqlalchemy import case, func, or_, select, text, true
 
 from .repository import (
     CANCELLED,
@@ -33,6 +33,7 @@ _IGNORED_TEXT = {
     "terminal": "chegou depois de um estado final do pedido e foi ignorada",
     "spool_conflict": "era mais antiga que a versão já registrada e foi ignorada",
     "spool_stale": "era mais antiga que a versão já registrada e foi ignorada",
+    "invalid": "chegou com dados inválidos e não foi enviada",
 }
 
 
@@ -205,6 +206,12 @@ class Stats:
                 select(func.count()).where(webhooks.c.revision_created_at >= window_start)
             ).scalar_one()
             day_ago = now - 86_400_000
+            # O roteiro de adequação manda itens inválidos de propósito sob o user_id de teste.
+            invalid_scope = (
+                or_(ignored.c.user_id.is_(None), ignored.c.user_id != self.settings.test_user_id)
+                if self.settings.alerts_ignore_test_user
+                else true()
+            )
             ign = (
                 conn.execute(
                     select(
@@ -225,6 +232,18 @@ class Stats:
                                 else_=0,
                             )
                         ).label("spool_last_24h"),
+                        func.sum(
+                            case(
+                                (
+                                    (ignored.c.status == "ignored")
+                                    & (ignored.c.reason == "invalid")
+                                    & (ignored.c.last_seen_at >= day_ago)
+                                    & invalid_scope,
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ).label("invalid_last_24h"),
                     )
                 )
                 .mappings()
@@ -293,6 +312,7 @@ class Stats:
                 "awaiting_review": int(ign["awaiting_review"] or 0),
                 "in_window": int(ign["window"] or 0),
                 "spool_last_24h": int(ign["spool_last_24h"] or 0),
+                "invalid_last_24h": int(ign["invalid_last_24h"] or 0),
                 "by_reason": {k: int(v) for k, v in ignored_by_reason.items()},
             },
             "retention_seconds": {

@@ -118,6 +118,21 @@ await p.waitForTimeout(300);
 await p.locator(".tabs").scrollIntoViewIfNeeded();
 await p.screenshot({ path: `${out}/links-compartilhados.png` });
 
+// Bloqueios (D-51): três tentativas com token errado de um IP de documentação.
+for (let i = 0; i < 3; i++) {
+  await fetch(base + "/v1/webhooks/x:1", {
+    method: "PUT",
+    headers: { authorization: "Bearer chave-errada", "x-demo-client-ip": "203.0.113.7", "content-type": "application/json" },
+    body: "{}",
+  });
+}
+await p.reload();
+await p.click('.tabs button[data-tab="bans"]');
+await p.waitForSelector("#bans tr td");
+await p.waitForTimeout(300);
+await p.evaluate(() => document.querySelector(".tabs").scrollIntoView({ block: "start" }));
+await p.screenshot({ path: `${out}/bloqueios.png` });
+
 await browser.close();
 if (errors.length) {
   console.error("erros no navegador:\n" + errors.join("\n"));

@@ -1,0 +1,4 @@
+# Tokens fictícios de CI (ci-token-0123456789, ci-ingest-0123456789) num commit do PR #16, já
+# trocados por tokens aleatórios gerados na execução. Não eram credenciais reais.
+9a9fb0d498d10fdbd66ec26144498ef9336f0c94:.github/workflows/ci.yml:generic-api-key:94
+9a9fb0d498d10fdbd66ec26144498ef9336f0c94:.github/workflows/ci.yml:curl-auth-header:98

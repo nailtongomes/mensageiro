@@ -181,6 +181,18 @@ share_links = Table(
     Column("last_used_at", BigInteger, nullable=True),
 )
 
+# IPs banidos por token inválido (D-51): valem até alguém remover (painel, API ou CLI).
+ip_bans = Table(
+    "ip_bans",
+    metadata,
+    Column("ip", String(64), primary_key=True),
+    Column("banned_at", BigInteger, nullable=False),
+    Column("failures", Integer, nullable=False),
+    Column("last_route", String(255), nullable=True),
+    Column("user_agent", String(255), nullable=True),
+    Column("reason", String(255), nullable=False),
+)
+
 workers = Table(
     "workers",
     metadata,

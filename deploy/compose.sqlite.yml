@@ -3,7 +3,8 @@
 # Não rode duas instâncias sobre o mesmo volume e não use filesystem de rede para o SQLite.
 services:
   mensageiro:
-    image: ghcr.io/nailtongomes/mensageiro:latest
+    # Versão fixa: atualize trocando a tag (veja CHANGELOG.md e docs/release.md).
+    image: ghcr.io/nailtongomes/mensageiro:1.0.0
     command: ["serve"]
     restart: unless-stopped
     env_file: .env
@@ -12,23 +13,35 @@ services:
     volumes:
       - mensageiro-data:/data
     stop_grace_period: 30s
+    # Medido com estes limites (docs/operacao.md): ~70 MiB parado; 10 PUT/s + lotes de 500
+    # pedidos: CPU média 11% (pico 30%) e ~90 MiB. Saturado (~250 PUT/s): ~1 núcleo e ~112 MiB.
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 256M}
+        reservations: {cpus: "0.25", memory: 128M}
 
   caddy:
-    image: caddy:2
+    image: caddy:2.11.9
     restart: unless-stopped
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
     depends_on: [mensageiro]
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 128M}
     # Para testar sem o túnel, descomente:
     # ports: ["127.0.0.1:8080:80"]
 
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.0
     restart: unless-stopped
     command: tunnel --no-autoupdate run
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
     depends_on: [caddy]
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 256M}
 
 volumes:
   mensageiro-data:

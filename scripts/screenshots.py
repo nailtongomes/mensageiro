@@ -53,6 +53,8 @@ def main() -> None:
         "MENSAGEIRO_PORT": str(api_port),
         "MENSAGEIRO_HOST": "127.0.0.1",
         "MENSAGEIRO_LOG_LEVEL": "warning",
+        # Só para os prints: o IP de um "atacante" vem deste cabeçalho (aba Bloqueios, D-51).
+        "MENSAGEIRO_CLIENT_IP_HEADER": "x-demo-client-ip",
     }
     procs = [
         subprocess.Popen(

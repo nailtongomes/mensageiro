@@ -10,6 +10,7 @@ reserva sem tocar na revisão nova) ou quando a reserva expirar.
 from __future__ import annotations
 
 import builtins
+import hashlib
 import json
 import time
 from collections.abc import Callable, Sequence
@@ -67,7 +68,9 @@ SITUATIONS = (
 IGNORED_TERMINAL = "terminal"  # a chave já recebeu um estado terminal
 IGNORED_SPOOL_CONFLICT = "spool_conflict"  # source_version antiga, detectada na consolidação
 IGNORED_SPOOL_STALE = "spool_stale"  # sem source_version e mais antigo que a revisão atual
-IGNORED_REASONS = (IGNORED_TERMINAL, IGNORED_SPOOL_CONFLICT, IGNORED_SPOOL_STALE)
+# Item inválido recebido pela rota de ingestão (D-49): registrado para revisão, nunca liberável.
+IGNORED_INVALID = "invalid"
+IGNORED_REASONS = (IGNORED_TERMINAL, IGNORED_SPOOL_CONFLICT, IGNORED_SPOOL_STALE, IGNORED_INVALID)
 IGNORED_STATUSES = ("ignored", "released", "dismissed")
 
 
@@ -154,6 +157,19 @@ class Claim:
     expires_at: int | None
     event: str | None
     lease_expires_at: int = 0
+
+
+@dataclass
+class InvalidItem:
+    """Item recusado pela validação na rota de ingestão (D-49), já sem valores sensíveis."""
+
+    key: str
+    user_id: str | None
+    url: str
+    event: str | None
+    payload: str  # JSON (mascarado) ou um marcador quando não dá para guardar
+    detail: str
+    material: str  # base do content_hash: repetições do mesmo item só incrementam o contador
 
 
 @dataclass
@@ -725,6 +741,60 @@ class Repository:
                 },
             ).scalar_one()
         )
+
+    def record_invalid(self, items: list[InvalidItem], actor: str) -> list[int]:
+        """Registra itens inválidos da rota de ingestão como ignorados (``invalid``, D-49).
+
+        Repetições do mesmo item só incrementam o contador. Uma linha de auditoria por chamada.
+        """
+        ids: list[int] = []
+        with self.db.write() as conn:
+            now = self.clock.now_ms()
+            for item in items:
+                digest = hashlib.sha256(item.material.encode()).hexdigest()
+                existing = conn.execute(
+                    select(ignored.c.id).where(
+                        ignored.c.key == item.key,
+                        ignored.c.status == "ignored",
+                        ignored.c.content_hash == digest,
+                        ignored.c.reason == IGNORED_INVALID,
+                    )
+                ).scalar()
+                if existing is not None:
+                    conn.execute(
+                        update(ignored)
+                        .where(ignored.c.id == existing)
+                        .values(repeat_count=ignored.c.repeat_count + 1, last_seen_at=now)
+                    )
+                    ids.append(int(existing))
+                    continue
+                ids.append(
+                    int(
+                        conn.execute(
+                            insert(ignored).returning(ignored.c.id),
+                            {
+                                "key": item.key,
+                                "user_id": item.user_id,
+                                "reason": IGNORED_INVALID,
+                                "detail": item.detail[:2000],
+                                "status": "ignored",
+                                "content_hash": digest,
+                                "url": item.url,
+                                "url_host": url_host(item.url)[:255],
+                                "payload": item.payload,
+                                "source_version": None,
+                                "terminal": 0,
+                                "event": item.event,
+                                "repeat_count": 1,
+                                "received_at": now,
+                                "last_seen_at": now,
+                            },
+                        ).scalar_one()
+                    )
+                )
+            keys = ", ".join(sorted({i.key for i in items}))
+            self._audit(conn, actor, "ingest_invalid", keys[:2000], len(items), None, now)
+        return ids
 
     def _replace_labels(self, conn: Connection, webhook_id: int, data: dict[str, str]) -> None:
         conn.execute(_DELETE_LABELS, {"p_id": webhook_id})
@@ -1683,6 +1753,12 @@ class Repository:
         return row
 
     def _release_row(self, conn: Connection, row: Any, actor: str | None, now: int) -> PutResult:
+        if row["reason"] == IGNORED_INVALID:
+            raise ServiceError(
+                "item inválido não pode ser liberado: corrija na origem e envie de novo "
+                "(ou descarte depois de revisar)",
+                id=row["id"],
+            )
         req = PutRequest(
             key=row["key"],
             url=row["url"],
@@ -1750,6 +1826,8 @@ class Repository:
         if action not in ("release", "dismiss"):
             raise ValueError("action deve ser release ou dismiss")
         where = [*conds, ignored.c.status == "ignored"]
+        if action == "release":
+            where.append(ignored.c.reason != IGNORED_INVALID)  # nunca liberáveis
         if dry_run:
             with self.db.read() as conn:
                 n = conn.execute(

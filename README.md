@@ -47,6 +47,13 @@ Prints do painel, gerados automaticamente: **https://nailtongomes.github.io/mens
 
 ## Começo rápido
 
+Demo com dados fictícios, sem rede e sem configurar nada (painel em
+`http://localhost:8080/dashboard`, token `demo`):
+
+```bash
+docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.0.0 demo
+```
+
 Com o [`compose.yaml`](compose.yaml) de exemplo (mensageiro + receptor de demonstração):
 
 ```bash
@@ -60,7 +67,7 @@ Painel em `http://localhost:8080/dashboard` (token: `troque-este-token`). Ou só
 docker run -d --name mensageiro -p 8080:8080 \
   -e MENSAGEIRO_API_TOKENS="$(openssl rand -hex 32)" \
   -v mensageiro-data:/data \
-  ghcr.io/nailtongomes/mensageiro:latest serve
+  ghcr.io/nailtongomes/mensageiro:1.0.0 serve
 ```
 
 ```bash
@@ -92,7 +99,8 @@ Abra `http://localhost:8080/dashboard` e informe o token.
 | [docs/desenvolvimento.md](docs/desenvolvimento.md) | Testes, CI, quality gate e processo de release |
 | [docs/integracao-n8n.md](docs/integracao-n8n.md) | Aviso semanal de falhas por cliente com n8n |
 | [docs/proposta-sqlite-por-cliente.md](docs/proposta-sqlite-por-cliente.md) | Avaliação de SQLite por cliente; descartada (D-34: um banco só) |
-| [docs/integracao-flask.md](docs/integracao-flask.md) | Caso de uso principal: app Flask (FlaskHub) delegando os avisos de mudança de estado, com outbox e circuit breaker |
+| [docs/integracao-flask.md](docs/integracao-flask.md) | Caso de uso principal: app Flask (FlaskHub) com o helper mínimo (sem migração), rota de ingestão para a fila legada e roteiro de adequação |
+| [docs/release.md](docs/release.md) e [CHANGELOG.md](CHANGELOG.md) | Versões, tags da imagem, como lançar e atualizar a produção |
 
 ## Garantias em uma página
 

@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass
 
 from .alerts import Alerts
+from .bans import Bans
 from .clock import Clock
 from .config import Settings
 from .crypto import SecretBox, load_encryption_keys
@@ -28,6 +29,7 @@ class Services:
     alerts: Alerts
     maintenance: Maintenance
     metrics: Metrics
+    bans: Bans
     spool: Spool | None = None
 
 
@@ -51,10 +53,11 @@ def build_services(
         if settings.spool_enabled
         else None
     )
-    alerts = Alerts(stats, spool)
+    bans = Bans(repo, settings)
+    alerts = Alerts(stats, spool, bans)
     metrics = Metrics()
     repo.on_audit = metrics.record_admin
     metrics.attach_db(stats, alerts)
     if spool is not None:
         metrics.attach_spool(spool)
-    return Services(settings, db, repo, stats, alerts, Maintenance(repo), metrics, spool)
+    return Services(settings, db, repo, stats, alerts, Maintenance(repo), metrics, bans, spool)

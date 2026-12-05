@@ -340,20 +340,23 @@ class RateLimiter:
         return n <= self.per_minute, 60 - int(t % 60)
 
 
-_SHARE_PATH = re.compile(r"/share/[^/?\s]+")
+_SECRET_PATH = re.compile(r"/(share|v1/ingest)/[^/?\s]+")
 
 
 def redact_share_path(text: str) -> str:
-    """Tira o token do caminho (logs de acesso): ``/share/shr_...`` vira ``/share/***``."""
-    return _SHARE_PATH.sub("/share/***", text)
+    """Tira o token do caminho (logs de acesso): ``/share/shr_...`` vira ``/share/***`` e
+    ``/v1/ingest/<token>`` vira ``/v1/ingest/***`` (D-49)."""
+    return _SECRET_PATH.sub(lambda m: f"/{m.group(1)}/***", text)
 
 
 class AccessLogFilter(logging.Filter):
-    """O token do link vai na URL (D-44); o log de acesso do uvicorn não o grava."""
+    """O token do link (D-44) e o de ingestão (D-49) vão na URL; o log de acesso não os grava."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         args = record.args
-        if isinstance(args, tuple) and any(isinstance(a, str) and "/share/" in a for a in args):
+        if isinstance(args, tuple) and any(
+            isinstance(a, str) and ("/share/" in a or "/v1/ingest/" in a) for a in args
+        ):
             record.args = tuple(redact_share_path(a) if isinstance(a, str) else a for a in args)
         return True
 

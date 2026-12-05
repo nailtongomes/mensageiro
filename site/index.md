@@ -69,6 +69,12 @@ a aba *Links compartilhados* lista os links ativos, com gerar de novo e revogar.
 
 ![Painel escuro](prints/painel-escuro.png)
 
+## Bloqueios
+
+IPs banidos por tentativas com token inválido. Valem até alguém remover (D-51).
+
+![Bloqueios](prints/bloqueios.png)
+
 ## Documentação
 
 | Documento | Conteúdo |

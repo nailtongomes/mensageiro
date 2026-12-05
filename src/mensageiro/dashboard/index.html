@@ -83,6 +83,7 @@
 <body>
 <header>
   <h1>mensageiro</h1>
+  <span id="demo" class="pill warning" hidden title="mensageiro demo: dados fictícios, destinos test://, nada sai para a rede">DEMO</span>
   <span id="overall" class="pill ok">carregando</span>
   <span id="meta" class="muted"></span>
   <span id="role" class="pill warning" hidden title="Token de MENSAGEIRO_API_READONLY_TOKENS: consulta e CSV, sem ações">somente leitura</span>
@@ -100,6 +101,8 @@
     <div class="row"><input id="token" type="password" placeholder="token" style="flex:1">
       <button class="primary" id="enter">Entrar</button></div>
     <p id="loginerr" class="critical"></p>
+    <p class="muted">Atenção: algumas tentativas com token errado banem o IP até um administrador remover o banimento
+      (aba Bloqueios, ou <code>mensageiro unban &lt;ip&gt;</code> no servidor).</p>
   </section>
 </div>
 
@@ -152,6 +155,7 @@
       <button data-tab="webhooks" class="active">Webhooks <span id="total" class="badge"></span></button>
       <button data-tab="ignored">Ignorados <span id="ig-badge" class="badge"></span></button>
       <button data-tab="shares">Links compartilhados <span id="sh-badge" class="badge"></span></button>
+      <button data-tab="bans">Bloqueios <span id="ban-badge" class="badge"></span></button>
       <button data-tab="audit">Auditoria</button>
     </div>
 
@@ -226,6 +230,7 @@
           <option value="terminal">chave já em estado terminal</option>
           <option value="spool_conflict">spool: source_version antiga</option>
           <option value="spool_stale">spool: mais antigo que a revisão atual</option>
+          <option value="invalid">inválido (rota de ingestão)</option>
         </select>
         <input id="i-user" placeholder="user_id">
         <input id="i-key" placeholder="prefixo da chave">
@@ -257,6 +262,14 @@
         <tbody id="shares"></tbody></table>
     </div>
 
+    <div id="tab-bans" hidden>
+      <p class="muted" style="margin-top:0">IPs banidos por tentativas com token inválido (<code>MENSAGEIRO_AUTH_BAN_MAX_FAILURES</code> em
+        <code>MENSAGEIRO_AUTH_BAN_WINDOW_SECONDS</code>). O banimento vale até ser removido. Se for um cliente legítimo com token
+        trocado, corrija o token na origem antes de remover, senão ele volta a ser banido.</p>
+      <table><thead><tr><th>banido em</th><th>IP</th><th class="num">tentativas</th><th>última rota</th><th>user agent</th><th></th></tr></thead>
+        <tbody id="bans"></tbody></table>
+    </div>
+
     <div id="tab-audit" hidden>
       <p class="muted" style="margin-top:0">Ações administrativas feitas pelo painel, pela API (quem = impressão digital do token) ou pela
         linha de comando (quem = <code>cli</code>). <button id="u-csv">Baixar CSV</button></p>
@@ -276,7 +289,7 @@ let timer = null;
 const SIT = { pending: "aguardando", retrying: "em retentativa", delivered: "entregue", "expired:ttl": "expirado (prazo)",
   "expired:max_attempts": "expirado (tentativas)", cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
 const SIT_CLASS = { retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
-const REASON = { terminal: "chave já em estado terminal", spool_conflict: "spool: source_version antiga", spool_stale: "spool: mais antigo que a revisão atual" };
+const REASON = { terminal: "chave já em estado terminal", spool_conflict: "spool: source_version antiga", spool_stale: "spool: mais antigo que a revisão atual", invalid: "inválido (rota de ingestão)" };
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -361,6 +374,8 @@ async function loadSummary() {
       h("div", {}, x.message),
       x.labels && x.labels.host ? h("button", { onclick: () => setList({ host: x.labels.host, status: "pending" }) }, "ver webhooks deste destino") : null,
       x.labels && x.labels.user_id ? h("button", { onclick: () => setList({ user: x.labels.user_id, situation: "retrying" }) }, "ver entregas deste cliente") : null,
+      x.id === "ip_banned" ? h("button", { onclick: () => showTab("bans") }, "ver bloqueios") : null,
+      x.id === "ingest_invalid" ? h("button", { onclick: () => { $("i-reason").value = "invalid"; showTab("ignored"); } }, "ver itens inválidos") : null,
     )) : [h("div", { class: "empty" }, "Nenhum alerta. Tudo certo.")]));
   $("workers").replaceChildren(...(s.workers.length ? s.workers.map((x) =>
     h("tr", {}, h("td", {}, x.id), h("td", {}, x.mode), h("td", {}, x.hostname), h("td", { class: "num" }, x.in_flight),
@@ -671,6 +686,22 @@ function showShare(d) {
 }
 $("a-share").onclick = () => { const u = $("f-user").value.trim(); if (!u) { msg("Filtre por um user_id para compartilhar o painel dele."); return; } createShare(u); };
 $("s-create").onclick = () => createShare($("s-user").value.trim());
+// ------------------------------------------------------------------ bloqueios (D-51)
+async function loadBans() {
+  const r = await api("/v1/bans");
+  $("ban-badge").textContent = r.items.length || "";
+  const rows = r.items.map((x) => h("tr", {},
+    h("td", {}, dt(x.banned_at)), h("td", {}, x.ip), h("td", { class: "num" }, x.failures),
+    h("td", {}, x.last_route || ""), h("td", { class: "muted", title: x.user_agent || "" }, x.user_agent || ""),
+    h("td", { class: "actions-cell write" }, h("button", { onclick: () => unban(x.ip) }, "Remover banimento"))));
+  const empty = r.enabled ? "Nenhum IP banido." : "Banimento desligado (MENSAGEIRO_AUTH_BAN_MAX_FAILURES=0).";
+  $("bans").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 6, class: "empty" }, empty))]));
+}
+async function unban(ip) {
+  if (!confirm(`Remover o banimento de ${ip}? Se o token dele continuar errado, ele volta a ser banido.`)) return;
+  try { await raw("/v1/bans/" + encodeURIComponent(ip), { method: "DELETE" }); loadBans(); }
+  catch (e) { alert(e.message); }
+}
 // ------------------------------------------------------------------ auditoria
 let upages = [null];
 async function loadAudit(reset) {
@@ -689,9 +720,10 @@ $("u-csv").onclick = () => downloadCsv("/v1/audit?format=csv&limit=5000", "audit
 // ------------------------------------------------------------------ abas e ciclo
 function showTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-  ["webhooks", "ignored", "shares", "audit"].forEach((t) => $("tab-" + t).hidden = t !== name);
+  ["webhooks", "ignored", "shares", "bans", "audit"].forEach((t) => $("tab-" + t).hidden = t !== name);
   if (name === "ignored") loadIgnored(true).catch(() => {});
   if (name === "shares") loadShares().catch(() => {});
+  if (name === "bans") loadBans().catch(() => {});
   if (name === "audit") loadAudit(true).catch(() => {});
   currentTab = name; saveState();
 }
@@ -705,9 +737,11 @@ async function start() {
   try {
     const me = await api("/v1/whoami");
     document.body.classList.toggle("readonly", !me.can_write); $("role").hidden = me.can_write;
+    api("/v1/info").then((i) => { $("demo").hidden = !i.demo; }).catch(() => {});
+    loadBans().catch(() => {});
   } catch (e) { if (e.message === "401") return; }
   await refresh(); await loadList(true).catch(() => {});
-  showTab(["ignored", "shares", "audit"].includes(tab) ? tab : "webhooks");
+  showTab(["ignored", "shares", "bans", "audit"].includes(tab) ? tab : "webhooks");
   if (timer) clearInterval(timer);
   timer = setInterval(() => { if ($("auto").checked) refresh(); }, 10000);
 }
