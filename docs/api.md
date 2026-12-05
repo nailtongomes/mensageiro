@@ -46,6 +46,41 @@ Resposta `201` (criado) ou `200`:
 
 A resposta confirma **persistência**, não entrega: o serviço só responde depois do commit.
 
+### `202`: aceito pelo spool local
+
+Se o banco principal estiver travado ou fora do ar, o pedido é gravado de forma durável
+(`fsync`) num SQLite auxiliar local e a resposta é `202`:
+
+```json
+{"key": "order:123", "revision": null, "status": "queued", "changed": null,
+ "source_version": 5, "message_id": null, "spooled": true}
+```
+
+Trate `202` como confirmação: o pedido não se perde e será aplicado automaticamente quando o
+banco voltar, com as mesmas regras de sobrescrita. Diferenças em relação ao `200`/`201`:
+
+- a revisão e o `message_id` só existem depois da consolidação;
+- um conflito de `source_version` só é detectado na consolidação: a entrada vai para a lista de
+  rejeitadas (`GET /v1/spool`) e dispara o alerta `spool_rejected`;
+- sem `source_version`, um pedido que ficou no spool e é mais antigo que a revisão atual da
+  chave é descartado como obsoleto (a versão mais nova prevalece).
+
+Enquanto houver pedidos do processo no spool, os PUTs seguintes também vão para lá, para que a
+ordem de chegada seja respeitada.
+
+### Erros
+
+| Código | Quando |
+|---|---|
+| `400`/`422` | Corpo inválido, URL não permitida, limites excedidos. Nunca vai para o spool. |
+| `401` | Token ausente ou inválido. |
+| `409` | Regra de `source_version` (ver abaixo), com `current_source_version`. |
+| `413` | Corpo maior que `MENSAGEIRO_MAX_BODY_BYTES`. |
+| `503` | Banco principal **e** spool local indisponíveis (ex.: disco cheio). Tente de novo. |
+
+Nas rotas de leitura (`GET`, listagens, estatísticas), banco indisponível responde
+`503 {"error": "database_unavailable"}` com `Retry-After`.
+
 ### Regras de sobrescrita
 
 O hash canônico é o SHA-256 de `{"url": <url normalizada>, "payload": <payload com chaves
@@ -172,4 +207,4 @@ Exemplo: [`examples/receiver_flask.py`](../examples/receiver_flask.py).
 ## Observabilidade
 
 Ver [observabilidade.md](observabilidade.md): `GET /v1/stats/summary`, `GET /v1/stats/groups`,
-`GET /v1/alerts`, `GET /metrics`, `GET /health` e `GET /ready`.
+`GET /v1/alerts`, `GET /v1/spool`, `GET /metrics`, `GET /health` e `GET /ready`.

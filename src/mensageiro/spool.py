@@ -45,6 +45,8 @@ from .crypto import SecretBox
 from .policy import DeliveryOverrides
 from .repository import PutRequest, PutResult, ServiceError
 
+ApplyBatch = Callable[[list[PutRequest]], list[PutResult | ServiceError]]
+
 log = logging.getLogger(__name__)
 
 _SCHEMA = """
@@ -229,8 +231,8 @@ class Spool:
     # ------------------------------------------------------------ consolidação
     def consolidate(
         self,
-        put: Callable[[PutRequest], PutResult],
-        batch: int = 500,
+        apply: ApplyBatch,
+        batch: int = 200,
         include_orphans: bool = True,
     ) -> ConsolidationReport:
         """Aplica entradas no banco principal, em ordem. Propaga as falhas previsíveis do banco
@@ -239,11 +241,11 @@ class Spool:
         report = ConsolidationReport()
         with self._consolidate_lock:
             if self._own is not None:
-                self._drain(self._own, put, batch, report, own=True)
+                self._drain(self._own, apply, batch, report, own=True)
             if include_orphans:
                 for orphan in self._claim_orphans():
                     try:
-                        self._drain(orphan, put, batch, report, own=False)
+                        self._drain(orphan, apply, batch, report, own=False)
                     finally:
                         empty = orphan.count() == 0
                         orphan.close(remove=empty)
@@ -254,7 +256,7 @@ class Spool:
     def _drain(
         self,
         sf: _SpoolFile,
-        put: Callable[[PutRequest], PutResult],
+        apply: ApplyBatch,
         batch: int,
         report: ConsolidationReport,
         own: bool,
@@ -265,15 +267,17 @@ class Spool:
             ).fetchall()
             if not rows:
                 return
-            for entry_id, key, body, received_at in rows:
-                reason: str | None = None
-                try:
-                    result = put(decode_request(key, body, received_at, self.box))
-                except ServiceError as exc:  # 409/400: regra de negócio, não falha do banco
-                    reason = f"{exc.code}: {exc.message}"
-                    result = None
-                if result is None:
+            reqs = [decode_request(k, b, r, self.box) for _, k, b, r in rows]
+            # Um lote por transação no banco principal; falha previsível do banco sobe daqui.
+            results = apply(reqs)
+            now = self.clock.now_ms()
+            rejected: list[tuple[int, str, str, int, int, str]] = []
+            for (entry_id, key, body, received_at), result in zip(rows, results, strict=True):
+                if isinstance(result, ServiceError):  # 409/400: regra, não falha do banco
+                    reason = f"{result.code}: {result.message}"
+                    rejected.append((entry_id, key, body, received_at, now, reason))
                     report.rejected += 1
+                    log.warning("spool: entrada %s (%s) rejeitada: %s", entry_id, key, reason)
                 elif result.stale:
                     report.stale += 1
                 elif result.changed:
@@ -281,23 +285,21 @@ class Spool:
                     report.changed_keys.append(key)
                 else:
                     report.unchanged += 1
-                with self._lock if own else _nolock:
-                    if reason is not None:
-                        sf.conn.execute("BEGIN")
-                        sf.conn.execute(
-                            "INSERT INTO rejected (id, key, body, received_at, rejected_at, "
-                            "reason) VALUES (?, ?, ?, ?, ?, ?)",
-                            (entry_id, key, body, received_at, self.clock.now_ms(), reason),
-                        )
-                        sf.conn.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
-                        sf.conn.execute("COMMIT")
-                        log.warning("spool: entrada %s (%s) rejeitada: %s", entry_id, key, reason)
-                    else:
-                        sf.conn.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
-                    # O contador só cai depois de aplicada e removida: até lá, PUTs novos do
-                    # processo continuam indo para o spool, atrás desta entrada.
-                    if own:
-                        self._pending -= 1
+            # Só remove depois do commit no banco principal: reaplicar após uma queda é repetição.
+            with self._lock if own else _nolock:
+                sf.conn.execute("BEGIN")
+                if rejected:
+                    sf.conn.executemany(
+                        "INSERT INTO rejected (id, key, body, received_at, rejected_at, reason) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        rejected,
+                    )
+                sf.conn.executemany("DELETE FROM entries WHERE id = ?", [(row[0],) for row in rows])
+                sf.conn.execute("COMMIT")
+                # O contador só cai depois de aplicada e removida: até lá, PUTs novos do
+                # processo continuam indo para o spool, atrás destas entradas.
+                if own:
+                    self._pending -= len(rows)
 
     def _claim_orphans(self) -> list[_SpoolFile]:
         if not self.dir.exists():

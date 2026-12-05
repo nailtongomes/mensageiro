@@ -25,6 +25,11 @@ services:
       MENSAGEIRO_DATABASE_URL: postgresql+psycopg://mensageiro:${POSTGRES_PASSWORD}@postgres/mensageiro
     deploy:
       replicas: 2
+    volumes:
+      # Spool local: pedidos aceitos com o PostgreSQL fora ficam aqui até a consolidação.
+      # As réplicas compartilham o volume; cada processo usa o seu arquivo (flock) e qualquer
+      # um drena os arquivos de processos que morreram.
+      - api-data:/data
     depends_on:
       postgres: {condition: service_healthy}
 
@@ -57,3 +62,4 @@ services:
 
 volumes:
   pg-data:
+  api-data:

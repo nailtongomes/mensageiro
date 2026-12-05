@@ -197,7 +197,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 delay = interval
                 continue
             try:
-                report = await asyncio.to_thread(spool.consolidate, repo.put, include_orphans=scan)
+                report = await asyncio.to_thread(
+                    spool.consolidate, repo.put_many, include_orphans=scan
+                )
             except Exception as exc:
                 services.metrics.db_errors.labels(operation="spool_consolidate").inc()
                 delay = min(max(delay * 2, interval), settings.spool_max_backoff_seconds)

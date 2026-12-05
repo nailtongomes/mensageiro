@@ -65,7 +65,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `MAX_PAYLOAD_BYTES` / `MAX_BODY_BYTES` | 1 MiB / 2 MiB | Limites de entrada |
 | `ALLOWED_HOSTS` | vazio (qualquer) | Restringe destinos (`api.x.com,.parceiro.com`) |
 | `API_WORKERS` | `1` | Processos da API no modo `api` |
-| `HTTP_LIMIT_CONCURRENCY` | 64 no SQLite | Requisições HTTP simultâneas |
+| `HTTP_LIMIT_CONCURRENCY` | `1024` | Requisições HTTP simultâneas por processo; acima disso, `503` |
 | `METRICS_PUBLIC` | `false` | `/metrics` sem token |
 
 Política de entrega, retenção e alertas: ver as seções abaixo e
@@ -73,6 +73,47 @@ Política de entrega, retenção e alertas: ver as seções abaixo e
 
 Não há pausa automática por falhas prolongadas: uma chave só sai de `pending` por entrega,
 cancelamento ou prazo.
+
+## Banco travado ou fora do ar: spool local
+
+O objetivo é nunca recusar um pedido de envio por causa do banco. Quando gravar no banco
+principal falha por um motivo previsível (lock além de `INGEST_DB_TIMEOUT_MS`, timeout de
+conexão ou do pool, banco fora do ar), o PUT:
+
+1. grava o pedido num SQLite auxiliar em `<DATA_DIR>/spool/` (`synchronous=FULL`), com o
+   `secret` opcional cifrado;
+2. responde `202 {"spooled": true}`;
+3. um consolidador em cada processo da API aplica as entradas no banco principal, em ordem de
+   chegada e com as regras normais, a cada `SPOOL_CONSOLIDATE_INTERVAL` (1s), com backoff até
+   `SPOOL_MAX_BACKOFF_SECONDS` (30s) enquanto o banco continuar fora.
+
+Detalhes:
+
+- **Um arquivo por processo**, protegido por `flock`. Se um processo morre com entradas no
+  spool, qualquer processo vivo que use o mesmo diretório drena o arquivo órfão (verificação a
+  cada 10s) e o apaga.
+- **Ordem:** enquanto o processo tiver entradas no spool, os PUTs seguintes vão para trás delas.
+- **Sobrescrita:** com `source_version`, uma entrada antiga recebe `409` na consolidação e vai
+  para a lista de rejeitadas. Sem `source_version`, uma entrada mais antiga que a revisão atual
+  é descartada como obsoleta. Por isso, use `source_version` sempre que puder.
+- **Limite:** `SPOOL_MAX_BYTES` (1 GiB). Acima disso, ou com o disco cheio, o PUT responde `503`.
+- **Volume:** o diretório precisa ser persistente (`/data` nas composições). Com várias réplicas
+  da API, cada uma tem o seu.
+- `/ready` responde `200 {"status": "degraded"}` com o banco fora: o serviço continua aceitando.
+
+O worker também não desiste: reserva e gravação de resultados entram em backoff exponencial
+(1s, 2s, 4s... até `DB_RETRY_MAX_SECONDS`). Um resultado de entrega espera o banco voltar em vez
+de ser reenviado.
+
+| Variável | Padrão | Descrição |
+|---|---|---|
+| `SPOOL_ENABLED` | `true` | Liga o spool local |
+| `SPOOL_DIR` | `<DATA_DIR>/spool` | Diretório dos arquivos |
+| `INGEST_DB_TIMEOUT_MS` | `5000` | Espera máxima de um PUT por locks do banco antes de ir para o spool |
+| `DB_CONNECT_TIMEOUT_SECONDS`, `DB_POOL_TIMEOUT_SECONDS` | `5` | Timeouts de conexão (PostgreSQL) e do pool |
+| `SPOOL_MAX_BYTES` | 1 GiB | Tamanho máximo do spool por processo |
+| `SPOOL_REJECTED_RETENTION_SECONDS` | 7 dias | Retenção das entradas rejeitadas |
+| `ALERT_SPOOL_AGE_SECONDS` | `60` | Idade que dispara `spool_backlog` (crítico com 10×) |
 
 ## Retenção, auto prune e janela de deduplicação
 

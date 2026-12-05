@@ -61,6 +61,8 @@ class Profile:
     outage_keys: int
     prune_requests: int
     restart_keys: int
+    locked_requests: int
+    lock_seconds: float
 
 
 PROFILES = {
@@ -78,6 +80,8 @@ PROFILES = {
         outage_keys=500,
         prune_requests=3_000,
         restart_keys=300,
+        locked_requests=3_000,
+        lock_seconds=5,
     ),
     "full": Profile(
         concurrency=64,
@@ -93,6 +97,8 @@ PROFILES = {
         outage_keys=5_000,
         prune_requests=30_000,
         restart_keys=2_000,
+        locked_requests=20_000,
+        lock_seconds=10,
     ),
 }
 
@@ -221,6 +227,8 @@ class Bench:
         return self.pg_url
 
     def reset_db(self) -> None:
+        for f in (self.workdir / "spool").glob("spool-*"):
+            f.unlink(missing_ok=True)
         if self.backend == "sqlite":
             for suffix in ("", "-wal", "-shm"):
                 with contextlib.suppress(FileNotFoundError):
@@ -368,10 +376,11 @@ class Bench:
         errors: dict[str, int] = {}
         acks: dict[str, tuple[int, float]] = {}
         changed = 0
+        spooled = 0
         counter = iter(range(n))
 
         async def worker() -> None:
-            nonlocal changed
+            nonlocal changed, spooled
             conn = RawConnection("127.0.0.1", API_PORT, {"authorization": f"Bearer {TOKEN}"})
             try:
                 for i in counter:
@@ -390,6 +399,8 @@ class Bench:
                             prev = acks.get(key)
                             if prev is None or data["revision"] > prev[0]:
                                 acks[key] = (data["revision"], sent_at)
+                    elif status == 202:  # aceito pelo spool local (banco principal indisponível)
+                        spooled += 1
                     else:
                         errors[str(status)] = errors.get(str(status), 0) + 1
             finally:
@@ -405,6 +416,7 @@ class Bench:
             "latency_ms": summary(latencies, 1000),
             "errors": errors,
             "changed": changed,
+            "spooled": spooled,
             "_acks": acks,
         }
 
@@ -719,6 +731,76 @@ class Bench:
             "note": "entregas em trânsito no kill -9 são reenviadas com o mesmo webhook-id",
         }
 
+    async def s_db_locked(self) -> dict[str, Any]:
+        """Banco principal travado no meio da ingestão: nenhum pedido pode ser recusado."""
+        self.fresh(ingest_db_timeout_ms=500)
+        p = self.profile
+        window: dict[str, float] = {}
+        started = threading.Event()
+
+        def hold_lock() -> None:
+            started.wait(60)
+            time.sleep(1.0)
+            if self.backend == "sqlite":
+                conn = sqlite3.connect(self.workdir / "bench.db", isolation_level=None, timeout=30)
+                conn.execute("BEGIN EXCLUSIVE")
+                window["locked_at"] = time.time()
+                time.sleep(p.lock_seconds)
+                conn.execute("ROLLBACK")
+                conn.close()
+            else:
+                from sqlalchemy import create_engine, text
+
+                engine = create_engine(self.pg_url)
+                with engine.connect() as conn:
+                    conn.execute(text("LOCK TABLE webhooks IN ACCESS EXCLUSIVE MODE"))
+                    window["locked_at"] = time.time()
+                    time.sleep(p.lock_seconds)
+                    conn.rollback()
+                engine.dispose()
+            window["released_at"] = time.time()
+
+        locker = threading.Thread(target=hold_lock, daemon=True)
+        locker.start()
+
+        def make(i: int) -> tuple[str, dict[str, Any]]:
+            started.set()
+            return f"lk:{i}", {
+                "url": FAST,
+                "payload": {"order_id": i, "task_status": "pendente"},
+                "source_version": 1,
+            }
+
+        ing = await self.load(p.locked_requests, make)
+        locker.join()
+        while self.api("GET", "/v1/spool")["pending"] and time.time() - window["released_at"] < 300:
+            await asyncio.sleep(0.05)
+        spool_drained_at = time.time()
+        while self.rx("/__count")["ok_keys"] < p.locked_requests:
+            if time.time() - window["released_at"] > 300:
+                break
+            await asyncio.sleep(0.1)
+        all_delivered_at = time.time()
+        lag = self.delivery_lags({})
+        ing.pop("_acks")
+        return {
+            "ingest": ing,
+            "lock_seconds": p.lock_seconds,
+            "ingest_db_timeout_ms": 500,
+            "accepted": ing["changed"] + ing["spooled"],
+            "spooled": ing["spooled"],
+            "refused": sum(ing["errors"].values()),
+            "delivered_keys": self.rx("/__count")["ok_keys"],
+            "spool_drained_after_release_seconds": round(
+                spool_drained_at - window["released_at"], 2
+            ),
+            "all_delivered_after_release_seconds": round(
+                all_delivered_at - window["released_at"], 2
+            ),
+            "receiver_requests": lag["receiver_requests"],
+            "duplicate_messages": lag["duplicate_messages"],
+        }
+
     async def run(self, only: list[str] | None) -> dict[str, Any]:
         scenarios = {
             "ingest_new_keys": self.s_ingest,
@@ -729,6 +811,7 @@ class Bench:
             "outage_and_recovery": self.s_outage,
             "prune_during_load": self.s_prune,
             "restart_during_processing": self.s_restart,
+            "database_locked_during_ingest": self.s_db_locked,
         }
         results = {}
         try:

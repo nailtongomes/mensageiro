@@ -37,7 +37,8 @@ class Settings(BaseSettings):
     spool_max_bytes: int = 1024**3
     spool_rejected_retention_seconds: int = 7 * 86_400
     spool_consolidate_interval: float = 1.0
-    spool_max_backoff_seconds: float = 30.0
+    # Teto curto: testar se o banco voltou é barato, e o spool deve esvaziar logo depois.
+    spool_max_backoff_seconds: float = 5.0
     alert_spool_age_seconds: int = 60
     # Backoff do worker quando o banco falha (reserva e gravação de resultados): 1s, 2s, 4s...
     db_retry_max_seconds: float = 30.0

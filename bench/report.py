@@ -150,6 +150,30 @@ def table(reports: list[dict[str, Any]]) -> str:
         lambda s: fmt(g(s, "prune_during_load", "rows_remaining")),
     )
     row(
+        "Banco travado: pedidos aceitos / recusados",
+        lambda s: (
+            f"{fmt(g(s, 'database_locked_during_ingest', 'accepted'))} / {fmt(g(s, 'database_locked_during_ingest', 'refused'))}"
+        ),
+    )
+    row(
+        "Banco travado: aceitos pelo spool (202)",
+        lambda s: fmt(g(s, "database_locked_during_ingest", "spooled")),
+    )
+    row(
+        "Banco travado: latência PUT p99 / máx (ms)",
+        lambda s: (
+            f"{fmt(g(s, 'database_locked_during_ingest', 'ingest', 'latency_ms', 'p99'))} / {fmt(g(s, 'database_locked_during_ingest', 'ingest', 'latency_ms', 'max'))}"
+        ),
+    )
+    row(
+        "Banco travado: spool consolidado após destravar (s)",
+        lambda s: fmt(g(s, "database_locked_during_ingest", "spool_drained_after_release_seconds")),
+    )
+    row(
+        "Banco travado: tudo entregue após destravar (s)",
+        lambda s: fmt(g(s, "database_locked_during_ingest", "all_delivered_after_release_seconds")),
+    )
+    row(
         "Reinício (kill -9): em trânsito no kill",
         lambda s: fmt(g(s, "restart_during_processing", "in_flight_when_killed")),
     )

@@ -85,9 +85,28 @@ Kuma procurando `"status":"ok"`).
 | `failure_rate` | aviso | Mais de 50% de falhas na janela (com mínimo de 20 tentativas) | `ALERT_FAILURE_RATE`, `ALERT_FAILURE_WINDOW_SECONDS` |
 | `destination_failing:<host>` | aviso | Destino com pendentes que já falharam 3+ vezes | `ALERT_DESTINATION_MIN_ATTEMPTS` |
 | `db_size` | aviso | Banco acima de 5 GiB | `ALERT_DB_SIZE_BYTES` |
+| `database_unavailable` | crítico | O banco principal não respondeu; pedidos novos vão para o spool | — |
+| `spool_backlog` | aviso/crítico | Pedidos no spool local há mais de 60s (crítico com 600s) | `ALERT_SPOOL_AGE_SECONDS` |
+| `spool_rejected` | aviso | Pedidos do spool rejeitados na consolidação nas últimas 24h | — |
 
 O worker grava o início de cada alerta (`since`) e, se configurado, notifica por webhook (ver
 [operacao.md](operacao.md#alertas-no-celular)).
+
+Os alertas do spool valem para o container que responde (cada réplica da API tem o seu
+spool). Com o banco fora, `/v1/alerts` continua respondendo com `database_unavailable` e os
+alertas do spool.
+
+### `GET /v1/spool`
+
+```json
+{"enabled": true, "pending": 0, "oldest_age_seconds": null, "rejected_last_24h": 1,
+ "files": 1, "size_bytes": 32768, "process_pending": 0,
+ "rejected": [{"key": "order:1", "received_at": 1764900000000,
+               "rejected_at": 1764900005000,
+               "reason": "conflict: source_version menor que a atual"}]}
+```
+
+`/v1/stats/summary` inclui o mesmo resumo em `spool`.
 
 ### `GET /metrics` (Prometheus)
 
@@ -101,13 +120,19 @@ cache de 5 s, e valem para o serviço inteiro. Os contadores são do processo.
 | `mensageiro_pending_oldest_age_seconds`, `mensageiro_pending_oldest_due_lag_seconds` | gauge |
 | `mensageiro_workers_alive`, `mensageiro_db_size_bytes` | gauge |
 | `mensageiro_alerts_firing{severity}` | gauge |
-| `mensageiro_puts_total{result}` (`created`, `changed`, `unchanged`, `conflict`) | counter |
+| `mensageiro_puts_total{result}` (`created`, `changed`, `unchanged`, `spooled`, `conflict`, `unavailable`...) | counter |
 | `mensageiro_delivery_attempts_total{outcome}` (`delivered`, `failed`, `expired`, `superseded`) | counter |
 | `mensageiro_delivery_duration_seconds` | histogram |
 | `mensageiro_http_requests_total{method,route,status}`, `mensageiro_http_request_duration_seconds{route}` | counter, histogram |
 | `mensageiro_maintenance_items_total{kind}` | counter |
+| `mensageiro_db_up` | gauge (0 quando o banco não responde à coleta) |
+| `mensageiro_db_errors_total{operation}` (`put`, `claim`, `record_attempts`, `spool_consolidate`, ...) | counter |
+| `mensageiro_spool_pending`, `mensageiro_spool_oldest_age_seconds`, `mensageiro_spool_rejected_24h` | gauge |
+| `mensageiro_spool_consolidated_total{result}` (`applied`, `unchanged`, `stale`, `rejected`) | counter |
 
 ### Saúde
 
 - `GET /health`: processo vivo (liveness).
-- `GET /ready`: banco acessível e migrations aplicadas (readiness). Devolve `503` se não.
+- `GET /ready`: banco acessível e migrations aplicadas (readiness). Com o banco fora e o spool
+  ativo, responde `200 {"status": "degraded"}` (o serviço continua aceitando pedidos); com
+  migrations pendentes ou sem spool, `503`.

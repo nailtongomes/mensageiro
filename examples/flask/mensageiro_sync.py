@@ -109,7 +109,8 @@ def publish(order_id: int) -> bool:
         _record_failure(order_id, f"{type(exc).__name__}: {exc}")
         return False
 
-    if resp.status_code in (200, 201):
+    if resp.status_code in (200, 201, 202):
+        # 202 = aceito no spool local do mensageiro (banco dele indisponível): já é durável.
         confirmed = version
     elif resp.status_code == 409:
         # O mensageiro já tem versão igual ou maior: nada a reenviar daqui.

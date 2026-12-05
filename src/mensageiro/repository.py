@@ -227,6 +227,33 @@ class Repository:
         assert last_error is not None
         raise last_error
 
+    def put_many(self, reqs: list[PutRequest]) -> list[PutResult | ServiceError]:
+        """Aplica vários PUTs numa transação (consolidação do spool), em ordem.
+
+        Um conflito de regra (409/400) vale só para o item: ``_put`` valida antes de escrever.
+        Se outro processo inserir a mesma chave nova ao mesmo tempo (IntegrityError), refaz
+        item a item.
+        """
+        if not reqs:
+            return []
+        try:
+            with self.db.write(bounded=True) as conn:
+                out: list[PutResult | ServiceError] = []
+                for req in reqs:
+                    try:
+                        out.append(self._put(conn, req))
+                    except ServiceError as exc:
+                        out.append(exc)
+                return out
+        except IntegrityError:
+            results: list[PutResult | ServiceError] = []
+            for req in reqs:
+                try:
+                    results.append(self.put(req))
+                except ServiceError as exc:
+                    results.append(exc)
+            return results
+
     def _put(self, conn: Connection, req: PutRequest) -> PutResult:
         now = self.clock.now_ms()
         url = normalize_url(req.url)

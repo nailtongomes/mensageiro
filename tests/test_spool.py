@@ -25,8 +25,9 @@ def settings_overrides() -> dict[str, object]:
     # Consolidação manual nos testes (o laço de fundo dorme), e timeouts curtos de ingestão.
     return {
         "spool_consolidate_interval": 3600,
+        # Diferentes de propósito: exercita a troca do busy_timeout na ingestão do SQLite.
         "ingest_db_timeout_ms": 300,
-        "sqlite_busy_timeout_ms": 300,
+        "sqlite_busy_timeout_ms": 2000,
     }
 
 
@@ -39,7 +40,7 @@ def body(status: str, **extra: object) -> dict[str, object]:
 
 
 def consolidate(services):  # type: ignore[no-untyped-def]
-    return services.spool.consolidate(services.repo.put)
+    return services.spool.consolidate(services.repo.put_many)
 
 
 def test_put_is_spooled_when_database_fails_and_consolidated_later(client, services, monkeypatch):
@@ -232,16 +233,17 @@ def test_real_lock_on_database_sends_put_to_spool(client, services, backend, tmp
 
 def test_background_consolidator_applies_with_backoff(services, monkeypatch):
     services.settings.spool_consolidate_interval = 0.05
-    real_put = services.repo.put
+    real_many = services.repo.put_many
     calls = {"n": 0}
 
-    def flaky(req):  # type: ignore[no-untyped-def]
+    def flaky_many(reqs):  # type: ignore[no-untyped-def]
         calls["n"] += 1
-        if calls["n"] <= 3:  # PUT original + 2 tentativas da consolidação falham
+        if calls["n"] <= 2:  # duas tentativas da consolidação falham
             db_down()
-        return real_put(req)
+        return real_many(reqs)
 
-    monkeypatch.setattr(services.repo, "put", flaky)
+    monkeypatch.setattr(services.repo, "put", db_down)  # o PUT original vai para o spool
+    monkeypatch.setattr(services.repo, "put_many", flaky_many)
     with TestClient(create_app(services), headers={"authorization": f"Bearer {TOKEN}"}) as c:
         assert c.put("/v1/webhooks/order:1", json=body("pendente")).status_code == 202
         deadline = time.monotonic() + 5
@@ -249,4 +251,17 @@ def test_background_consolidator_applies_with_backoff(services, monkeypatch):
             time.sleep(0.05)
         assert services.spool.pending == 0
         assert c.get("/v1/webhooks/order:1").json()["status"] == "pending"
-    assert calls["n"] >= 4
+    assert calls["n"] >= 3
+
+
+def test_conflict_in_the_middle_of_a_batch_does_not_block_the_rest(services, clock):
+    services.repo.put(PutRequest(key="b", url=URL, payload={"s": 2}, source_version=2))
+    for key, sv in (("a", 1), ("b", 1), ("c", 1)):
+        services.spool.append(
+            PutRequest(key=key, url=URL, payload={"s": sv}, source_version=sv), clock.now_ms()
+        )
+    report = consolidate(services)
+    assert (report.applied, report.rejected) == (2, 1)
+    assert services.repo.get("a")["status"] == "pending"
+    assert services.repo.get("c")["status"] == "pending"
+    assert services.repo.get("b")["source_version"] == 2

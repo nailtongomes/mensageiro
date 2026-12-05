@@ -58,7 +58,12 @@ class RawConnection:
         data = await self.reader.readexactly(length) if length else b""
         if close:
             await self.close()
-        return status, (json.loads(data) if data else None)
+        if not data:
+            return status, None
+        try:
+            return status, json.loads(data)
+        except ValueError:  # ex.: 503 em texto puro do servidor HTTP
+            return status, {"raw": data[:200].decode(errors="replace")}
 
     async def close(self) -> None:
         if self.writer is not None:

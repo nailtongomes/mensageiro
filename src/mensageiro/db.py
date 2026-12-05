@@ -61,8 +61,20 @@ class Database:
         try:
             with self.engine.connect() as conn:
                 conn.execution_options(sqlite_immediate=True)
-                with conn.begin():
-                    yield conn
+                # Na ingestão, o lock do arquivo também espera só o limite da ingestão.
+                # Direto no driver: pela Connection, o PRAGMA abriria a transação antes do BEGIN.
+                default = int(self.settings.sqlite_busy_timeout_ms)
+                busy = int(timeout_ms) if bounded else default
+                raw = conn.connection.driver_connection
+                assert raw is not None
+                if busy != default:
+                    raw.execute(f"PRAGMA busy_timeout={busy}")
+                try:
+                    with conn.begin():
+                        yield conn
+                finally:
+                    if busy != default:
+                        raw.execute(f"PRAGMA busy_timeout={default}")
         finally:
             self._write_lock.release()
 
