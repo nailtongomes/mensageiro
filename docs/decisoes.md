@@ -195,7 +195,10 @@ chaves de cada lote ordenadas para não haver deadlock. Medido (SQLite, `serve`,
 de 1.000 PUTs com 256 conexões passou de p99 1,58 s para 0,45 s; ingestão contínua com 8 a 32
 clientes ficou igual (o limite ali é o worker no mesmo processo). As rotas de leitura continuam
 síncronas no pool de threads: fazem consultas bloqueantes e não estão no caminho do PUT. A
-autenticação virou `async` (sem ida ao pool só para comparar tokens).
+autenticação virou `async` (sem ida ao pool só para comparar tokens). No SQLite, o lock de escrita do processo é
+justo (FIFO): sem isso, o escritor emendando lotes passava na frente do worker durante uma rajada
+e as entregas atrasavam (o gate de desempenho do PR pegou: do PUT à entrega p95 de 91 ms para
+1,4 s).
 
 **D-36. Campos protegidos do payload (`sensitive_paths`).** O PUT pode marcar caminhos do payload
 (`"verify_code"`, `"data.signer_adv_cpf"`). O banco guarda o payload com esses valores trocados

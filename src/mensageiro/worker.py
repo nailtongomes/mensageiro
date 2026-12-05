@@ -128,6 +128,9 @@ class Worker:
             # destinos esperam: o oposto do isolamento por destino.
             free = s.concurrency - len(self._inflight)
             claimed = 0
+            # Limpa o aviso ANTES de reservar: um PUT que chegar durante a reserva deixa o aviso
+            # aceso e o loop não dorme (antes, o clear depois da reserva podia apagá-lo).
+            self.wake.clear()
             if free > 0:
                 # Destino com envios e fila local cheios não entra na reserva.
                 saturated = {
@@ -164,7 +167,6 @@ class Worker:
             if claimed and claimed >= min(free, s.claim_batch):
                 await asyncio.sleep(0)  # ainda há trabalho: continua sem esperar
                 continue
-            self.wake.clear()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), timeout=s.poll_interval)
 

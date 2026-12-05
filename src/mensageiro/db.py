@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -20,6 +21,62 @@ MIGRATIONS_LOCK_ID = 7_312_004_001
 MAINTENANCE_LOCK_ID = 7_312_004_002
 
 
+class FairLock:
+    """Lock reentrante por ordem de chegada (FIFO).
+
+    O ``RLock`` do Python não é justo: quem acabou de soltar pode pegar de novo antes que uma
+    thread que já esperava acorde. Com o escritor da ingestão emendando um lote no outro (D-35),
+    isso deixava o worker (reserva e registro de tentativas) esperando enquanto durasse a rajada.
+    Aqui cada pedido pega uma senha e entra na sua vez.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._owner: int | None = None
+        self._depth = 0
+        self._next = 0  # próxima senha a distribuir
+        self._serving = 0  # senha da vez
+        self._abandoned: set[int] = set()  # senhas de quem desistiu (timeout)
+
+    def acquire(self, timeout: float = -1) -> bool:
+        me = threading.get_ident()
+        with self._cond:
+            if self._owner == me:
+                self._depth += 1
+                return True
+            ticket = self._next
+            self._next += 1
+            deadline = None if timeout < 0 else time.monotonic() + timeout
+            while self._owner is not None or self._serving != ticket:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    self._abandoned.add(ticket)
+                    self._advance()
+                    return False
+                self._cond.wait(remaining)
+            self._owner = me
+            self._depth = 1
+            return True
+
+    def release(self) -> None:
+        with self._cond:
+            if self._owner != threading.get_ident():
+                raise RuntimeError("release de um lock que esta thread não tem")
+            self._depth -= 1
+            if self._depth:
+                return
+            self._owner = None
+            self._serving += 1
+            self._advance()
+
+    def _advance(self) -> None:
+        # Pula senhas abandonadas e acorda quem espera (cada um confere se é a sua vez).
+        while self._owner is None and self._serving in self._abandoned:
+            self._abandoned.discard(self._serving)
+            self._serving += 1
+        self._cond.notify_all()
+
+
 class Database:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
@@ -28,8 +85,9 @@ class Database:
         self.is_sqlite = self.dialect == "sqlite"
         # SQLite aceita um escritor por vez. Serializar no processo evita que dezenas de
         # threads disputem o lock do arquivo (e o GIL) e estourem o busy_timeout; o
-        # busy_timeout continua cobrindo a disputa entre processos.
-        self._write_lock = threading.RLock()
+        # busy_timeout continua cobrindo a disputa entre processos. Justo (FIFO): a ingestão em
+        # grupo não pode passar na frente do worker indefinidamente.
+        self._write_lock = FairLock()
 
     @contextmanager
     def read(self) -> Iterator[Connection]:
