@@ -59,10 +59,15 @@ class Settings(BaseSettings):
         default_factory=lambda: ["https", "http"]
     )
     allowed_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
-    # Banimento de IP por token inválido (D-51): N tentativas com token errado em
-    # AUTH_BAN_WINDOW_SECONDS banem o IP até alguém remover (painel, API ou CLI). 0 desliga.
-    auth_ban_max_failures: int = Field(default=3, ge=0)
-    auth_ban_window_seconds: int = Field(default=600, ge=1)
+    # Recusa destinos em rede interna (D-57): IP não público, localhost, nome sem domínio. O
+    # worker confere o IP resolvido na hora do envio. Desligue só se o destino for interno.
+    block_private_destinations: bool = True
+    # Banimento de IP por token inválido (D-51, D-58): o IP fica em observação desde a primeira
+    # tentativa errada (alerta auth_failures) e só é banido ao chegar a N tentativas em
+    # AUTH_BAN_WINDOW_SECONDS. O banimento vale até alguém remover (painel, API ou CLI). 0 desliga
+    # o banimento automático; a observação continua.
+    auth_ban_max_failures: int = Field(default=50, ge=0)
+    auth_ban_window_seconds: int = Field(default=DAY, ge=1)
     # Nunca banidos (IPs ou redes CIDR). Padrão: loopback e redes privadas, para um proxy
     # interno sem cabeçalho de IP real não virar "o IP de todo mundo".
     auth_ban_allowlist: Annotated[list[str], NoDecode] = Field(
@@ -77,7 +82,8 @@ class Settings(BaseSettings):
     )
     # Cabeçalho com o IP real do cliente, definido pelo proxy de borda (ex.: CF-Connecting-IP
     # atrás do Cloudflare Tunnel). Vazio: o IP da conexão (ou X-Forwarded-For via uvicorn).
-    # Só use se TODO o tráfego passa por esse proxy: senão o cabeçalho pode ser forjado.
+    # Só é lido quando a conexão vem de rede privada ou loopback (o proxy, D-58): conexão direta
+    # de IP público usa o IP da conexão, e o cabeçalho forjado não vale.
     client_ip_header: str | None = None
     # Releitura dos banimentos do banco (vale entre processos e após remover pela CLI).
     auth_ban_refresh_seconds: float = Field(default=10.0, ge=0.5)

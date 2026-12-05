@@ -56,7 +56,9 @@ def main() -> None:
         # Só para os prints: o IP de um "atacante" vem deste cabeçalho (aba Bloqueios, D-51).
         "MENSAGEIRO_CLIENT_IP_HEADER": "x-demo-client-ip",
         # Tokens curtos e sem PUBLIC_URL de propósito: o aviso de configuração não vai nos prints.
-        "MENSAGEIRO_CONFIG_WARNINGS_IGNORE": "weak_token,public_url,encryption_key_in_volume",
+        "MENSAGEIRO_CONFIG_WARNINGS_IGNORE": "weak_token,public_url,encryption_key_in_volume,"
+        "private_destinations",
+        "MENSAGEIRO_BLOCK_PRIVATE_DESTINATIONS": "false",  # receptor local (D-57)
     }
     procs = [
         subprocess.Popen(

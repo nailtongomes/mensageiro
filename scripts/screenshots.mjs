@@ -118,7 +118,8 @@ await p.waitForTimeout(300);
 await p.locator(".tabs").scrollIntoViewIfNeeded();
 await p.screenshot({ path: `${out}/links-compartilhados.png` });
 
-// Bloqueios (D-51): três tentativas com token errado de um IP de documentação.
+// Bloqueios (D-51, D-58): três tentativas com token errado de um IP de documentação (fica em
+// observação) e um IP banido à mão.
 for (let i = 0; i < 3; i++) {
   await fetch(base + "/v1/webhooks/x:1", {
     method: "PUT",
@@ -126,9 +127,11 @@ for (let i = 0; i < 3; i++) {
     body: "{}",
   });
 }
+await fetch(base + "/v1/bans/198.51.100.23", { method: "POST", headers: { authorization: "Bearer " + token } });
 await p.reload();
 await p.click('.tabs button[data-tab="bans"]');
 await p.waitForSelector("#bans tr td");
+await p.waitForSelector("#watching tr td");
 await p.waitForTimeout(300);
 await p.evaluate(() => document.querySelector(".tabs").scrollIntoView({ block: "start" }));
 await p.screenshot({ path: `${out}/bloqueios.png` });

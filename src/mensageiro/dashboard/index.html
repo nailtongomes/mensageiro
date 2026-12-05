@@ -101,8 +101,8 @@
     <div class="row"><input id="token" type="password" placeholder="token" style="flex:1">
       <button class="primary" id="enter">Entrar</button></div>
     <p id="loginerr" class="critical"></p>
-    <p class="muted">Atenção: algumas tentativas com token errado banem o IP até um administrador remover o banimento
-      (aba Bloqueios, ou <code>mensageiro unban &lt;ip&gt;</code> no servidor).</p>
+    <p class="muted">Atenção: tentativas com token errado deixam o IP em observação e, no limite, banem o IP até um administrador
+      remover o banimento (aba Bloqueios, ou <code>mensageiro unban &lt;ip&gt;</code> no servidor).</p>
   </section>
 </div>
 
@@ -263,9 +263,13 @@
     </div>
 
     <div id="tab-bans" hidden>
-      <p class="muted" style="margin-top:0">IPs banidos por tentativas com token inválido (<code>MENSAGEIRO_AUTH_BAN_MAX_FAILURES</code> em
-        <code>MENSAGEIRO_AUTH_BAN_WINDOW_SECONDS</code>). O banimento vale até ser removido. Se for um cliente legítimo com token
-        trocado, corrija o token na origem antes de remover, senão ele volta a ser banido.</p>
+      <p class="muted" style="margin-top:0">Quem erra o token fica <b>em observação</b> (e acende o alerta). O banimento automático só vem
+        no limite (<span id="ban-limit"></span>); antes disso, corrija o token na origem ou bana à mão. O banimento vale até ser
+        removido. Se for um cliente legítimo com token trocado, corrija o token antes de remover, senão ele volta.</p>
+      <h3>Em observação</h3>
+      <table><thead><tr><th>última</th><th>IP</th><th class="num">tentativas</th><th>desde</th><th>última rota</th><th>user agent</th><th></th></tr></thead>
+        <tbody id="watching"></tbody></table>
+      <h3>Banidos</h3>
       <table><thead><tr><th>banido em</th><th>IP</th><th class="num">tentativas</th><th>última rota</th><th>user agent</th><th></th></tr></thead>
         <tbody id="bans"></tbody></table>
     </div>
@@ -287,8 +291,8 @@ const store = window.localStorage;
 let token = store.getItem("mensageiro.token") || "";
 let timer = null;
 const SIT = { pending: "aguardando", retrying: "em retentativa", delivered: "entregue", "expired:ttl": "expirado (prazo)",
-  "expired:max_attempts": "expirado (tentativas)", cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
-const SIT_CLASS = { retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
+  "expired:max_attempts": "expirado (tentativas)", "expired:gone": "expirado (410 do destino)", cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
+const SIT_CLASS = { retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", "expired:gone": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
 const REASON = { terminal: "chave já em estado terminal", spool_conflict: "spool: source_version antiga", spool_stale: "spool: mais antigo que a revisão atual", invalid: "inválido (rota de ingestão)" };
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -374,7 +378,7 @@ async function loadSummary() {
       h("div", {}, x.message),
       x.labels && x.labels.host ? h("button", { onclick: () => setList({ host: x.labels.host, status: "pending" }) }, "ver webhooks deste destino") : null,
       x.labels && x.labels.user_id ? h("button", { onclick: () => setList({ user: x.labels.user_id, situation: "retrying" }) }, "ver entregas deste cliente") : null,
-      x.id === "ip_banned" ? h("button", { onclick: () => showTab("bans") }, "ver bloqueios") : null,
+      ["ip_banned", "auth_failures"].includes(x.id) ? h("button", { onclick: () => showTab("bans") }, "ver bloqueios") : null,
       x.id === "ingest_invalid" ? h("button", { onclick: () => { $("i-reason").value = "invalid"; showTab("ignored"); } }, "ver itens inválidos") : null,
     )) : [h("div", { class: "empty" }, "Nenhum alerta. Tudo certo.")]));
   $("workers").replaceChildren(...(s.workers.length ? s.workers.map((x) =>
@@ -689,13 +693,34 @@ $("s-create").onclick = () => createShare($("s-user").value.trim());
 // ------------------------------------------------------------------ bloqueios (D-51)
 async function loadBans() {
   const r = await api("/v1/bans");
-  $("ban-badge").textContent = r.items.length || "";
+  $("ban-badge").textContent = (r.items.length + r.watching.length) || "";
+  const hours = Math.round(r.window_seconds / 360) / 10;
+  $("ban-limit").textContent = r.enabled ? `${r.max_failures} tentativas em ${hours} h` : "desligado: MENSAGEIRO_AUTH_BAN_MAX_FAILURES=0";
+  const watch = r.watching.map((x) => h("tr", {},
+    h("td", {}, dt(x.last_at)), h("td", {}, x.ip),
+    h("td", { class: "num" }, x.ban_at ? `${x.failures}/${x.ban_at}` : `${x.failures} (isento)`),
+    h("td", {}, dt(x.first_at)), h("td", {}, x.last_route || ""),
+    h("td", { class: "muted", title: x.user_agent || "" }, x.user_agent || ""),
+    h("td", { class: "actions-cell write" },
+      x.exempt ? null : h("button", { onclick: () => banNow(x.ip) }, "Banir agora"),
+      h("button", { onclick: () => forget(x.ip) }, "Dispensar"))));
+  $("watching").replaceChildren(...(watch.length ? watch : [h("tr", {}, h("td", { colspan: 7, class: "empty" }, "Nenhum IP com token inválido na janela."))]));
   const rows = r.items.map((x) => h("tr", {},
     h("td", {}, dt(x.banned_at)), h("td", {}, x.ip), h("td", { class: "num" }, x.failures),
     h("td", {}, x.last_route || ""), h("td", { class: "muted", title: x.user_agent || "" }, x.user_agent || ""),
     h("td", { class: "actions-cell write" }, h("button", { onclick: () => unban(x.ip) }, "Remover banimento"))));
   const empty = r.enabled ? "Nenhum IP banido." : "Banimento desligado (MENSAGEIRO_AUTH_BAN_MAX_FAILURES=0).";
   $("bans").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 6, class: "empty" }, empty))]));
+}
+async function banNow(ip) {
+  if (!confirm(`Banir ${ip} agora? Ele recebe 403 em tudo até alguém remover o banimento.`)) return;
+  try { await raw("/v1/bans/" + encodeURIComponent(ip), { method: "POST" }); loadBans(); }
+  catch (e) { alert(e.message); }
+}
+async function forget(ip) {
+  if (!confirm(`Tirar ${ip} da observação? A contagem recomeça do zero.`)) return;
+  try { await raw("/v1/bans/" + encodeURIComponent(ip), { method: "DELETE" }); loadBans(); }
+  catch (e) { alert(e.message); }
 }
 async function unban(ip) {
   if (!confirm(`Remover o banimento de ${ip}? Se o token dele continuar errado, ele volta a ser banido.`)) return;

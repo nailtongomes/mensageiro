@@ -1,3 +1,20 @@
+# Tokens no caminho (/v1/ingest/<token>, /share/<token>) não vão para os logs do Caddy, nem
+# no de acesso nem no de erro (D-49, D-37). O mensageiro já mascara os dele.
+(sem_token) {
+	format filter {
+		wrap console
+		fields {
+			request>uri regexp "^/(v1/ingest|share)/[^/?]+" "/$1/***"
+		}
+	}
+}
+
+{
+	log {
+		import sem_token
+	}
+}
+
 # Caddy atrás do cloudflared: o TLS público termina na Cloudflare; aqui é HTTP interno.
 :80 {
 	encode zstd gzip
@@ -18,6 +35,6 @@
 
 	log {
 		output stdout
-		format console
+		import sem_token
 	}
 }

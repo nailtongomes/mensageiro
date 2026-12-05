@@ -135,7 +135,8 @@ class Seeder:
         self.http.post(f"/v1/ignored/{ignored[1]}/dismiss", json={"note": "demo: reenvio antigo"})
         self.http.post("/v1/bulk/abort?user_id=105", json={"note": "demo: integração desativada"})
         self.http.post("/v1/test-run")
-        # Painel compartilhado do cliente 101 e um IP banido (token errado três vezes).
+        # Painel compartilhado do cliente 101, um IP em observação (token errado três vezes) e
+        # um banido à mão (D-58).
         share = self.http.post("/v1/shares/101").json()
         for _ in range(3):
             self.http.put(
@@ -143,6 +144,7 @@ class Seeder:
                 json={},
                 headers={"authorization": "Bearer chave-errada", DEMO_IP_HEADER: "203.0.113.7"},
             )
+        self.http.post("/v1/bans/198.51.100.23")
         return {"share": share.get("url") or f"{self.base}{share.get('path', '')}"}
 
     def live(self, stop: threading.Event) -> None:

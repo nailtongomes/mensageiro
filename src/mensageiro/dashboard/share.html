@@ -85,10 +85,10 @@
 <script>
 "use strict";
 const SIT = { pending: "aguardando", retrying: "em retentativa", delivered: "entregue",
-  "expired:ttl": "expirado (prazo)", "expired:max_attempts": "expirado (tentativas)",
+  "expired:ttl": "expirado (prazo)", "expired:max_attempts": "expirado (tentativas)", "expired:gone": "expirado (410 do destino)",
   cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
 const SIT_CLASS = { retrying: "warning", delivered: "ok", "expired:ttl": "critical",
-  "expired:max_attempts": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
+  "expired:max_attempts": "critical", "expired:gone": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
 const $ = (id) => document.getElementById(id);
 // Opções na query da página: ?tema=escuro|claro&atualizar=60 (segundos, mínimo 10; padrão 60, os dados ficam em cache por até 5 min).
 const opts = new URLSearchParams(location.search);

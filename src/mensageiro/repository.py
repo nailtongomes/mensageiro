@@ -59,6 +59,7 @@ SITUATIONS = (
     "expired",
     "expired:ttl",
     "expired:max_attempts",
+    "expired:gone",
     "cancelled",
     "aborted",
     "exported",
@@ -963,7 +964,11 @@ class Repository:
             policy = claim.policy
             next_at = now + int(backoff_seconds(policy, failures) * 1000)
             reason: str | None = None
-            if policy.max_attempts is not None and failures >= policy.max_attempts:
+            if result.status_code == 410:
+                # D-59: o destino diz que o recurso não existe mais. Insistir por dias não
+                # muda isso; vira expirado na hora (o /retry continua valendo).
+                reason = "gone"
+            elif policy.max_attempts is not None and failures >= policy.max_attempts:
                 reason = "max_attempts"
             elif claim.expires_at is not None:
                 if now >= claim.expires_at - 1000:

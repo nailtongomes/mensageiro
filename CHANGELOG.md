@@ -11,6 +11,36 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.2.0] - 2026-12-05
+
+Achados do teste de ponta a ponta da [issue #18](https://github.com/nailtongomes/mensageiro/issues/18)
+(D-57 a D-59). Sem migration. A 1.0.0 e a 1.1.0 não chegaram a ser publicadas: a 1.2.0 é a
+primeira imagem para produção.
+
+### Adicionado
+
+- **Bloqueio de destinos internos** (D-57, SSRF): o `PUT` recusa (`400`) URL com IP que não é
+  público (loopback, rede privada, link-local, CGNAT, inclusive `127.1`, `2130706433`,
+  `0x7f.1`), `localhost`, `*.local`, `*.internal` e nome sem domínio (`postgres`, `n8n`). Na hora
+  do envio, o worker resolve o nome, confere todos os IPs e conecta no IP conferido, o que fecha
+  o DNS rebinding. `BLOCK_PRIVATE_DESTINATIONS=false` desliga (aviso `private_destinations`).
+- **Observação antes do banimento** (D-58): desde a primeira tentativa com token errado o IP fica
+  em observação, com o alerta `auth_failures` e a lista na aba Bloqueios (tentativas, rota, user
+  agent). Dá para dispensar ou **banir à mão** (`POST /v1/bans/{ip}`, botão *Banir agora*).
+  `GET /v1/bans` ganhou `watching`, `max_failures` e `window_seconds`.
+- Situação `expired:gone` (D-59).
+
+### Alterado
+
+- **Banimento automático só com 50 tentativas erradas em 24 horas** (D-58), em vez de 3 em 10
+  minutos (`AUTH_BAN_MAX_FAILURES`, `AUTH_BAN_WINDOW_SECONDS`). Com `0`, só observa.
+- `CLIENT_IP_HEADER` só vale quando a conexão vem de loopback ou rede privada (o proxy). Conexão
+  direta de IP público usa o IP da conexão: ninguém forja `CF-Connecting-IP` para banir outro IP.
+- **`410 Gone` encerra a entrega na hora** (D-59) como `expired` com motivo `gone`, em vez de
+  ser retentado até o prazo. `/retry` continua valendo. O `404` segue retentado.
+- Caddyfiles: o token de `/v1/ingest/<token>` e de `/share/<token>` sai como `***` nos logs de
+  acesso e de erro do Caddy.
+
 ## [1.1.0] - 2026-12-05
 
 Baixa manutenção em produção (D-54 a D-56). Nenhuma mudança de contrato, migration ou variável
@@ -75,6 +105,7 @@ Primeira versão para produção (caso FlaskHub). Reúne os PRs #7 a #14 e a iss
 - Imagem base `python:3.13.18-slim-trixie` e `uv 0.11.33` fixados; compose de exemplo e de
   deploy usam `ghcr.io/nailtongomes/mensageiro:1.0.0` em vez de `latest`.
 
-[Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.1.0...HEAD
+[Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.2.0
 [1.1.0]: https://github.com/nailtongomes/mensageiro/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.0.0

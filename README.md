@@ -39,6 +39,8 @@ estava pendente quando chegou `entregue`, só `entregue` é entregue.
 - **Versão por data e entrega ordenada:** `source_version` aceita data RFC 3339; empate na mesma
   versão pode ser resolvido pelo serviço (vence o último, auditado); a mesma chave nunca tem dois
   envios em voo ao mesmo tempo.
+- **Seguro por padrão:** destino em rede interna é recusado (SSRF, conferido de novo no envio);
+  token errado deixa o IP em observação e só bane no limite (ou à mão); `410` encerra a entrega.
 - Backup automático do SQLite (diário, com as 7 últimas cópias e uma cópia antes de cada
   migration) e `mensageiro backup <arquivo>` para uma cópia conferida na hora.
 - Cada PR recebe um relatório de desempenho (base × PR) e segurança; a `main` guarda o
@@ -52,7 +54,7 @@ Demo com dados fictícios, sem rede e sem configurar nada (painel em
 `http://localhost:8080/dashboard`, token `demo`):
 
 ```bash
-docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.1.0 demo
+docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.2.0 demo
 ```
 
 Com o [`compose.yaml`](compose.yaml) de exemplo (mensageiro + receptor de demonstração):
@@ -68,7 +70,7 @@ Painel em `http://localhost:8080/dashboard` (token: `troque-este-token`). Ou só
 docker run -d --name mensageiro -p 8080:8080 \
   -e MENSAGEIRO_API_TOKENS="$(openssl rand -hex 32)" \
   -v mensageiro-data:/data \
-  ghcr.io/nailtongomes/mensageiro:1.1.0 serve
+  ghcr.io/nailtongomes/mensageiro:1.2.0 serve
 ```
 
 ```bash
