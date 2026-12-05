@@ -118,7 +118,10 @@ class Worker:
         s = self.settings
         while not self._stop.is_set():
             await self._unpark(client)
-            free = s.concurrency - len(self._inflight) - self._parked_count
+            # Estacionadas só seguram reserva, não vaga de envio: não descontam da concorrência.
+            # Senão um destino saturado (envios + fila local) ocupa todas as vagas e os outros
+            # destinos esperam: o oposto do isolamento por destino.
+            free = s.concurrency - len(self._inflight)
             claimed = 0
             if free > 0:
                 # Destino com envios e fila local cheios não entra na reserva.

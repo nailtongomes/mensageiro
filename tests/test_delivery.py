@@ -437,3 +437,45 @@ def test_result_write_is_retried_instead_of_resending(services, repo, monkeypatc
     _run_until(worker, lambda: repo.get("k:1")["status"] == "delivered")
     assert repo.get("k:1")["status"] == "delivered"
     assert len(sent) == 1  # o resultado esperou o banco; nada foi reenviado
+
+
+def test_saturated_host_does_not_starve_other_hosts(services, repo):
+    """Destino travado com fila local cheia não pode tomar as vagas dos outros destinos."""
+    services.settings.concurrency = 4
+    services.settings.per_host_concurrency = 2
+    for i in range(10):
+        put(repo, key=f"slow:{i}", url="https://slow.example/cb")
+    for i in range(3):
+        put(repo, key=f"fast:{i}", url="https://fast.example/cb")
+    release = asyncio.Event()
+
+    async def handler(request):
+        if request.url.host == "slow.example":
+            await release.wait()
+        return httpx.Response(200)
+
+    def fast_done():
+        return all(repo.get(f"fast:{i}")["status"] == "delivered" for i in range(3))
+
+    worker = Worker(
+        services.repo,
+        services.maintenance,
+        services.metrics,
+        transport=httpx.MockTransport(handler),
+        run_maintenance=False,
+    )
+    seen = {}
+
+    async def main():
+        task = asyncio.create_task(worker.run())
+        for _ in range(150):
+            await asyncio.sleep(0.02)
+            if await asyncio.to_thread(fast_done):
+                break
+        seen["fast"] = await asyncio.to_thread(fast_done)
+        release.set()
+        worker.stop()
+        await task
+
+    asyncio.run(main())
+    assert seen["fast"], "destino rápido ficou sem vaga por causa do destino travado"
