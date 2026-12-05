@@ -77,7 +77,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `TTL_SECONDS` | `604800` | Prazo para entregar cada revisão (7 dias) |
 | `MAX_ATTEMPTS` | vazio | Sem limite de tentativas: vale o prazo |
 | `TIMEOUT_SECONDS` | `10` | Timeout total de cada envio |
-| `CONCURRENCY` | `32` | Envios simultâneos por worker |
+| `CONCURRENCY` | `32` | Envios HTTP simultâneos por worker (a gravação do resultado não ocupa vaga, D-42) |
 | `PER_HOST_CONCURRENCY` | `8` | Envios simultâneos por destino: um destino lento não bloqueia os outros |
 | `MAX_PAYLOAD_BYTES` / `MAX_BODY_BYTES` | 1 MiB / 2 MiB | Limites de entrada |
 | `ALLOWED_HOSTS` | vazio (qualquer) | Restringe destinos (`api.x.com,.parceiro.com`) |

@@ -298,6 +298,74 @@ def test_per_host_concurrency_limit(services, repo):
     assert peak <= 2
 
 
+def test_slow_result_write_does_not_hold_send_slots(services, repo, monkeypatch):
+    """Vagas de envio valem para o HTTP: gravação lenta do resultado não segura a fila.
+
+    Com o lock de escrita disputado (ex.: ingestão em rajada), o resultado demora a ser gravado.
+    Antes, cada entrega segurava a vaga do destino e da concorrência até a gravação e o worker
+    reservava menos do que podia enviar.
+    """
+    services.settings.concurrency = 2
+    services.settings.per_host_concurrency = 1
+    for i in range(4):
+        put(repo, key=f"k:{i}", url="https://one.example/cb", payload={"i": i})
+    current = 0
+    peak = 0
+    sent: list[str] = []
+    gate = asyncio.Event()
+    original = services.repo.record_attempts
+
+    def slow_record(items):  # type: ignore[no-untyped-def]
+        import time
+
+        time.sleep(0.3)  # thread do worker presa no banco
+        return original(items)
+
+    monkeypatch.setattr(services.repo, "record_attempts", slow_record)
+
+    async def handler(request):
+        nonlocal current, peak
+        current += 1
+        peak = max(peak, current)
+        sent.append(json.loads(request.content)["i"])
+        await asyncio.sleep(0.01)
+        current -= 1
+        if len(sent) == 4:
+            gate.set()
+        return httpx.Response(200)
+
+    def all_done():
+        return all(repo.get(f"k:{i}")["status"] == "delivered" for i in range(4))
+
+    worker = Worker(
+        services.repo,
+        services.maintenance,
+        services.metrics,
+        transport=httpx.MockTransport(handler),
+        run_maintenance=False,
+    )
+
+    async def main():
+        task = asyncio.create_task(worker.run())
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        await asyncio.wait_for(gate.wait(), timeout=5)
+        elapsed = loop.time() - t0
+        for _ in range(200):
+            if await asyncio.to_thread(all_done):
+                break
+            await asyncio.sleep(0.03)
+        worker.stop()
+        await task
+        return elapsed
+
+    elapsed = asyncio.run(main())
+    assert all_done()
+    assert peak <= 1  # o limite por destino continua valendo para o envio
+    # Os 4 envios não esperaram 4 gravações em série (4 x 0,3 s).
+    assert elapsed < 0.9, elapsed
+
+
 @pytest.mark.parametrize("lease_margin, expect_released", [(30, 0), (0, 2)])
 def test_surplus_claims_wait_for_host_slot(services, repo, lease_margin, expect_released):
     """Excedente de um destino cheio espera vaga localmente, se a reserva ainda cobre o envio."""

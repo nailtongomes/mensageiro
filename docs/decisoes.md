@@ -235,3 +235,13 @@ validar e normalizar a URL (ex.: `http://` → `https://`) ao cadastrar o pedido
 para a assinatura Standard Webhooks, a origem guarda um `whsec_` por cliente e o envia em todo
 PUT (`secret`); o serviço não ganha uma tabela de secrets por `user_id` agora. Enquanto a migração
 não acontece, `verify_code` segue no payload como campo protegido (D-36).
+
+**D-42. Vagas de envio valem para o HTTP, não para a gravação do resultado.** `CONCURRENCY` e
+`PER_HOST_CONCURRENCY` contam envios HTTP em andamento. A entrega solta as duas vagas assim que a
+resposta chega; a gravação do resultado segue em lote pela escritora do worker. Com a ingestão em
+grupo (D-35) disputando o lock de escrita do SQLite, a gravação pode esperar dezenas de
+milissegundos; antes, essa espera segurava as vagas e, sob carga contínua, o worker reservava
+menos do que conseguia enviar e a fila de entrega crescia (medido no gate de desempenho: atraso
+p95 do PUT à entrega de 135 ms para 1 s). Entregas que só aguardam gravação ficam limitadas a
+`2 × CONCURRENCY` em memória. O resultado continua gravado antes de a tarefa terminar e a reserva
+segue valendo até lá (at-least-once não muda).
