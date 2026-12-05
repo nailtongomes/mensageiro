@@ -90,7 +90,7 @@ jobs:
           echo "status=$?" >> "$GITHUB_OUTPUT"
           cat "$GITHUB_WORKSPACE/report.md" >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: desempenho-e-seguranca
