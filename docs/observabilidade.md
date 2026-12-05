@@ -18,7 +18,7 @@ externos (Grafana, Metabase, Uptime Kuma, planilhas) sem depender do `/dashboard
   filtro atual: baixar CSV, relatório de falhas dos últimos 7 dias em CSV, tentar pendentes
   agora, abortar pendentes (conta antes e pede uma nota), exportar NDJSON e exportar assumindo o
   envio.
-- Detalhe por chave: payload, tentativas (código, erro, trecho da resposta), revisões (com a
+- Detalhe por chave: payload (campos protegidos aparecem como `***`, D-36), tentativas (código, erro, trecho da resposta), revisões (com a
   marca de terminal) e botões de tentar agora, reativar (expirado/cancelado), replay e cancelar.
 - Aba **Ignorados**: pedidos não aplicados, com motivo, detalhe e repetições; liberar (falso
   positivo) ou descartar um a um ou todos os do filtro (conta antes e pede uma nota); CSV.
@@ -145,7 +145,7 @@ cache de 5 s, e valem para o serviço inteiro. Os contadores são do processo.
 | `mensageiro_pending_oldest_age_seconds`, `mensageiro_pending_oldest_due_lag_seconds` | gauge |
 | `mensageiro_workers_alive`, `mensageiro_db_size_bytes` | gauge |
 | `mensageiro_alerts_firing{severity}` | gauge |
-| `mensageiro_puts_total{result}` (`created`, `changed`, `unchanged`, `spooled`, `conflict`, `unavailable`...) | counter |
+| `mensageiro_puts_total{result}` (`created`, `changed`, `unchanged`, `spooled`, `conflict`, `unavailable`, `ignored_terminal`...; um por item, também no lote) | counter |
 | `mensageiro_delivery_attempts_total{outcome}` (`delivered`, `failed`, `expired`, `superseded`) | counter |
 | `mensageiro_delivery_duration_seconds` | histogram |
 | `mensageiro_http_requests_total{method,route,status}`, `mensageiro_http_request_duration_seconds{route}` | counter, histogram |
@@ -156,6 +156,8 @@ cache de 5 s, e valem para o serviço inteiro. Os contadores são do processo.
 | `mensageiro_spool_consolidated_total{result}` (`applied`, `unchanged`, `stale`, `rejected`) | counter |
 | `mensageiro_ignored_awaiting_review{reason}` (`terminal`, `spool_conflict`, `spool_stale`) | gauge |
 | `mensageiro_admin_actions_total{action}`, `mensageiro_admin_items_total{action}` (ações auditadas e itens afetados) | counter |
+| `mensageiro_ingest_batch_size` (PUTs por transação no commit em grupo, D-35) | histogram |
+| `mensageiro_ingest_queue` (PUTs esperando o escritor da ingestão neste processo) | gauge |
 
 Exemplo de regra: avisar quando há ignorados esperando revisão há mais de um dia
 (`max_over_time(sum(mensageiro_ignored_awaiting_review)[1d:]) > 0 and

@@ -77,19 +77,44 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `TTL_SECONDS` | `604800` | Prazo para entregar cada revisão (7 dias) |
 | `MAX_ATTEMPTS` | vazio | Sem limite de tentativas: vale o prazo |
 | `TIMEOUT_SECONDS` | `10` | Timeout total de cada envio |
-| `CONCURRENCY` | `32` | Envios simultâneos por worker |
+| `CONCURRENCY` | `32` | Envios HTTP simultâneos por worker (a gravação do resultado não ocupa vaga, D-42) |
 | `PER_HOST_CONCURRENCY` | `8` | Envios simultâneos por destino: um destino lento não bloqueia os outros |
 | `MAX_PAYLOAD_BYTES` / `MAX_BODY_BYTES` | 1 MiB / 2 MiB | Limites de entrada |
 | `ALLOWED_HOSTS` | vazio (qualquer) | Restringe destinos (`api.x.com,.parceiro.com`) |
 | `API_WORKERS` | `1` | Processos da API no modo `api` |
 | `HTTP_LIMIT_CONCURRENCY` | `1024` | Requisições HTTP simultâneas por processo; acima disso, `503` |
 | `METRICS_PUBLIC` | `false` | `/metrics` sem token |
+| `INGEST_BATCH_MAX` | `128` | Máximo de PUTs por transação no commit em grupo ([D-35](decisoes.md)) |
+| `INGEST_WRITERS` | `1` (SQLite) / `4` (PostgreSQL) | Escritores de ingestão por processo |
+| `MAX_BATCH_ITEMS` | `1000` | Itens por chamada de `POST /v1/webhooks:batch` |
+| `MAX_SENSITIVE_PATHS` | `32` | Caminhos protegidos por PUT (`sensitive_paths`) |
+| `USER_AGENT` | `mensageiro` | Sem `/`, recebe `/<versão>`; com `/`, vai exato (ex.: `Worker-Pet-N3/v1.0`) |
 
 Política de entrega, retenção e alertas: ver as seções abaixo e
 [`config.py`](../src/mensageiro/config.py), que lista todas as opções.
 
 Não há pausa automática por falhas prolongadas: uma chave só sai de `pending` por entrega,
 cancelamento ou prazo.
+
+### Rajadas e topologia
+
+O PUT é `async` e grava em grupo ([D-35](decisoes.md)): o que chega enquanto uma transação grava
+entra na próxima. Isso é o que segura uma rajada (centenas de PUTs de uma vez) sem fila de
+threads disputando o banco. Medido nesta máquina de 4 vCPU, SQLite em `serve`:
+
+| Carga | p50 | p99 |
+|---|---:|---:|
+| 1 PUT por vez | 8 ms | 34 ms |
+| 500 PUTs de uma vez (64 conexões) | 92 ms | 158 ms |
+| 1.000 PUTs de uma vez (256 conexões) | 253 ms | 446 ms |
+| 1 chamada de lote com 500 itens | 291 ms | 365 ms |
+
+Com SQLite, mantenha um processo (`serve`): API e worker em processos separados disputam o lock do
+arquivo e o p99 piora (500 PUTs de uma vez: p99 de 803 ms). Para menor latência do PUT com
+volume alto, use PostgreSQL na topologia `split`. Detalhes em [benchmarks.md](benchmarks.md#rajadas).
+
+Acompanhe `mensageiro_ingest_batch_size` (itens por transação: perto de 1 = sem disputa) e
+`mensageiro_ingest_queue` (PUTs esperando o escritor).
 
 ## Banco travado ou fora do ar: spool local
 

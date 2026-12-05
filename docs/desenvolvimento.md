@@ -54,9 +54,10 @@ mesmo runner** (comparação justa), coleta métricas de segurança das duas ár
   do PR;
 - tendência das últimas execuções da `main`.
 
-O job **falha** em regressão grosseira (pior que 50%), invariante quebrada, vulnerabilidade nova
-ou achado de segurança novo no código. Variações menores são informativas: runner compartilhado
-tem ruído.
+A comparação base × PR é **acompanhamento**, não bloqueio ([D-43](decisoes.md)). O job **falha**
+só com vazão abaixo do piso (entregas/s ou PUT/s abaixo de 10/s, ou seja, 600 por minuto, em
+SQLite no runner), invariante quebrada (pedido recusado, duplicidade, cenário com erro),
+vulnerabilidade nova ou achado de segurança novo no código. Abaixo da meta de 90/s, aviso.
 
 A cada merge na `main`, o mesmo job grava uma linha em `history.jsonl` e atualiza `HISTORY.md`
 no branch **`metrics`** (os JSON completos ficam em `runs/`). Para ver a tendência:
@@ -116,8 +117,8 @@ Fixe a imagem por digest em produção (`ghcr.io/...@sha256:...`) e atualize de 
 
 ### Benchmarks como bloqueio
 
-Runner compartilhado tem ruído alto: serve para detectar falhas grosseiras (quedas de 50% ou
-mais), não para comparar diferenças pequenas. Para uma comparação fina, rode
+Runner compartilhado tem ruído alto: serve para detectar falhas grosseiras, não para comparar
+diferenças pequenas. No PR, o bloqueio é o piso de vazão (D-43); no release, o baseline. Para uma comparação fina, rode
 `bench.run --profile full` na mesma máquina dedicada, antes e depois, e compare com
 `bench.compare --tolerance 0.1`. Atualize `bench/baseline-ci.json` a partir de uma execução no
 próprio runner do CI (artefato `desempenho-e-seguranca` ou `runs/` no branch `metrics`).

@@ -24,6 +24,11 @@ log = logging.getLogger(__name__)
 HEARTBEAT_SECONDS = 10.0
 
 
+def user_agent(configured: str) -> str:
+    """D-38: sem "/" acrescenta a versão do mensageiro; com "/", usa exatamente o configurado."""
+    return configured if "/" in configured else f"{configured}/{__version__}"
+
+
 def backoff_delay(failures: int, maximum: float) -> float:
     """1s, 2s, 4s... até ``maximum``: falhas previsíveis do banco não viram laço apertado."""
     return float(min(maximum, 2 ** max(0, failures - 1)))
@@ -59,6 +64,7 @@ class Worker:
         self.started_at = repo.clock.now_ms()
         self.wake = asyncio.Event()
         self._inflight: set[asyncio.Task[None]] = set()
+        self._sending = 0  # envios HTTP em andamento (o resto do _inflight espera a gravação)
         self._host_counts: Counter[str] = Counter()
         # Reservas excedentes de um destino já no limite: esperam uma vaga desse destino em vez
         # de voltar ao banco e serem reservadas de novo no ciclo seguinte.
@@ -91,7 +97,7 @@ class Worker:
             limits=limits,
             follow_redirects=False,
             transport=self.transport,
-            headers={"user-agent": f"{s.user_agent}/{__version__}"},
+            headers={"user-agent": user_agent(s.user_agent)},
         ) as client:
             writer = asyncio.create_task(self._result_writer())
             background = [asyncio.create_task(self._heartbeat_loop())]
@@ -121,8 +127,14 @@ class Worker:
             # Estacionadas só seguram reserva, não vaga de envio: não descontam da concorrência.
             # Senão um destino saturado (envios + fila local) ocupa todas as vagas e os outros
             # destinos esperam: o oposto do isolamento por destino.
-            free = s.concurrency - len(self._inflight)
+            # A concorrência limita envios HTTP. Quem já recebeu a resposta e só espera a
+            # gravação do resultado (lock de escrita disputado com a ingestão) não segura vaga
+            # de envio; o total em memória fica limitado ao dobro.
+            free = min(s.concurrency - self._sending, 2 * s.concurrency - len(self._inflight))
             claimed = 0
+            # Limpa o aviso ANTES de reservar: um PUT que chegar durante a reserva deixa o aviso
+            # aceso e o loop não dorme (antes, o clear depois da reserva podia apagá-lo).
+            self.wake.clear()
             if free > 0:
                 # Destino com envios e fila local cheios não entra na reserva.
                 saturated = {
@@ -159,7 +171,6 @@ class Worker:
             if claimed and claimed >= min(free, s.claim_batch):
                 await asyncio.sleep(0)  # ainda há trabalho: continua sem esperar
                 continue
-            self.wake.clear()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), timeout=s.poll_interval)
 
@@ -193,20 +204,31 @@ class Worker:
 
     def _start(self, client: httpx.AsyncClient, claim: Claim) -> None:
         self._host_counts[claim.url_host] += 1
+        self._sending += 1
         task = asyncio.create_task(self._deliver(client, claim))
         self._inflight.add(task)
 
         def _done(t: asyncio.Task[None]) -> None:
             self._inflight.discard(t)
-            self._host_counts[claim.url_host] -= 1
-            if self._host_counts[claim.url_host] <= 0:
-                del self._host_counts[claim.url_host]
             self.wake.set()
 
         task.add_done_callback(_done)
 
+    def _send_done(self, host: str) -> None:
+        self._sending -= 1
+        self._host_counts[host] -= 1
+        if self._host_counts[host] <= 0:
+            del self._host_counts[host]
+        self.wake.set()
+
     async def _deliver(self, client: httpx.AsyncClient, claim: Claim) -> None:
-        result = await self.send(client, claim)
+        # As vagas (do destino e da concorrência) valem para o envio HTTP, não para a gravação
+        # do resultado: soltar logo que a resposta chega evita que a espera pelo banco (lock de
+        # escrita do SQLite disputado com a ingestão) segure vagas de envio.
+        try:
+            result = await self.send(client, claim)
+        finally:
+            self._send_done(claim.url_host)
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self._results.append((claim, result, future))
         self._results_ready.set()
@@ -289,6 +311,7 @@ class Worker:
         status_code: int | None = None
         error: str | None = None
         excerpt: str | None = None
+        response_location: str | None = None
         timeout = claim.policy.timeout_seconds
         try:
             async with asyncio.timeout(timeout):
@@ -296,6 +319,7 @@ class Worker:
                     "POST", claim.url, content=claim.body, headers=headers, timeout=timeout
                 ) as response:
                     status_code = response.status_code
+                    response_location = response.headers.get("location")
                     excerpt = await self._read_excerpt(response)
         except TimeoutError:
             error = f"timeout após {timeout:g}s"
@@ -309,6 +333,11 @@ class Worker:
         success = status_code is not None and status_code in claim.policy.success_status_codes
         if status_code is not None and not success:
             error = f"HTTP {status_code}"
+            if 300 <= status_code < 400:
+                # D-07: redirecionamento não é seguido. Diz para onde ia, para o painel mostrar
+                # a causa (ex.: http:// que redireciona para https://).
+                location = (response_location or "")[:300]
+                error += f": redirecionamento não seguido (D-07) para {location or '?'}"
         if success:
             excerpt = None  # só guardamos resposta de falhas
         return AttemptResult(

@@ -35,7 +35,8 @@ Content-Type: application/json
   "event": "order.entregue",
   "labels": {"canal": "app"},
   "delivery": {"success_status_codes": [200, 204], "ttl_seconds": 259200},
-  "secret": "whsec_..."
+  "secret": "whsec_...",
+  "sensitive_paths": ["verify_code", "data.cpf"]
 }
 ```
 
@@ -51,6 +52,7 @@ Content-Type: application/json
 | `labels` | não | Até 16 pares `nome → valor` livres (ex.: `user_id`), para filtros e agrupamentos. |
 | `delivery` | não | Sobrescreve a política de entrega desta chave (ver abaixo). |
 | `secret` | não | Secret Standard Webhooks próprio (`whsec_` + base64 de 24 a 64 bytes). Sem ele, o serviço gera um no cadastro. |
+| `sensitive_paths` | não | Até 32 caminhos do payload (nomes separados por `.`, ex.: `data.cpf`) guardados cifrados e mostrados como `***` em toda leitura; o destino e a exportação recebem o valor real ([D-36](decisoes.md)). Omitido: mantém os da chave; `[]` desliga. Caminho ausente no payload é ignorado. |
 
 Resposta `201` (criado) ou `200`:
 
@@ -81,6 +83,27 @@ mesma chave não é aplicado e responde `200`:
 - O pedido ignorado fica guardado com o motivo; a mesma repetição só incrementa
   `repeat_count`. Se foi falso positivo, **libere-o** (`POST /v1/ignored/{id}/release`): ele
   vira nova revisão e é enviado. Ver [Pedidos ignorados](#pedidos-ignorados).
+
+- **Complemento do mesmo estado final** ([D-39](decisoes.md)): com `terminal: true`, o mesmo
+  `event` e `source_version` maior que a atual, o PUT é aceito como nova revisão e enviado (ex.:
+  `entregue` e depois `entregue` com o recibo). Outro estado, versão menor ou igual, ou sem
+  `terminal`, continua ignorado.
+
+### Campos protegidos (`sensitive_paths`)
+
+Para dados que o destino precisa receber mas que não devem aparecer no painel, na API nem em
+planilhas (ex.: código de verificação do cliente, CPF):
+
+- no banco (e no spool local), o payload fica com `***` nesses caminhos e os valores reais ficam
+  cifrados à parte, com as chaves de `ENCRYPTION_KEYS`;
+- `GET /v1/webhooks/{key}`, listas, CSV, ignorados, relatório e painel mostram `***` e a lista
+  em `sensitive_paths`, para qualquer token;
+- o destino recebe o payload original (mesmos bytes), assinado; `GET /v1/export` também devolve
+  o corpo real;
+- mudar só a lista (mesmo conteúdo) regrava a máscara sem nova revisão e sem reenvio.
+
+O hash do conteúdo não sai na API (com o resto do payload, um valor curto como CPF seria
+adivinhável).
 
 ### `202`: aceito pelo spool local
 
@@ -113,6 +136,7 @@ ordem de chegada seja respeitada.
 | `401` | Token ausente ou inválido. |
 | `409` | Regra de `source_version` (ver abaixo), com `current_source_version`. |
 | `413` | Corpo maior que `MENSAGEIRO_MAX_BODY_BYTES`. |
+| `403` | Token só de leitura ([D-28](decisoes.md)). |
 | `503` | Banco principal **e** spool local indisponíveis (ex.: disco cheio). Tente de novo. |
 
 Nas rotas de leitura (`GET`, listagens, estatísticas), banco indisponível responde
@@ -148,6 +172,45 @@ O `409` traz a versão atual:
 mudanças de conteúdo aceitas. `event`, `user_id`, `labels`, `delivery` e `secret` são atualizados
 quando uma nova revisão é aceita; se omitidos, os valores anteriores são mantidos. `terminal`
 vale para cada revisão (omitido = `false`).
+
+## Cadastrar em lote
+
+Para transições em massa (ex.: pausar centenas de pedidos de um tribunal), uma chamada:
+
+```http
+POST /v1/webhooks:batch
+Content-Type: application/json
+```
+
+```json
+{"items": [
+  {"key": "42:123", "url": "https://cliente/cb", "payload": {"...": "..."}, "source_version": 8},
+  {"key": "42:124", "url": "https://cliente/cb", "payload": {"...": "..."}, "source_version": 3}
+]}
+```
+
+Cada item tem os campos do PUT unitário mais `key`, e as mesmas regras. Até
+`MENSAGEIRO_MAX_BATCH_ITEMS` itens (1.000) e `MENSAGEIRO_MAX_BODY_BYTES` no corpo. Só token
+completo. A resposta é `200` com um resultado por item, na ordem enviada:
+
+```json
+{"total": 3, "counts": {"201": 1, "409": 1, "422": 1},
+ "results": [
+  {"index": 0, "status_code": 201, "key": "42:123", "revision": 1, "status": "pending",
+   "changed": true, "source_version": 8, "message_id": "msg_...", "spooled": false,
+   "ignored": false, "reason": null, "ignored_id": null},
+  {"index": 1, "status_code": 409, "key": "42:124", "error": "conflict",
+   "message": "source_version menor que a atual", "current_source_version": 5},
+  {"index": 2, "status_code": 422, "key": "42:125", "error": "validation_error",
+   "detail": [{"type": "missing", "loc": ["url"], "msg": "Field required"}]}
+ ]}
+```
+
+- Não é uma transação única: cada item vale por si ([D-37](decisoes.md)). Trate cada
+  `status_code` como trataria a resposta do PUT unitário.
+- Itens da mesma chave são aplicados na ordem em que aparecem.
+- Banco indisponível: os itens vão para o spool (`202` em cada um). Sem spool: `503` no item.
+- O erro de validação não repete o conteúdo recebido (o payload pode ter dados sensíveis).
 
 ### Política de entrega (`delivery`)
 
@@ -330,7 +393,12 @@ aparecem em listagens nem em logs. Sobrescrever o payload preserva o secret.
 - Método `POST`, corpo = `payload` em JSON compacto (ordem das chaves preservada).
 - Sucesso **somente** com os códigos de `success_status_codes` (padrão: só `200`). Qualquer
   outro código, timeout ou erro de rede mantém a revisão pendente. Redirecionamentos não são
-  seguidos.
+  seguidos: o erro da tentativa diz para onde ia (`HTTP 301: redirecionamento não seguido
+  (D-07) para https://...`), e o painel mostra isso no detalhe ([D-40](decisoes.md)).
+- `User-Agent`: `mensageiro/<versão>` por padrão. `MENSAGEIRO_USER_AGENT=Nome` vira
+  `Nome/<versão>`; com `/` (ex.: `Worker-Pet-N3/v1.0`) vai exatamente como configurado
+  ([D-38](decisoes.md)).
+- Campos protegidos (`sensitive_paths`) vão com o valor real.
 - Cabeçalhos:
 
 | Cabeçalho | Valor |

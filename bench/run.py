@@ -62,6 +62,8 @@ class Profile:
     restart_keys: int
     locked_requests: int
     lock_seconds: float
+    burst: int
+    burst_concurrency: int
 
 
 PROFILES = {
@@ -81,6 +83,8 @@ PROFILES = {
         restart_keys=300,
         locked_requests=3_000,
         lock_seconds=5,
+        burst=1_000,
+        burst_concurrency=256,
     ),
     "full": Profile(
         concurrency=64,
@@ -98,6 +102,8 @@ PROFILES = {
         restart_keys=2_000,
         locked_requests=20_000,
         lock_seconds=10,
+        burst=5_000,
+        burst_concurrency=512,
     ),
 }
 
@@ -870,6 +876,74 @@ class Bench:
             "duplicate_messages": lag["duplicate_messages"],
         }
 
+    async def s_burst(self) -> dict[str, Any]:
+        """Rajada do caso FlaskHub (issue #10): pausar centenas de pedidos de uma vez.
+
+        Mede o PUT unitário com muitas conexões simultâneas (chaves novas, depois as mesmas
+        chaves com versão nova) e a rota de lote com 500 itens por chamada.
+        """
+        self.fresh()
+        n, conc = self.profile.burst, self.profile.burst_concurrency
+
+        def flaskhub(i: int, status: str, version: int) -> dict[str, Any]:
+            return {
+                "url": FAST,
+                "user_id": str(i % 40),
+                "source_version": version,
+                "terminal": False,
+                "event": f"order.{status}",
+                "labels": {"court": "TJRN-1G-PJE"},
+                "delivery": {"success_status_codes": [200, 201, 202, 204]},
+                "sensitive_paths": ["verify_code", "data.signer_adv_cpf"],
+                "payload": {
+                    "status": "success",
+                    "message": f"Petição {status}.",
+                    "verify_code": "segredo-do-cliente",
+                    "data": {
+                        "id": i,
+                        "task_status": status,
+                        "cnj_number": "0801513-93.2022.8.20.5133",
+                        "signer_adv_cpf": "000.000.000-00",
+                        "status_version": version,
+                    },
+                },
+            }
+
+        new = await self.load(
+            n, lambda i: (f"{i % 40}:{i}", flaskhub(i, "pendente", 1)), concurrency=conc
+        )
+        paused = await self.load(
+            n, lambda i: (f"{i % 40}:{i}", flaskhub(i, "pausado", 2)), concurrency=conc
+        )
+        batch_lat: list[float] = []
+        batch_errors: dict[str, int] = {}
+        conn = RawConnection("127.0.0.1", API_PORT, {"authorization": f"Bearer {TOKEN}"})
+        try:
+            for round_ in range(5):
+                items = [
+                    {"key": f"lote:{i}", **flaskhub(i, "pausado", round_ + 1)} for i in range(500)
+                ]
+                t0 = time.perf_counter()
+                status, data = await conn.request("POST", "/v1/webhooks:batch", {"items": items})
+                batch_lat.append(time.perf_counter() - t0)
+                if status != 200 or data["counts"] != {"201" if round_ == 0 else "200": 500}:
+                    batch_errors[str(status)] = batch_errors.get(str(status), 0) + 1
+        finally:
+            await conn.close()
+        drain = self.wait_drained(300)
+        for part in (new, paused):
+            part.pop("_acks", None)
+        return {
+            "ingest": new,
+            "overwrite": paused,
+            "batch_500": {"latency_ms": summary(batch_lat, 1000), "errors": batch_errors},
+            "drain_seconds": drain,
+            # Qualquer resposta que não seja 2xx numa rajada é pedido recusado.
+            "failed_requests": sum(new["errors"].values())
+            + sum(paused["errors"].values())
+            + sum(batch_errors.values()),
+        }
+
     async def run(self, only: list[str] | None) -> dict[str, Any]:
         scenarios = {
             "ingest_new_keys": self.s_ingest,
@@ -881,6 +955,7 @@ class Bench:
             "prune_during_load": self.s_prune,
             "restart_during_processing": self.s_restart,
             "database_locked_during_ingest": self.s_db_locked,
+            "burst_flaskhub": self.s_burst,
         }
         results = {}
         try:

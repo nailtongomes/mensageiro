@@ -7,7 +7,6 @@ import hmac
 import json
 import logging
 import re
-import sqlite3
 import time
 from collections.abc import AsyncIterator, Iterable
 from dataclasses import dataclass, field
@@ -19,7 +18,7 @@ import anyio.to_thread
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from sqlalchemy.exc import SQLAlchemyError
 
 from .. import __version__
@@ -27,6 +26,7 @@ from ..crypto import is_valid_secret
 from ..csvout import to_csv
 from ..db import current_revision, head_revision
 from ..hashing import encode_payload
+from ..ingest import Ingestor, Outcome, Spooled
 from ..policy import DeliveryOverrides, validate_overrides
 from ..repository import (
     IGNORED_REASONS,
@@ -35,17 +35,18 @@ from ..repository import (
     STATUSES,
     Filters,
     PutRequest,
+    PutResult,
     ServiceError,
-    Unavailable,
 )
 from ..services import Services
-from ..spool import DB_ERRORS, DatabaseUnavailable, SpoolFull
+from ..spool import DB_ERRORS, DatabaseUnavailable
 from ..stats import REPORT_KINDS
 
 log = logging.getLogger(__name__)
 
 KEY_PATTERN = r"^[A-Za-z0-9._:\-]+$"
 LABEL_NAME = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
+SENSITIVE_PATH = re.compile(r"^(?=.{1,255}$)[^.\s]+(\.[^.\s]+)*$")
 
 
 def _csv_values(items: list[str] | None) -> list[str]:
@@ -115,6 +116,19 @@ class PutBody(BaseModel):
     secret: str | None = None
     user_id: str | None = Field(default=None, min_length=1, max_length=255)
     terminal: bool = False
+    # Caminhos do payload (ex.: "verify_code", "data.cpf") guardados cifrados e mascarados nas
+    # leituras; o destino recebe o valor real (D-36). Omitido: mantém os da chave.
+    sensitive_paths: list[str] | None = None
+
+    @field_validator("sensitive_paths")
+    @classmethod
+    def _sensitive(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return value
+        for path in value:
+            if not SENSITIVE_PATH.match(path):
+                raise ValueError(f"caminho sensível inválido: {path!r} (use nomes separados por .)")
+        return sorted(set(value))
 
     @field_validator("labels")
     @classmethod
@@ -134,6 +148,16 @@ class PutBody(BaseModel):
         if value is not None and not is_valid_secret(value):
             raise ValueError("secret deve ter o formato whsec_<base64 de 24 a 64 bytes>")
         return value
+
+
+class BatchItem(PutBody):
+    key: str = Field(min_length=1, pattern=KEY_PATTERN)
+
+
+class BatchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Validados item a item: um item inválido não derruba o lote (resultado 422 só nele).
+    items: list[Any] = Field(min_length=1)
 
 
 class PutResponse(BaseModel):
@@ -229,6 +253,13 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     tokens = [t.encode() for t in settings.api_tokens]
     readonly_tokens = [t.encode() for t in settings.api_readonly_tokens]
     state: dict[str, Any] = {"worker": None, "loop": None}
+    ingestor = Ingestor(
+        repo,
+        services.spool,
+        services.metrics,
+        max_batch=settings.ingest_batch_max,
+        writers=settings.ingest_writers or (1 if services.db.is_sqlite else 4),
+    )
 
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -257,6 +288,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             if task is not None:
                 state["worker"].stop()
                 await task
+            await ingestor.aclose()
             if consolidator is not None:
                 consolidator.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -360,11 +392,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             return "read"
         raise HTTPException(401, "token inválido", headers={"WWW-Authenticate": "Bearer"})
 
-    def require_token(authorization: Annotated[str | None, Header()] = None) -> str:
+    async def require_token(authorization: Annotated[str | None, Header()] = None) -> str:
         """Leitura: aceita token completo ou só de leitura."""
         return token_role(authorization)
 
-    def require_admin(authorization: Annotated[str | None, Header()] = None) -> None:
+    async def require_admin(authorization: Annotated[str | None, Header()] = None) -> None:
         """Escrita, ações, exportação e secrets: só token completo (D-28)."""
         if token_role(authorization) != "admin":
             raise HTTPException(403, "token só de leitura não pode fazer esta operação")
@@ -372,10 +404,13 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     auth = [Depends(require_token)]
     admin = [Depends(require_admin)]
 
-    def actor(authorization: Annotated[str | None, Header()] = None) -> str:
+    def actor_of(authorization: str | None) -> str:
         """Quem fez a ação: impressão digital do token (nunca o token)."""
         given = (authorization or "")[7:].strip().encode()
         return "token:" + hashlib.sha256(given).hexdigest()[:10]
+
+    async def actor(authorization: Annotated[str | None, Header()] = None) -> str:
+        return actor_of(authorization)
 
     Actor = Annotated[str, Depends(actor)]
     KeyParam = Annotated[
@@ -402,21 +437,22 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             raise ServiceError("host de destino não permitido", host=host)
 
     # ------------------------------------------------------------ webhooks
-    @app.put(
-        "/v1/webhooks/{key}", dependencies=admin, response_model=PutResponse, tags=["webhooks"]
-    )
-    def put_webhook(key: KeyParam, body: PutBody, response: Response) -> PutResponse:
+    def check_put(body: PutBody) -> None:
+        """Regras que dependem da configuração (400); o formato já foi validado (422)."""
         check_url(body.url)
         if len(encode_payload(body.payload).encode()) > settings.max_payload_bytes:
             raise ServiceError("payload maior que o limite configurado")
         if body.labels and len(body.labels) > settings.max_labels:
             raise ServiceError(f"no máximo {settings.max_labels} labels")
+        if body.sensitive_paths and len(body.sensitive_paths) > settings.max_sensitive_paths:
+            raise ServiceError(f"no máximo {settings.max_sensitive_paths} sensitive_paths")
         if body.delivery is not None:
             errors = validate_overrides(body.delivery, settings)
             if errors:
                 raise ServiceError("; ".join(errors))
-        received_at = repo.clock.now_ms()
-        req = PutRequest(
+
+    def to_request(key: str, body: PutBody) -> PutRequest:
+        return PutRequest(
             key=key,
             url=body.url,
             payload=body.payload,
@@ -427,63 +463,141 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             secret=body.secret,
             user_id=body.user_id,
             terminal=body.terminal,
-        )
-        spool = services.spool
-        if spool is not None and spool.pending:
-            # Há pedidos deste processo no spool: este vai atrás deles, preservando a ordem.
-            return spool_put(req, received_at, response)
-        try:
-            result = repo.put(req)
-        except ServiceError as exc:
-            services.metrics.puts.labels(result=exc.code).inc()
-            raise
-        except DB_ERRORS as exc:
-            services.metrics.db_errors.labels(operation="put").inc()
-            if spool is None:
-                raise
-            log.warning("PUT %s: banco indisponível (%s); gravando no spool", key, exc)
-            return spool_put(req, received_at, response)
-        if result.ignored:
-            kind = f"ignored_{result.reason}"
-        elif result.created:
-            kind = "created"
-        else:
-            kind = "changed" if result.changed else "unchanged"
-        services.metrics.puts.labels(result=kind).inc()
-        if result.changed:
-            notify_worker()
-        response.status_code = 201 if result.created else 200
-        return PutResponse(
-            key=result.key,
-            revision=result.revision,
-            status=result.status,
-            changed=result.changed,
-            source_version=result.source_version,
-            message_id=result.message_id,
-            ignored=result.ignored,
-            reason=result.reason,
-            ignored_id=result.ignored_id,
+            sensitive_paths=body.sensitive_paths,
         )
 
-    def spool_put(req: PutRequest, received_at: int, response: Response) -> PutResponse:
-        assert services.spool is not None
-        try:
-            services.spool.append(req, received_at)
-        except (SpoolFull, OSError, sqlite3.Error) as exc:
-            services.metrics.puts.labels(result="unavailable").inc()
-            log.error("spool indisponível: %s", exc)
-            raise Unavailable("banco principal e spool local indisponíveis") from exc
-        services.metrics.puts.labels(result="spooled").inc()
-        response.status_code = 202
-        return PutResponse(
-            key=req.key,
-            revision=None,
-            status="queued",
-            changed=None,
-            source_version=req.source_version,
-            message_id=None,
-            spooled=True,
+    def count_outcome(outcome: Outcome) -> None:
+        if isinstance(outcome, PutResult):
+            if outcome.ignored:
+                kind = f"ignored_{outcome.reason}"
+            elif outcome.created:
+                kind = "created"
+            else:
+                kind = "changed" if outcome.changed else "unchanged"
+        elif isinstance(outcome, Spooled):
+            kind = "spooled"
+        elif isinstance(outcome, ServiceError):
+            kind = outcome.code
+        else:
+            kind = "error"
+        services.metrics.puts.labels(result=kind).inc()
+
+    def put_response(outcome: PutResult | Spooled) -> tuple[int, PutResponse]:
+        if isinstance(outcome, Spooled):
+            return 202, PutResponse(
+                key=outcome.key,
+                revision=None,
+                status="queued",
+                changed=None,
+                source_version=outcome.source_version,
+                message_id=None,
+                spooled=True,
+            )
+        return 201 if outcome.created else 200, PutResponse(
+            key=outcome.key,
+            revision=outcome.revision,
+            status=outcome.status,
+            changed=outcome.changed,
+            source_version=outcome.source_version,
+            message_id=outcome.message_id,
+            ignored=outcome.ignored,
+            reason=outcome.reason,
+            ignored_id=outcome.ignored_id,
         )
+
+    async def ingest(items: list[tuple[PutRequest, int]]) -> list[Outcome]:
+        outcomes = await ingestor.submit(items)
+        for outcome in outcomes:
+            count_outcome(outcome)
+        if any(isinstance(o, PutResult) and o.changed for o in outcomes):
+            notify_worker()
+        return outcomes
+
+    @app.put(
+        "/v1/webhooks/{key}", dependencies=admin, response_model=PutResponse, tags=["webhooks"]
+    )
+    async def put_webhook(key: KeyParam, body: PutBody, response: Response) -> PutResponse:
+        check_put(body)
+        received_at = repo.clock.now_ms()
+        (outcome,) = await ingest([(to_request(key, body), received_at)])
+        if isinstance(outcome, Exception):
+            raise outcome  # 409/400/503 pelos handlers de ServiceError e do banco
+        response.status_code, data = put_response(outcome)
+        return data
+
+    @app.post("/v1/webhooks:batch", dependencies=admin, tags=["webhooks"])
+    async def put_webhooks_batch(body: BatchBody) -> dict[str, Any]:
+        """Vários PUTs numa chamada, com resultado por item (D-37).
+
+        Cada item tem as mesmas regras do PUT unitário e o campo ``key``. A chamada responde
+        ``200`` com ``results`` na ordem dos itens (``status_code`` de cada um: 201, 200, 202,
+        409, 400, 422, 503); não é uma transação única. Itens da mesma chave são aplicados na
+        ordem em que aparecem.
+        """
+        if len(body.items) > settings.max_batch_items:
+            raise ServiceError(f"no máximo {settings.max_batch_items} itens por chamada")
+        received_at = repo.clock.now_ms()
+        results: list[dict[str, Any] | None] = [None] * len(body.items)
+        valid: list[tuple[int, PutRequest]] = []
+        for index, raw in enumerate(body.items):
+            key = raw.get("key") if isinstance(raw, dict) else None
+            try:
+                item = BatchItem.model_validate(raw)
+                if len(item.key) > settings.max_key_length:
+                    raise ServiceError(f"key maior que {settings.max_key_length} caracteres")
+                check_put(item)
+            except ValidationError as exc:
+                results[index] = {
+                    "index": index,
+                    "key": key if isinstance(key, str) else None,
+                    "status_code": 422,
+                    "error": "validation_error",
+                    # Sem os valores recebidos: o payload pode ter dados sensíveis.
+                    "detail": exc.errors(
+                        include_url=False, include_input=False, include_context=False
+                    ),
+                }
+                continue
+            except ServiceError as exc:
+                results[index] = {
+                    "index": index,
+                    "key": key,
+                    "status_code": exc.status_code,
+                    "error": exc.code,
+                    "message": exc.message,
+                    **exc.details,
+                }
+                continue
+            valid.append((index, to_request(item.key, item)))
+        outcomes = await ingest([(req, received_at) for _, req in valid])
+        for (index, req), outcome in zip(valid, outcomes, strict=True):
+            if isinstance(outcome, ServiceError):
+                results[index] = {
+                    "index": index,
+                    "key": req.key,
+                    "status_code": outcome.status_code,
+                    "error": outcome.code,
+                    "message": outcome.message,
+                    **outcome.details,
+                }
+            elif isinstance(outcome, Exception):
+                db_error = isinstance(outcome, (SQLAlchemyError, DatabaseUnavailable))
+                if not db_error:
+                    log.error("lote: item %s falhou", req.key, exc_info=outcome)
+                results[index] = {
+                    "index": index,
+                    "key": req.key,
+                    "status_code": 503 if db_error else 500,
+                    "error": "database_unavailable" if db_error else "internal_error",
+                }
+            else:
+                code, data = put_response(outcome)
+                results[index] = {"index": index, "status_code": code, **data.model_dump()}
+        counts: dict[str, int] = {}
+        for r in results:
+            assert r is not None
+            counts[str(r["status_code"])] = counts.get(str(r["status_code"]), 0) + 1
+        return {"total": len(results), "counts": counts, "results": results}
 
     @app.get("/v1/webhooks/{key}", dependencies=auth, tags=["webhooks"])
     def get_webhook(
@@ -865,7 +979,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     def whoami(authorization: Annotated[str | None, Header()] = None) -> dict[str, Any]:
         """Papel do token (``admin`` ou ``read``) e como ele aparece na auditoria."""
         role = token_role(authorization)
-        return {"role": role, "actor": actor(authorization), "can_write": role == "admin"}
+        return {"role": role, "actor": actor_of(authorization), "can_write": role == "admin"}
 
     @app.get("/v1/webhooks/{key}/secret", dependencies=admin, tags=["secrets"])
     def get_secret(key: KeyParam, response: Response) -> dict[str, Any]:

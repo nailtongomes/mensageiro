@@ -193,7 +193,7 @@ class Maintenance:
                     conn.execute(
                         update(webhooks)
                         .where(webhooks.c.id.in_(ids), webhooks.c.status.in_(TERMINAL))
-                        .values(payload=None, compacted=1, last_error=None)
+                        .values(payload=None, sensitive_enc=None, compacted=1, last_error=None)
                     )
                     conn.execute(delete(attempts).where(attempts.c.webhook_id.in_(ids)))
                     conn.execute(delete(labels).where(labels.c.webhook_id.in_(ids)))

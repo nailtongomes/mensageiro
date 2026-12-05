@@ -36,6 +36,7 @@ Perfis: `smoke` (rápido, usado no CI e por PR) e `full` (10× maior, usado aqui
 | `outage_and_recovery` | Destino fora do ar, depois volta; `POST /v1/bulk/retry` | Tempo para drenar após a volta |
 | `prune_during_load` | Ingestão com retenção de segundos e manutenção a cada 1 s | Vazão durante a limpeza, linhas restantes, tamanho do banco |
 | `restart_during_processing` | `kill -9` no serviço com entregas em trânsito | Tempo até drenar tudo, entregas repetidas (mesmo `webhook-id`) |
+| `burst_flaskhub` | Caso FlaskHub: 1.000 PUTs de uma vez (256 conexões) em chaves novas, depois a mesma rajada com versão nova (pausar por tribunal), e 5 chamadas de lote com 500 itens | Latência do PUT em rajada (p99), duração do lote, nenhum pedido recusado |
 | `database_locked_during_ingest` | O banco principal fica **travado** por outra conexão (SQLite `BEGIN EXCLUSIVE`, PostgreSQL `LOCK TABLE`) no meio da ingestão | Nenhum pedido recusado, latência máxima do PUT, tempo para consolidar o spool e entregar tudo |
 
 ### Separando os limites do serviço dos limites do destino e da rede
@@ -110,6 +111,51 @@ processos de API e 2 workers separados, contra o mesmo PostgreSQL.
 | Reinício (kill -9): em trânsito no kill | 64 | 95 | 128 |
 | Reinício: tempo até drenar tudo (s) | 27.4 | 29.4 | 16.0 |
 | Reinício: mensagens entregues em duplicidade | 31 | 32 | 64 |
+
+## Rajadas
+
+Medido em 2026-12-05 nesta máquina (4 vCPU compartilhada), serviço em `serve`, worker entregando
+ao mesmo tempo para um destino de ~1 ms, corpo no formato do FlaskHub (~600 bytes, com
+`sensitive_paths`). "Antes" é a `main` com a rota de PUT síncrona (pool de 8 threads); "depois" é
+a rota `async` com commit em grupo ([D-35](decisoes.md)). Script de medição: cliente HTTP mínimo
+de `bench/rawhttp.py`, cada conexão mandando em sequência.
+
+**SQLite**
+
+| Carga | antes p50 | antes p99 | depois p50 | depois p99 |
+|---|---:|---:|---:|---:|
+| 300 PUTs, 1 por vez | 8,6 ms | 48 ms | 8,0 ms | 34 ms |
+| 2.000 PUTs, 8 conexões | 40 ms | 73 ms | 39 ms | 87 ms |
+| 500 PUTs de uma vez, 64 conexões | 296 ms | 411 ms | 92 ms | 158 ms |
+| 1.000 PUTs de uma vez, 256 conexões | 1.171 ms | 1.584 ms | 253 ms | 446 ms |
+| 1.000 PUTs sobrescrevendo, 256 conexões | 1.231 ms | 1.552 ms | 281 ms | 380 ms |
+| lote de 500 itens (1 chamada) | — | — | 291 ms | 365 ms |
+
+**PostgreSQL** (mesma máquina, 4 escritores)
+
+| Carga | antes p50 | antes p99 | depois p50 | depois p99 |
+|---|---:|---:|---:|---:|
+| 300 PUTs, 1 por vez | 14,8 ms | 41 ms | 14,1 ms | 35 ms |
+| 2.000 PUTs, 8 conexões | 69 ms | 135 ms | 69 ms | 148 ms |
+| 500 PUTs de uma vez, 64 conexões | 372 ms | 984 ms | 343 ms | 620 ms |
+| 1.000 PUTs de uma vez, 256 conexões | 1.559 ms | 3.190 ms | 1.428 ms | 1.766 ms |
+| 1.000 PUTs sobrescrevendo, 256 conexões | 1.961 ms | 2.845 ms | 2.018 ms | 3.229 ms |
+| lote de 500 itens (1 chamada) | — | — | 3.140 ms | 3.569 ms |
+
+Leitura:
+
+- **SQLite: rajadas 3 a 4 vezes mais rápidas.** Antes, cada PUT era uma transação e as threads
+  faziam fila pelo lock de escrita. Agora a rajada vira poucas transações.
+- **Carga contínua com poucos clientes: igual.** Ali o limite é o worker, que entrega no mesmo
+  processo (GIL). Sem o worker (modo `api`), o mesmo teste dá p50 de 2,3 ms (1 por vez) e 9 ms
+  (8 conexões). Separar API e worker em processos com SQLite **piora** o p99 (disputa do lock do
+  arquivo entre processos): 500 de uma vez com p99 de 803 ms. Com SQLite, fique em `serve`.
+- **PostgreSQL em `serve`: ganho pequeno.** O custo ali é CPU de driver no mesmo processo; a
+  diferença na sobrescrita está dentro do ruído desta máquina. Para volume alto, `split`.
+- Para o FlaskHub (1 a 3 PUTs/s em média, rajadas de centenas ao pausar um tribunal), a rota de
+  lote com SQLite resolve uma transição em massa em ~0,3 s por 500 pedidos.
+
+O cenário `burst_flaskhub` do benchmark mede isso em todo PR (base × PR, D-24).
 
 ## Limites publicados
 

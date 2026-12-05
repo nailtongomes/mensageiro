@@ -38,7 +38,7 @@ Uma chamada HTTP iniciada não pode ser desfeita, e uma queda do worker pode rep
 com o mesmo `webhook-id`. O receptor deduplica por `webhook-id` e ignora `source_version` menor.
 
 **D-07. Sucesso só com os códigos configurados (padrão: só `200`). Redirecionamento não é
-seguido.**
+seguido.** *Causa explícita no erro da tentativa: D-40.*
 
 **D-08. Depois da confirmação do destino, a responsabilidade acabou.**
 Entrega confirmada não é reenviada automaticamente. Reenviar é sempre explícito (`/replay`,
@@ -56,6 +56,7 @@ a mesma chave são **ignorados**, mesmo com `source_version` maior ou menor. Mot
 pode reenviar um estado antigo que falhou do lado dela (ex.: "falha no pagamento" depois de
 "pago"), e isso não tem mais valor. Repetir o próprio estado terminal é repetição sem efeito;
 repetir o mesmo conteúdo com `terminal: true` marca a chave como terminal sem nova revisão.
+*Complementada por D-39 (complemento do mesmo estado final).*
 
 **D-11. Ignorar nunca é silencioso.**
 A resposta é `200` com `status: "ignored"`, `ignored: true`, `reason` e `ignored_id` (a origem
@@ -128,7 +129,7 @@ A mesma suíte de testes roda nos dois bancos. SQLite: uma instância, volume lo
 
 **D-24. Cada PR mede desempenho (base × PR no mesmo runner) e segurança**, e falha em regressão
 grosseira (>50%), invariante quebrada ou achado de segurança novo. A `main` guarda o histórico no
-branch `metrics`.
+branch `metrics`. A parte de desempenho foi substituída por D-43.
 
 **D-25. Prints do painel são gerados por automação**, nunca à mão: `scripts/screenshots.py`
 com dados de `scripts/demo_seed.py`; publicados no GitHub Pages a cada merge e anexados como
@@ -175,3 +176,81 @@ que começam com `= + - @` (injeção de fórmula). Até 5.000 linhas por págin
 `tz_offset_minutes`, padrão -180). O texto não inclui payload, secret, URL nem detalhes internos
 (motivo técnico do ignorado vira frase), e lista até 20 itens. Quem envia é o processo externo
 (D-21).
+
+## Caso de uso FlaskHub: ingestão, lote e dados sensíveis (issue #10)
+
+**D-34. Um banco só.** Não haverá SQLite auxiliar por cliente: a segregação é lógica (`user_id`
+indexado, filtros, tokens). A avaliação fica em
+[`proposta-sqlite-por-cliente.md`](proposta-sqlite-por-cliente.md), marcada como descartada.
+Exportação, exclusão e saúde por cliente, se vierem, são consultas no banco único.
+
+**D-35. PUT em rota `async`, com commit em grupo.** `PUT /v1/webhooks/{key}` e o lote validam no
+laço de eventos e entregam o trabalho de banco a um escritor dedicado (thread própria, fora do
+pool das rotas de leitura). O escritor aplica numa transação tudo o que chegou enquanto a anterior
+gravava (`INGEST_BATCH_MAX`, padrão 128). Sem disputa o lote tem um item, sem espera artificial;
+em rajada, N PUTs viram poucas transações em vez de N threads disputando o lock de escrita. A
+semântica por item não muda (409/400 só no item; banco fora: o lote vai para o spool, em ordem e
+num `fsync`). Escritores por processo: 1 no SQLite, 4 no PostgreSQL (`INGEST_WRITERS`), com as
+chaves de cada lote ordenadas para não haver deadlock. Medido (SQLite, `serve`, 4 vCPU): rajada
+de 1.000 PUTs com 256 conexões passou de p99 1,58 s para 0,45 s; ingestão contínua com 8 a 32
+clientes ficou igual (o limite ali é o worker no mesmo processo). As rotas de leitura continuam
+síncronas no pool de threads: fazem consultas bloqueantes e não estão no caminho do PUT. A
+autenticação virou `async` (sem ida ao pool só para comparar tokens). No SQLite, o lock de escrita do processo é
+justo (FIFO): sem isso, o escritor emendando lotes passava na frente do worker durante uma rajada
+e as entregas atrasavam (o gate de desempenho do PR pegou: do PUT à entrega p95 de 91 ms para
+1,4 s).
+
+**D-36. Campos protegidos do payload (`sensitive_paths`).** O PUT pode marcar caminhos do payload
+(`"verify_code"`, `"data.signer_adv_cpf"`). O banco guarda o payload com esses valores trocados
+por `***` e os valores reais cifrados à parte (mesmas chaves dos secrets, recifrados por
+`reencrypt-secrets`); o spool local também. Detalhe, listas, CSV, painel, ignorados e relatório
+mostram só a máscara, para qualquer token; a entrega e a exportação (D-17) remontam o payload
+original, byte a byte. Omitido no PUT: a chave mantém os caminhos que já tinha; lista vazia
+desliga. Mudar só a lista não cria revisão nem reenvia. O `content_hash` deixou de sair na API
+(com o resto do payload à vista, permitiria adivinhar um CPF por força bruta). Complementa D-28.
+
+**D-37. Ingestão em lote: `POST /v1/webhooks:batch`.** Até `MAX_BATCH_ITEMS` (1.000) itens, cada
+um com `key` e as mesmas regras do PUT unitário. Responde `200` com um resultado por item, na
+ordem (`status_code` 201, 200, 202, 409, 400, 422 ou 503), e contagem por código; não é uma
+transação única. Itens da mesma chave são aplicados na ordem em que aparecem. Um item inválido
+não derruba os outros, e o erro de validação não ecoa o corpo recebido. Para transições em massa
+da origem (pausar por tribunal, cancelar, restaurar): uma chamada em vez de N PUTs.
+
+**D-38. `User-Agent` exato quando configurado com versão.** `MENSAGEIRO_USER_AGENT` sem `/` vira
+`<nome>/<versão do mensageiro>`; com `/` (ex.: `Worker-Pet-N3/v1.0`) vai exatamente como
+configurado, para receptores que filtram pelo valor antigo.
+
+**D-39. Complemento do estado terminal.** Uma chave terminal aceita uma nova revisão quando o PUT
+é do **mesmo estado final**: `terminal: true`, mesmo `event` e `source_version` maior que a atual
+(ex.: `entregue` e, minutos depois, `entregue` com o recibo em PDF). Qualquer outro PUT com
+conteúdo diferente continua ignorado (D-10). Substitui a parte de D-10 que ignorava "mesmo com
+`source_version` maior" nesse caso específico.
+
+**D-40. Redirecionamento continua não seguido (D-07), com a causa explícita.** O erro da tentativa
+passa a ser `HTTP 301: redirecionamento não seguido (D-07) para <Location>`. Seguir redirecionamento
+mandaria o payload (e o `verify_code`) para um destino que ninguém cadastrou. A origem deve
+validar e normalizar a URL (ex.: `http://` → `https://`) ao cadastrar o pedido.
+
+**D-41. Secret por cliente fica com a origem.** Para migrar os clientes do `verify_code` no corpo
+para a assinatura Standard Webhooks, a origem guarda um `whsec_` por cliente e o envia em todo
+PUT (`secret`); o serviço não ganha uma tabela de secrets por `user_id` agora. Enquanto a migração
+não acontece, `verify_code` segue no payload como campo protegido (D-36).
+
+**D-42. Vagas de envio valem para o HTTP, não para a gravação do resultado.** `CONCURRENCY` e
+`PER_HOST_CONCURRENCY` contam envios HTTP em andamento. A entrega solta as duas vagas assim que a
+resposta chega; a gravação do resultado segue em lote pela escritora do worker. Com a ingestão em
+grupo (D-35) disputando o lock de escrita do SQLite, a gravação pode esperar dezenas de
+milissegundos; antes, essa espera segurava as vagas e, sob carga contínua, o worker reservava
+menos do que conseguia enviar e a fila de entrega crescia (medido no gate de desempenho: atraso
+p95 do PUT à entrega de 135 ms para 1 s). Entregas que só aguardam gravação ficam limitadas a
+`2 × CONCURRENCY` em memória. O resultado continua gravado antes de a tarefa terminar e a reserva
+segue valendo até lá (at-least-once não muda).
+
+**D-43. Desempenho tem piso, não gate de regressão.** O desempenho aceitável, em SQLite com
+recursos limitados, é **90 webhooks/s** (meta) e no mínimo **10/s (600 por minuto)**. Cada PR
+continua medindo base × PR e a `main` continua registrando o histórico (D-24), mas a variação em
+relação à base é só acompanhamento: o PR falha apenas com entregas/s ou PUT/s abaixo do mínimo,
+com invariante quebrada (pedido recusado, duplicidade, cenário com erro) ou com problema de
+segurança novo. Abaixo da meta, aviso. Motivo: o gate relativo (>50%) travava PRs por latência
+de fila sob saturação artificial, num runner com muito ruído, enquanto a vazão real ficava várias
+vezes acima do necessário (FlaskHub: 1 a 3 req/s). Substitui a parte de desempenho de D-24.

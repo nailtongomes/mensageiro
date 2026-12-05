@@ -44,8 +44,8 @@ def consolidate(services):  # type: ignore[no-untyped-def]
 
 
 def test_put_is_spooled_when_database_fails_and_consolidated_later(client, services, monkeypatch):
-    real_put = services.repo.put
-    monkeypatch.setattr(services.repo, "put", db_down)
+    real_put = services.repo.put_many
+    monkeypatch.setattr(services.repo, "put_many", db_down)
     r = client.put("/v1/webhooks/order:1", json=body("pendente", labels={"user_id": "7"}))
     assert r.status_code == 202
     assert r.json() == {
@@ -63,7 +63,7 @@ def test_put_is_spooled_when_database_fails_and_consolidated_later(client, servi
     assert client.get("/v1/webhooks/order:1").status_code == 404
     assert client.get("/v1/spool").json()["pending"] == 1
 
-    monkeypatch.setattr(services.repo, "put", real_put)
+    monkeypatch.setattr(services.repo, "put_many", real_put)
     report = consolidate(services)
     assert (report.applied, report.rejected) == (1, 0)
     got = client.get("/v1/webhooks/order:1").json()
@@ -75,11 +75,11 @@ def test_put_is_spooled_when_database_fails_and_consolidated_later(client, servi
 
 
 def test_requests_after_a_spooled_one_keep_arrival_order(client, services, monkeypatch):
-    real_put = services.repo.put
-    monkeypatch.setattr(services.repo, "put", db_down)
+    real_put = services.repo.put_many
+    monkeypatch.setattr(services.repo, "put_many", db_down)
     assert client.put("/v1/webhooks/order:1", json=body("pendente")).status_code == 202
     # O banco voltou, mas ainda há entrada no spool: o pedido seguinte vai atrás dela.
-    monkeypatch.setattr(services.repo, "put", real_put)
+    monkeypatch.setattr(services.repo, "put_many", real_put)
     r = client.put("/v1/webhooks/order:1", json=body("executando"))
     assert r.status_code == 202 and r.json()["spooled"]
     report = consolidate(services)
@@ -160,7 +160,7 @@ def test_live_process_spool_is_not_touched(services, clock):
 
 def test_client_secret_is_encrypted_in_spool(client, services, monkeypatch):
     secret = "whsec_" + "A" * 43 + "="
-    monkeypatch.setattr(services.repo, "put", db_down)
+    monkeypatch.setattr(services.repo, "put_many", db_down)
     r = client.put("/v1/webhooks/order:1", json=body("pendente", secret=secret))
     assert r.status_code == 202
     raw = b"".join(p.read_bytes() for p in services.spool.dir.glob("spool-*.db*"))
@@ -171,7 +171,7 @@ def test_client_secret_is_encrypted_in_spool(client, services, monkeypatch):
 
 
 def test_full_spool_returns_503(client, services, monkeypatch):
-    monkeypatch.setattr(services.repo, "put", db_down)
+    monkeypatch.setattr(services.repo, "put_many", db_down)
     services.spool.max_bytes = 10
     r = client.put("/v1/webhooks/order:1", json=body("pendente"))
     assert r.status_code == 503
@@ -179,7 +179,7 @@ def test_full_spool_returns_503(client, services, monkeypatch):
 
 
 def test_validation_errors_are_never_spooled(client, services, monkeypatch):
-    monkeypatch.setattr(services.repo, "put", db_down)
+    monkeypatch.setattr(services.repo, "put_many", db_down)
     r = client.put("/v1/webhooks/order:1", json={"url": "ftp://x", "payload": {}})
     assert r.status_code in (400, 422)
     assert services.spool.pending == 0
@@ -187,7 +187,7 @@ def test_validation_errors_are_never_spooled(client, services, monkeypatch):
 
 def test_database_down_ready_is_degraded_and_alerts_explain(client, services, monkeypatch):
     monkeypatch.setattr(services.db, "ping", db_down)
-    monkeypatch.setattr(services.repo, "put", db_down)
+    monkeypatch.setattr(services.repo, "put_many", db_down)
     r = client.get("/ready")
     assert r.status_code == 200 and r.json()["status"] == "degraded"
     monkeypatch.setattr(services.alerts, "evaluate", db_down)

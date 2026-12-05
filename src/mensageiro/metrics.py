@@ -6,7 +6,7 @@ import time
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
-from prometheus_client import CollectorRegistry, Counter, Histogram
+from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 from prometheus_client.core import GaugeMetricFamily, Metric
 from prometheus_client.registry import Collector
 
@@ -35,6 +35,17 @@ class Metrics:
             "mensageiro_delivery_duration_seconds",
             "Duração das chamadas HTTP de entrega",
             buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60),
+            registry=self.registry,
+        )
+        self.ingest_batch = Histogram(
+            "mensageiro_ingest_batch_size",
+            "PUTs gravados por transação no commit em grupo da ingestão",
+            buckets=(1, 2, 4, 8, 16, 32, 64, 128, 256, 512),
+            registry=self.registry,
+        )
+        self.ingest_queue = Gauge(
+            "mensageiro_ingest_queue",
+            "PUTs esperando o escritor da ingestão neste processo",
             registry=self.registry,
         )
         self.http_requests = Counter(

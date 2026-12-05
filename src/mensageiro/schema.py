@@ -38,6 +38,9 @@ webhooks = Table(
     Column("url", Text, nullable=False),
     Column("url_host", String(255), nullable=False),
     Column("payload", Text, nullable=True),  # NULL depois da compactação
+    # Campos protegidos (D-36): valores reais cifrados e a lista de caminhos (JSON).
+    Column("sensitive_enc", Text, nullable=True),
+    Column("sensitive_paths", Text, nullable=True),
     Column("event", String(255), nullable=True),
     Column("policy", Text, nullable=True),  # JSON com sobrescritas da política de entrega
     Column("message_id", String(64), nullable=False),
@@ -133,6 +136,8 @@ ignored = Table(
     Column("url", Text, nullable=False),
     Column("url_host", String(255), nullable=False),
     Column("payload", Text, nullable=False),
+    Column("sensitive_enc", Text, nullable=True),
+    Column("sensitive_paths", Text, nullable=True),
     Column("source_version", BigInteger, nullable=True),
     Column("terminal", Integer, nullable=False, default=0),
     Column("event", String(255), nullable=True),
