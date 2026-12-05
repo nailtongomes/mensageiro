@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Entregas de webhooks</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --text: #1d2330; --muted: #667085; --line: #e4e7ec;
+    --ok: #12805c; --warn: #b54708; --crit: #c01048; --accent: #2e5aac; --chip: #eef2f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not(.light) {
+      --bg: #0f1218; --panel: #171b23; --text: #e6e9ef; --muted: #98a2b3; --line: #2a303b;
+      --ok: #3ccb8f; --warn: #f5a524; --crit: #f0507a; --accent: #7aa2f7; --chip: #222835;
+    }
+  }
+  :root.dark {
+    --bg: #0f1218; --panel: #171b23; --text: #e6e9ef; --muted: #98a2b3; --line: #2a303b;
+    --ok: #3ccb8f; --warn: #f5a524; --crit: #f0507a; --accent: #7aa2f7; --chip: #222835;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+           border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 650; }
+  header .grow { flex: 1; }
+  main { padding: 12px 16px 24px; max-width: 1200px; margin: 0 auto; display: grid; gap: 12px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
+               margin: 0 0 8px; font-weight: 600; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px;
+          font-weight: 600; font-size: 12px; background: var(--chip); }
+  .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .ok { color: var(--ok); } .warning { color: var(--warn); } .critical { color: var(--crit); }
+  .muted { color: var(--muted); }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+  .kpi { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  .kpi .label { color: var(--muted); font-size: 12px; }
+  .kpi .value { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  .kpi.warn .value { color: var(--warn); } .kpi.crit .value { color: var(--crit); }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
+  td.num, th.num { text-align: right; }
+  .err { color: var(--crit); max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sit { white-space: nowrap; }
+  .empty { color: var(--muted); padding: 6px 0; }
+  .key { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  #fail { max-width: 520px; margin: 60px auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Entregas de webhooks</h1>
+  <span id="who" class="muted"></span>
+  <span id="overall" class="pill ok">carregando</span>
+  <span class="grow"></span>
+  <span id="updated" class="muted"></span>
+</header>
+<main id="view" hidden>
+  <section>
+    <h2>Últimas 24 horas</h2>
+    <div class="kpis" id="kpis"></div>
+  </section>
+  <section id="attention-box">
+    <h2>Precisam de atenção</h2>
+    <div class="scroll"><table id="attention"></table></div>
+  </section>
+  <section>
+    <h2>Mais recentes</h2>
+    <div class="scroll"><table id="recent"></table></div>
+  </section>
+  <p class="muted">Somente leitura. Mostra a situação de cada pedido no serviço de entrega, sem o
+    conteúdo enviado. Atualiza sozinho.</p>
+</main>
+<section id="fail" hidden>
+  <h2>Painel indisponível</h2>
+  <p id="fail-msg"></p>
+</section>
+<script>
+"use strict";
+const SIT = { pending: "aguardando", retrying: "em retentativa", delivered: "entregue",
+  "expired:ttl": "expirado (prazo)", "expired:max_attempts": "expirado (tentativas)",
+  cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
+const SIT_CLASS = { retrying: "warning", delivered: "ok", "expired:ttl": "critical",
+  "expired:max_attempts": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
+const $ = (id) => document.getElementById(id);
+// Opções na query da página: ?tema=escuro|claro&atualizar=60 (segundos, mínimo 10).
+const opts = new URLSearchParams(location.search);
+if (opts.get("tema") === "escuro") document.documentElement.classList.add("dark");
+if (opts.get("tema") === "claro") document.documentElement.classList.add("light");
+const every = Math.max(10, parseInt(opts.get("atualizar") || "30", 10) || 30) * 1000;
+const dataUrl = location.pathname.replace(/\/+$/, "") + "/data";
+
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    el.setAttribute(k, v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined) continue;
+    el.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return el;
+}
+function age(seconds) {
+  if (seconds === null || seconds === undefined) return "—";
+  if (seconds < 90) return Math.round(seconds) + " s";
+  if (seconds < 5400) return Math.round(seconds / 60) + " min";
+  if (seconds < 172800) return (seconds / 3600).toFixed(1) + " h";
+  return Math.round(seconds / 86400) + " d";
+}
+function when(ms) {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  return d.toLocaleDateString(undefined, { day: "2-digit", month: "2-digit" }) + " " +
+    d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+}
+function pct(x) { return x === null || x === undefined ? "—" : (x * 100).toFixed(1) + "%"; }
+function kpi(label, value, cls, title) {
+  return h("div", { class: "kpi " + (cls || ""), title },
+    h("div", { class: "label" }, label), h("div", { class: "value" }, value));
+}
+function table(el, items, empty) {
+  el.replaceChildren();
+  if (!items.length) { el.append(h("tr", {}, h("td", { class: "empty" }, empty))); return; }
+  el.append(h("tr", {}, h("th", {}, "Pedido"), h("th", {}, "Situação"), h("th", {}, "Evento"),
+    h("th", { class: "num" }, "Tentativas"), h("th", {}, "Último retorno"), h("th", {}, "Destino"),
+    h("th", {}, "Atualizado")));
+  for (const x of items) {
+    const ret = x.last_error || (x.last_status_code ? "HTTP " + x.last_status_code : "—");
+    const next = x.next_attempt_at ? " · próxima " + when(x.next_attempt_at) : "";
+    el.append(h("tr", {},
+      h("td", { class: "key" }, x.key),
+      h("td", { class: "sit " + (SIT_CLASS[x.situation] || "") }, SIT[x.situation] || x.situation),
+      h("td", {}, x.event || "—"),
+      h("td", { class: "num" }, x.attempts),
+      h("td", { class: x.last_error ? "err" : "", title: x.last_error || "" }, ret + next),
+      h("td", {}, x.host),
+      h("td", {}, when(x.finished_at || x.last_attempt_at || x.revision_created_at))));
+  }
+}
+function render(d) {
+  const w = d.window, p = d.pending;
+  $("who").textContent = "cliente " + d.user_id;
+  const late = p.oldest_age_seconds !== null && p.oldest_age_seconds > 3600;
+  const bad = w.expired > 0 || (w.failure_rate !== null && w.failure_rate > 0.5 && w.attempts >= 10);
+  const overall = $("overall");
+  overall.className = "pill " + (bad ? "critical" : (p.retrying || late ? "warning" : "ok"));
+  overall.textContent = bad ? "com falhas" : (p.retrying || late ? "atenção" : "normal");
+  $("kpis").replaceChildren(
+    kpi("Entregues", w.delivered, ""),
+    kpi("Aguardando", p.total, late ? "warn" : "", "Pedidos ainda não entregues"),
+    kpi("Em retentativa", p.retrying, p.retrying ? "warn" : "", "Destino respondeu erro; nova tentativa agendada"),
+    kpi("Expirados", w.expired, w.expired ? "crit" : "", "Não entregues dentro do prazo"),
+    kpi("Falha nas tentativas", pct(w.failure_rate), w.failure_rate > 0.2 ? "warn" : ""),
+    kpi("Tempo até entregar (p95)", age(w.delivery_lag_seconds.p95), ""),
+    kpi("Pendente mais antigo", age(p.oldest_age_seconds), late ? "warn" : ""),
+  );
+  $("attention-box").hidden = !d.attention.length;
+  table($("attention"), d.attention, "Nada pendente com erro.");
+  table($("recent"), d.recent, "Nenhum pedido no período de retenção.");
+  $("updated").textContent = "atualizado " + new Date(d.generated_at).toLocaleTimeString();
+  $("view").hidden = false;
+  $("fail").hidden = true;
+}
+async function load() {
+  try {
+    const res = await fetch(dataUrl, { cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer" });
+    if (res.status === 404) {
+      $("fail-msg").textContent = "Este link foi substituído ou revogado. Peça o link novo a quem o enviou.";
+      $("fail").hidden = false; $("view").hidden = true; $("overall").hidden = true;
+      return false;
+    }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    render(await res.json());
+  } catch (e) {
+    $("updated").textContent = "falha ao atualizar (" + e.message + "), tentando de novo";
+  }
+  return true;
+}
+(async () => {
+  if (await load()) setInterval(() => { if (!document.hidden) load(); }, every);
+})();
+</script>
+</body>
+</html>

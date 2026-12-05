@@ -108,6 +108,16 @@ class Settings(BaseSettings):
     # Itens por chamada em POST /v1/webhooks:batch (o corpo também respeita MAX_BODY_BYTES).
     max_batch_items: int = Field(default=1_000, ge=1, le=10_000)
     log_level: str = "info"
+    # Endereço público do serviço (ex.: https://mensageiro.exemplo.com), usado para montar o link
+    # compartilhado. Vazio: usa o endereço da requisição.
+    public_url: str | None = None
+    # Quem pode incorporar o painel compartilhado em iframe (CSP frame-ancestors, D-44).
+    # Ex.: "https://painel.cliente.com https://*.cliente.com". "*" libera qualquer origem;
+    # "'none'" proíbe iframe.
+    share_frame_ancestors: str = "*"
+    # Destinos de teste test:// resolvidos pelo worker sem rede (D-45).
+    test_destinations: bool = True
+    test_user_id: str = "teste-mensageiro"
 
     # --- Retenção / prune ------------------------------------------------
     maintenance_interval: float = 30.0
@@ -160,6 +170,24 @@ class Settings(BaseSettings):
         if value not in {"json", "text", "slack"}:
             raise ValueError("alert_webhook_format deve ser json, text ou slack")
         return value
+
+    @field_validator("share_frame_ancestors")
+    @classmethod
+    def _ancestors(cls, value: str) -> str:
+        # Vai direto para o cabeçalho CSP: nada que feche a diretiva ou quebre a linha.
+        value = " ".join(value.split())
+        if not value or any(c in value for c in ';,"\\') or not value.isprintable():
+            raise ValueError("share_frame_ancestors: origens separadas por espaço, sem ';' nem ','")
+        return value
+
+    @field_validator("public_url")
+    @classmethod
+    def _public_url(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        if not value.startswith(("https://", "http://")):
+            raise ValueError("public_url deve começar com https:// ou http://")
+        return value.rstrip("/")
 
     @model_validator(mode="after")
     def _check(self) -> Settings:

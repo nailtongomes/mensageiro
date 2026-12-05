@@ -39,8 +39,11 @@ from ..repository import (
     ServiceError,
 )
 from ..services import Services
+from ..shares import Shares, install_access_log_filter
 from ..spool import DB_ERRORS, DatabaseUnavailable
 from ..stats import REPORT_KINDS
+from ..testrun import check_test_url, is_test_url, run_id, scenario_requests
+from ..testrun import summary as test_run_summary
 
 log = logging.getLogger(__name__)
 
@@ -423,6 +426,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             loop.call_soon_threadsafe(worker.notify)
 
     def check_url(url: str) -> None:
+        if settings.test_destinations and is_test_url(url):
+            problem = check_test_url(url)  # D-45: resolvido pelo worker, sem rede
+            if problem:
+                raise ServiceError(problem)
+            return
         parts = urlsplit(url)
         if parts.scheme.lower() not in settings.allowed_url_schemes:
             raise ServiceError(
@@ -1079,6 +1087,103 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         if not settings.metrics_public:
             token_role(authorization)
         return Response(generate_latest(services.metrics.registry), media_type=CONTENT_TYPE_LATEST)
+
+    # ------------------------------------------------------------ painel compartilhado (D-44)
+    shares = Shares(repo)
+    install_access_log_filter()
+    UserIdParam = Annotated[str, Path(min_length=1, max_length=255)]
+    share_html = (
+        resources.files("mensageiro").joinpath("dashboard/share.html").read_text(encoding="utf-8")
+    )
+    share_headers = {
+        "cache-control": "no-store",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff",
+        "x-robots-tag": "noindex, nofollow",
+    }
+
+    def share_url(request: Request, token: str) -> str:
+        base = settings.public_url or str(request.base_url).rstrip("/")
+        return f"{base}/share/{token}"
+
+    @app.post(
+        "/v1/shares/{user_id}",
+        dependencies=admin,
+        status_code=201,
+        tags=["painel compartilhado"],
+    )
+    def create_share(
+        user_id: UserIdParam, request: Request, response: Response, who: Actor
+    ) -> dict[str, Any]:
+        """Cria (ou substitui) o link do painel deste ``user_id``. O anterior para na hora."""
+        response.headers["cache-control"] = "no-store"
+        data = shares.create(user_id, who)
+        data["path"] = f"/share/{data['token']}"
+        data["url"] = share_url(request, data["token"])
+        return data
+
+    @app.get("/v1/shares", dependencies=auth, tags=["painel compartilhado"])
+    def list_shares() -> dict[str, Any]:
+        """Clientes com link ativo (sem o token, que só aparece ao criar)."""
+        return {"items": shares.list()}
+
+    @app.delete(
+        "/v1/shares/{user_id}",
+        dependencies=admin,
+        status_code=204,
+        tags=["painel compartilhado"],
+    )
+    def revoke_share(user_id: UserIdParam, who: Actor) -> Response:
+        shares.revoke(user_id, who)
+        return Response(status_code=204)
+
+    @app.get("/share/{token}", include_in_schema=False)
+    def share_page(token: str) -> HTMLResponse:
+        if shares.resolve(token) is None:
+            return HTMLResponse(
+                "<!doctype html><meta charset=utf-8><title>Link inválido</title>"
+                "<p>Link inválido ou revogado.</p>",
+                status_code=404,
+                headers=share_headers,
+            )
+        return HTMLResponse(
+            share_html,
+            headers={
+                **share_headers,
+                "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+                f"frame-ancestors {settings.share_frame_ancestors}",
+            },
+        )
+
+    @app.get("/share/{token}/data", include_in_schema=False)
+    def share_data(token: str, response: Response) -> dict[str, Any]:
+        user_id = shares.resolve(token)
+        if user_id is None:
+            raise HTTPException(404, "link inválido ou revogado")
+        response.headers.update(share_headers)
+        return shares.view(user_id)
+
+    # ------------------------------------------------------------ testes em produção (D-45)
+    class TestRunBody(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+        user_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._\-]{1,64}$")
+
+    @app.post("/v1/test-run", dependencies=admin, status_code=201, tags=["testes em produção"])
+    async def test_run(who: Actor, body: TestRunBody | None = None) -> dict[str, Any]:
+        """Cria cenários de teste (``test://``) sob um ``user_id`` de teste, para ver no painel."""
+        if not settings.test_destinations:
+            raise HTTPException(404, "destinos de teste desligados (MENSAGEIRO_TEST_DESTINATIONS)")
+        user_id = (body.user_id if body else None) or settings.test_user_id
+        run = run_id(repo.clock.now_ms())
+        requests = scenario_requests(user_id, run)
+        now = repo.clock.now_ms()
+        outcomes = await ingest([(r, now) for r in requests])
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                raise outcome
+        await anyio.to_thread.run_sync(repo.audit, who, "test_run", user_id, len(requests), run)
+        return test_run_summary(user_id, run, requests)
 
     # ------------------------------------------------------------ dashboard
     dashboard_html = (

@@ -50,6 +50,14 @@ repetições e os botões para liberar (falso positivo) ou descartar.
 
 ![Somente leitura](prints/somente-leitura.png)
 
+**Painel compartilhado de um cliente:** um link único por `user_id`, sem token, para o cliente
+acompanhar as próprias entregas ou incorporar num iframe do painel interno. Só leitura, sem
+payload; gerar de novo substitui o link anterior.
+
+![Painel compartilhado](prints/compartilhado.png)
+
+![Painel compartilhado num iframe](prints/compartilhado-iframe.png)
+
 **Tema escuro** (segue o sistema operacional):
 
 ![Painel escuro](prints/painel-escuro.png)

@@ -1,0 +1,306 @@
+"""Link de painel compartilhado por cliente (D-44).
+
+Um link ativo por ``user_id``: gerar de novo substitui o anterior (que para de funcionar na hora),
+e revogar apaga. O banco guarda só o SHA-256 do token. A visão é só leitura e só daquele
+``user_id``: contagens, atrasos e as entregas recentes, sem payload, sem URL completa (só o host),
+sem secrets e sem ações.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import re
+import secrets
+from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import and_, case, delete, func, insert, or_, select, update
+
+from .repository import (
+    CANCELLED,
+    DELIVERED,
+    EXPIRED,
+    PENDING,
+    NotFound,
+    situation_of,
+)
+from .schema import attempts, ignored, share_links, webhooks
+
+if TYPE_CHECKING:
+    from .repository import Repository
+
+LINK_PREFIX = "shr_"
+# Gravar "último uso" a cada visualização seria uma escrita a cada atualização do iframe.
+LAST_USED_RESOLUTION_MS = 5 * 60 * 1000
+VIEW_WINDOW_SECONDS = 86_400
+RECENT_LIMIT = 50
+ATTENTION_LIMIT = 20
+ERROR_CHARS = 200
+
+
+def new_token() -> str:
+    return LINK_PREFIX + secrets.token_urlsafe(24)
+
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _percentile(values: list[float], q: float) -> float | None:
+    if not values:
+        return None
+    return values[min(len(values) - 1, int(q * len(values)))]
+
+
+class Shares:
+    def __init__(self, repo: Repository) -> None:
+        self.repo = repo
+        self.db = repo.db
+        self.clock = repo.clock
+
+    # ------------------------------------------------------------ gestão (token completo)
+    def create(self, user_id: str, actor: str) -> dict[str, Any]:
+        """Cria o link do ``user_id`` ou substitui o atual. O token só aparece nesta resposta."""
+        token = new_token()
+        now = self.clock.now_ms()
+        with self.db.write() as conn:
+            replaced = (
+                conn.execute(delete(share_links).where(share_links.c.user_id == user_id)).rowcount
+                > 0
+            )
+            conn.execute(
+                insert(share_links),
+                {
+                    "user_id": user_id,
+                    "token_hash": token_hash(token),
+                    "created_at": now,
+                    "created_by": actor,
+                },
+            )
+            self.repo._audit(
+                conn,
+                actor,
+                "share_replace" if replaced else "share_create",
+                user_id,
+                1,
+                None,
+                now,
+            )
+        return {"user_id": user_id, "token": token, "created_at": now, "replaced": replaced}
+
+    def revoke(self, user_id: str, actor: str) -> None:
+        now = self.clock.now_ms()
+        with self.db.write() as conn:
+            gone = conn.execute(delete(share_links).where(share_links.c.user_id == user_id))
+            if not gone.rowcount:
+                raise NotFound("nenhum link ativo para este user_id", user_id=user_id)
+            self.repo._audit(conn, actor, "share_revoke", user_id, 1, None, now)
+
+    def list(self) -> list[dict[str, Any]]:
+        with self.db.read() as conn:
+            rows = conn.execute(
+                select(
+                    share_links.c.user_id,
+                    share_links.c.created_at,
+                    share_links.c.created_by,
+                    share_links.c.last_used_at,
+                ).order_by(share_links.c.user_id)
+            ).mappings()
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------ visão pública
+    def resolve(self, token: str) -> str | None:
+        """``user_id`` do link, ou ``None`` se o token não existe (ou foi revogado/substituído)."""
+        if not token.startswith(LINK_PREFIX) or len(token) > 128:
+            return None
+        digest = token_hash(token)
+        with self.db.read() as conn:
+            row = (
+                conn.execute(
+                    select(share_links.c.user_id, share_links.c.last_used_at).where(
+                        share_links.c.token_hash == digest
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        if row is None:
+            return None
+        now = self.clock.now_ms()
+        if (row["last_used_at"] or 0) < now - LAST_USED_RESOLUTION_MS:
+            with self.db.write() as conn:
+                conn.execute(
+                    update(share_links)
+                    .where(share_links.c.token_hash == digest)
+                    .values(last_used_at=now)
+                )
+        return str(row["user_id"])
+
+    def view(self, user_id: str) -> dict[str, Any]:
+        """Resumo de um cliente para o painel compartilhado (sem payload, URL nem secrets)."""
+        now = self.clock.now_ms()
+        since = now - VIEW_WINDOW_SECONDS * 1000
+        mine = webhooks.c.user_id == user_id
+        with self.db.read() as conn:
+            by_status = {s: 0 for s in (PENDING, DELIVERED, EXPIRED, CANCELLED)}
+            for status, count in conn.execute(
+                select(webhooks.c.status, func.count()).where(mine).group_by(webhooks.c.status)
+            ):
+                by_status[status] = count
+            p = (
+                conn.execute(
+                    select(
+                        func.sum(case((webhooks.c.attempts > 0, 1), else_=0)).label("retrying"),
+                        func.min(webhooks.c.revision_created_at).label("oldest"),
+                    ).where(mine, webhooks.c.status == PENDING)
+                )
+                .mappings()
+                .one()
+            )
+            finished: dict[str, int] = dict(
+                conn.execute(
+                    select(webhooks.c.status, func.count())
+                    .where(mine, webhooks.c.finished_at >= since)
+                    .group_by(webhooks.c.status)
+                ).all()
+            )
+            a = (
+                conn.execute(
+                    select(func.count().label("total"), func.sum(attempts.c.success).label("ok"))
+                    .select_from(attempts.join(webhooks, attempts.c.webhook_id == webhooks.c.id))
+                    .where(mine, attempts.c.started_at >= since)
+                )
+                .mappings()
+                .one()
+            )
+            lags = sorted(
+                (f - c) / 1000
+                for f, c in conn.execute(
+                    select(webhooks.c.finished_at, webhooks.c.revision_created_at)
+                    .where(mine, webhooks.c.status == DELIVERED, webhooks.c.finished_at >= since)
+                    .limit(5_000)
+                )
+            )
+            awaiting = conn.execute(
+                select(func.count()).where(
+                    ignored.c.user_id == user_id, ignored.c.status == "ignored"
+                )
+            ).scalar_one()
+            cols = (
+                webhooks.c.key,
+                webhooks.c.status,
+                webhooks.c.event,
+                webhooks.c.revision,
+                webhooks.c.source_version,
+                webhooks.c.attempts,
+                webhooks.c.url_host,
+                webhooks.c.last_status_code,
+                webhooks.c.last_error,
+                webhooks.c.last_attempt_at,
+                webhooks.c.next_attempt_at,
+                webhooks.c.expires_at,
+                webhooks.c.revision_created_at,
+                webhooks.c.finished_at,
+                webhooks.c.finish_reason,
+                webhooks.c.terminal,
+            )
+            recent = (
+                conn.execute(
+                    select(*cols)
+                    .where(mine)
+                    .order_by(webhooks.c.updated_at.desc(), webhooks.c.id.desc())
+                    .limit(RECENT_LIMIT)
+                )
+                .mappings()
+                .all()
+            )
+            attention = (
+                conn.execute(
+                    select(*cols)
+                    .where(
+                        mine,
+                        or_(
+                            and_(webhooks.c.status == PENDING, webhooks.c.attempts > 0),
+                            and_(webhooks.c.status == EXPIRED, webhooks.c.finished_at >= since),
+                        ),
+                    )
+                    .order_by(webhooks.c.updated_at.desc(), webhooks.c.id.desc())
+                    .limit(ATTENTION_LIMIT)
+                )
+                .mappings()
+                .all()
+            )
+        total = int(a["total"] or 0)
+        ok = int(a["ok"] or 0)
+        return {
+            "user_id": user_id,
+            "generated_at": now,
+            "window_seconds": VIEW_WINDOW_SECONDS,
+            "by_status": by_status,
+            "pending": {
+                "total": by_status[PENDING],
+                "retrying": int(p["retrying"] or 0),
+                "oldest_age_seconds": (now - p["oldest"]) / 1000 if p["oldest"] else None,
+            },
+            "window": {
+                "delivered": int(finished.get(DELIVERED, 0)),
+                "expired": int(finished.get(EXPIRED, 0)),
+                "cancelled": int(finished.get(CANCELLED, 0)),
+                "attempts": total,
+                "attempts_failed": total - ok,
+                "failure_rate": (total - ok) / total if total else None,
+                "delivery_lag_seconds": {
+                    "p50": _percentile(lags, 0.5),
+                    "p95": _percentile(lags, 0.95),
+                },
+            },
+            "ignored_awaiting_review": int(awaiting),
+            "attention": [_item(r) for r in attention],
+            "recent": [_item(r) for r in recent],
+        }
+
+
+def _item(row: Any) -> dict[str, Any]:
+    error = row["last_error"]
+    return {
+        "key": row["key"],
+        "status": row["status"],
+        "situation": situation_of(row["status"], row["attempts"], row["finish_reason"]),
+        "event": row["event"],
+        "revision": row["revision"],
+        "source_version": row["source_version"],
+        "terminal": bool(row["terminal"]),
+        "attempts": row["attempts"],
+        "host": row["url_host"],
+        "last_status_code": row["last_status_code"],
+        "last_error": error[:ERROR_CHARS] if error else None,
+        "last_attempt_at": row["last_attempt_at"],
+        "next_attempt_at": row["next_attempt_at"] if row["status"] == PENDING else None,
+        "expires_at": row["expires_at"] if row["status"] == PENDING else None,
+        "revision_created_at": row["revision_created_at"],
+        "finished_at": row["finished_at"],
+    }
+
+
+_SHARE_PATH = re.compile(r"/share/[^/?\s]+")
+
+
+def redact_share_path(text: str) -> str:
+    """Tira o token do caminho (logs de acesso): ``/share/shr_...`` vira ``/share/***``."""
+    return _SHARE_PATH.sub("/share/***", text)
+
+
+class AccessLogFilter(logging.Filter):
+    """O token do link vai na URL (D-44); o log de acesso do uvicorn não o grava."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, tuple) and any(isinstance(a, str) and "/share/" in a for a in args):
+            record.args = tuple(redact_share_path(a) if isinstance(a, str) else a for a in args)
+        return True
+
+
+def install_access_log_filter() -> None:
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, AccessLogFilter) for f in access.filters):
+        access.addFilter(AccessLogFilter())

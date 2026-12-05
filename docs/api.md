@@ -374,9 +374,75 @@ sem payload, URL nem detalhes internos. Com `format=csv`, uma linha por item.
 `GET /v1/audit?limit=50&cursor=&action=&actor=` lista as ações administrativas feitas pela API,
 pelo painel ou pela linha de comando: `retry`, `replay`, `cancel`, `bulk_retry`, `bulk_abort`,
 `export_with_secret`, `export_handoff`, `release_ignored`, `dismiss_ignored`,
-`bulk_release_ignored`, `bulk_dismiss_ignored` e, da CLI (D-29), `maintenance` e
-`reencrypt_secrets`. Cada item traz `at`, `actor` (impressão digital do token, nunca o token, ou
+`bulk_release_ignored`, `bulk_dismiss_ignored`, `share_create`, `share_replace`, `share_revoke`,
+`test_run` e, da CLI (D-29), `maintenance`, `reencrypt_secrets` e `test_run`. Cada item traz `at`, `actor` (impressão digital do token, nunca o token, ou
 `cli`), `target` (chave, id ou filtros em JSON), `count` e `note`. Aceita `format=csv`.
+
+## Painel compartilhado por cliente
+
+Um link único por `user_id`, sem token, para o cliente acompanhar as próprias entregas ou
+incorporar num iframe do painel interno ([D-44](decisoes.md)).
+
+| Rota | Token | Efeito |
+|---|---|---|
+| `POST /v1/shares/{user_id}` | completo | Cria o link; se já existe, **substitui** (o anterior para na hora). Responde `201` com `url`, `path`, `token`, `created_at` e `replaced`. O token só aparece nesta resposta. |
+| `GET /v1/shares` | qualquer | Clientes com link ativo: `user_id`, `created_at`, `created_by`, `last_used_at` (sem o token). |
+| `DELETE /v1/shares/{user_id}` | completo | Revoga (`204`); `404` se não há link. |
+| `GET /share/{token}` | nenhum | Página do painel do cliente (HTML). `404` com link inválido, substituído ou revogado. |
+| `GET /share/{token}/data` | nenhum | Os dados da página em JSON. |
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" https://mensageiro.exemplo.com/v1/shares/42
+# {"user_id": "42", "url": "https://mensageiro.exemplo.com/share/shr_...", "replaced": false, ...}
+```
+
+```html
+<iframe src="https://mensageiro.exemplo.com/share/shr_...?atualizar=60" style="width:100%;height:720px;border:0"></iframe>
+```
+
+A página mostra, para aquele `user_id` (últimas 24 h): entregues, aguardando, em retentativa,
+expirados, taxa de falha das tentativas, tempo até entregar (p95) e o pendente mais antigo; a
+lista "precisam de atenção" (em retentativa ou expirados) e as 50 chaves mais recentes, com
+situação, evento, tentativas, último retorno e o **host** do destino. Nunca mostra payload, URL
+completa, cabeçalhos nem secrets, e não tem ações. Atualiza sozinha a cada 30 s
+(`?atualizar=60` muda; mínimo 10) e segue o tema do sistema (`?tema=escuro` ou `?tema=claro`).
+
+- Quem pode incorporar: `MENSAGEIRO_SHARE_FRAME_ANCESTORS` (padrão `*`; ex.:
+  `https://painel.cliente.com`; `'none'` proíbe iframe).
+- O link usa `MENSAGEIRO_PUBLIC_URL` quando definido (atrás de proxy); senão, o endereço da
+  requisição.
+- O banco guarda só o SHA-256 do token; o log de acesso grava `/share/***`. A resposta tem
+  `Referrer-Policy: no-referrer`, `Cache-Control: no-store` e `X-Robots-Tag: noindex`.
+
+## Testes em produção
+
+Destinos `test://` são resolvidos pelo worker **sem rede**, pelo mesmo caminho de uma entrega real
+(reserva, tentativa, backoff, prazo, registro) ([D-45](decisoes.md)):
+
+| URL | Resposta simulada |
+|---|---|
+| `test://ok` | `200` |
+| `test://status/500` | o código do caminho (100 a 599) |
+| `test://flaky/2` | `503` nas 2 primeiras tentativas, depois `200` |
+| `test://timeout` | estoura o `timeout_seconds` da política (sem esperar de verdade) |
+
+`POST /v1/test-run` (token completo, auditado como `test_run`) cria uma execução de cenários sob o
+`user_id` de teste (`MENSAGEIRO_TEST_USER_ID`, padrão `teste-mensageiro`, ou
+`{"user_id": "..."}` no corpo), com chaves `{user_id}:{cenário}-{AAAAMMDDTHHMMSS}`:
+
+| Cenário | O que aparece no painel |
+|---|---|
+| `ok` | entregue na primeira tentativa |
+| `instavel` | duas falhas (`HTTP 503`) e entregue na terceira, em ~10 s |
+| `erro` | `HTTP 500` em toda tentativa; expira em ~1 min |
+| `timeout` | timeout em toda tentativa; expira em ~1 min |
+| `terminal` | entregue com estado final; um aviso atrasado vira ignorado |
+
+Pela linha de comando: `mensageiro test-run [--user-id ...]`. Filtre por `user_id` no painel e
+gere um link compartilhado do `user_id` de teste para ver a visão do cliente. Os cenários somem
+pela retenção normal. `erro` e `timeout` expiram e podem acender os alertas de expiração e de
+taxa de falha, como um cliente real. `MENSAGEIRO_TEST_DESTINATIONS=false` desliga `test://` e a
+rota.
 
 ## Secrets
 

@@ -88,6 +88,10 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `INGEST_WRITERS` | `1` (SQLite) / `4` (PostgreSQL) | Escritores de ingestão por processo |
 | `MAX_BATCH_ITEMS` | `1000` | Itens por chamada de `POST /v1/webhooks:batch` |
 | `MAX_SENSITIVE_PATHS` | `32` | Caminhos protegidos por PUT (`sensitive_paths`) |
+| `PUBLIC_URL` | vazio | Endereço público (ex.: `https://mensageiro.exemplo.com`) para montar o link compartilhado |
+| `SHARE_FRAME_ANCESTORS` | `*` | Origens que podem pôr o painel compartilhado em iframe ([D-44](decisoes.md)) |
+| `TEST_DESTINATIONS` | `true` | Destinos `test://` e `POST /v1/test-run` ([D-45](decisoes.md)) |
+| `TEST_USER_ID` | `teste-mensageiro` | `user_id` dos cenários de teste |
 | `USER_AGENT` | `mensageiro` | Sem `/`, recebe `/<versão>`; com `/`, vai exato (ex.: `Worker-Pet-N3/v1.0`) |
 
 Política de entrega, retenção e alertas: ver as seções abaixo e

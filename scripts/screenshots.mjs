@@ -79,6 +79,30 @@ if (readonlyToken) {
   await ro.screenshot({ path: `${out}/somente-leitura.png`, fullPage: true });
 }
 
+// Painel compartilhado (D-44): link de um cliente, aberto sem token, como num iframe.
+const created = await fetch(base + "/v1/shares/102", {
+  method: "POST", headers: { authorization: "Bearer " + token },
+});
+if (created.status !== 201) errors.push("criar link compartilhado: HTTP " + created.status);
+const link = await created.json();
+const shctx = await browser.newContext({ viewport: { width: 1100, height: 760 }, deviceScaleFactor: 2 });
+const sh = await shctx.newPage();
+sh.on("pageerror", (e) => errors.push(String(e)));
+sh.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+await sh.goto(base + link.path);
+await sh.waitForSelector("#kpis .kpi");
+await sh.waitForSelector("#recent tr td");
+await sh.waitForTimeout(300);
+await sh.screenshot({ path: `${out}/compartilhado.png`, fullPage: true });
+// Dentro de um iframe de outra origem (frame-ancestors padrão "*").
+await sh.setContent(`<body style="margin:0;font:14px system-ui;background:#e9edf3">
+  <div style="padding:10px 16px"><b>Intranet do cliente</b> · monitoramento</div>
+  <iframe src="${base}${link.path}?atualizar=60" style="width:100%;height:700px;border:0"></iframe></body>`);
+const frame = sh.frameLocator("iframe");
+await frame.locator("#recent tr td").first().waitFor();
+await sh.waitForTimeout(300);
+await sh.screenshot({ path: `${out}/compartilhado-iframe.png` });
+
 await browser.close();
 if (errors.length) {
   console.error("erros no navegador:\n" + errors.join("\n"));

@@ -112,6 +112,10 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser(
         "reencrypt-secrets", help="recifra todos os secrets com a primeira chave configurada"
     )
+    trun = sub.add_parser(
+        "test-run", help="cria cenários de teste (test://) para ver no painel (D-45)"
+    )
+    trun.add_argument("--user-id", help="user_id de teste (padrão: MENSAGEIRO_TEST_USER_ID)")
     args = parser.parse_args(argv)
 
     if args.command == "gen-key":
@@ -149,6 +153,19 @@ def main(argv: list[str] | None = None) -> None:
         affected = sum(v for v in result.values() if isinstance(v, int) and not isinstance(v, bool))
         services.repo.audit("cli", "maintenance", None, affected, json.dumps(result, default=str))
         print(json.dumps(result, indent=2))
+    elif args.command == "test-run":
+        from .services import build_services
+        from .testrun import run_id, scenario_requests, summary
+
+        services = build_services(settings)
+        user_id = args.user_id or settings.test_user_id
+        run = run_id(services.repo.clock.now_ms())
+        requests = scenario_requests(user_id, run)
+        for outcome in services.repo.put_many(requests):
+            if isinstance(outcome, Exception):
+                raise SystemExit(f"falha ao criar cenário: {outcome}")
+        services.repo.audit("cli", "test_run", user_id, len(requests), run)
+        print(json.dumps(summary(user_id, run, requests), indent=2, ensure_ascii=False))
     elif args.command == "reencrypt-secrets":
         from sqlalchemy import select, update
 

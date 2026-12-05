@@ -92,7 +92,8 @@ jobs:
             · [execução](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
 
             `painel.png`, `filtro-usuario.png`, `detalhe.png`, `ignorados.png`, `auditoria.png`,
-            `painel-escuro.png`, `somente-leitura.png`. Artefato guardado por 14 dias.
+            `painel-escuro.png`, `somente-leitura.png`, `compartilhado.png`, `compartilhado-iframe.png`.
+            Artefato guardado por 14 dias.
 
   deploy:
     if: github.event_name != 'pull_request'
