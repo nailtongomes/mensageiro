@@ -1,0 +1,834 @@
+"""Benchmark reproduzível do mensageiro.
+
+Sobe o serviço real (subprocesso ``mensageiro``), um receptor controlado e um gerador de
+carga, tudo em loopback. Cada cenário começa com banco limpo.
+
+    uv run python -m bench.run --backend sqlite --profile smoke --out resultado.json
+    uv run python -m bench.run --backend postgres --profile full --out pg.json
+
+Limites de segurança: só aceita alvos em 127.0.0.1, cada cenário tem teto de requisições
+e de duração, e o processo aborta o cenário que estourar o prazo.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import contextlib
+import json
+import os
+import platform
+import signal
+import sqlite3
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psutil
+from cryptography.fernet import Fernet
+
+from bench.rawhttp import RawConnection
+
+ROOT = Path(__file__).resolve().parent.parent
+TOKEN = "bench-token"
+API_PORT = 18500
+RX_PORT = 18501
+FAST = f"http://127.0.0.1:{RX_PORT}/fast"
+MAX_REQUESTS_PER_SCENARIO = 200_000
+MAX_SCENARIO_SECONDS = 900
+
+
+@dataclass(frozen=True)
+class Profile:
+    concurrency: int
+    ingest: int
+    overwrite_total: int
+    overwrite_keys: int
+    backlog: int
+    slow_keys: int
+    fast_keys: int
+    slow_delay: float
+    error_keys: int
+    error_seconds: float
+    outage_keys: int
+    prune_requests: int
+    restart_keys: int
+
+
+PROFILES = {
+    "smoke": Profile(
+        concurrency=32,
+        ingest=2_000,
+        overwrite_total=2_000,
+        overwrite_keys=20,
+        backlog=2_000,
+        slow_keys=40,
+        fast_keys=300,
+        slow_delay=2.0,
+        error_keys=50,
+        error_seconds=15,
+        outage_keys=500,
+        prune_requests=3_000,
+        restart_keys=300,
+    ),
+    "full": Profile(
+        concurrency=64,
+        ingest=20_000,
+        overwrite_total=20_000,
+        overwrite_keys=100,
+        backlog=20_000,
+        slow_keys=200,
+        fast_keys=3_000,
+        slow_delay=2.0,
+        error_keys=500,
+        error_seconds=60,
+        outage_keys=5_000,
+        prune_requests=30_000,
+        restart_keys=2_000,
+    ),
+}
+
+
+def pct(values: list[float], p: float) -> float | None:
+    if not values:
+        return None
+    values = sorted(values)
+    return values[min(len(values) - 1, max(0, round(p * (len(values) - 1))))]
+
+
+def summary(values: list[float], scale: float = 1.0) -> dict[str, float | None]:
+    def f(v: float | None) -> float | None:
+        return None if v is None else round(v * scale, 2)
+
+    return {
+        "p50": f(pct(values, 0.5)),
+        "p95": f(pct(values, 0.95)),
+        "p99": f(pct(values, 0.99)),
+        "max": f(max(values) if values else None),
+    }
+
+
+class Sampler:
+    """Amostra CPU (% de um núcleo) e RSS de processos durante o cenário."""
+
+    def __init__(self, interval: float = 0.5) -> None:
+        self.interval = interval
+        self.pids: dict[str, list[int]] = {}
+        self.cpu: dict[str, list[float]] = {}
+        self.rss: dict[str, list[float]] = {}
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def watch(self, name: str, pids: list[int]) -> None:
+        self.pids[name] = pids
+
+    def start(self) -> None:
+        self.cpu = {}
+        self.rss = {}
+        self._stop.clear()
+        procs: dict[int, psutil.Process] = {}
+
+        def loop() -> None:
+            while not self._stop.wait(self.interval):
+                for name, pids in list(self.pids.items()):
+                    cpu = rss = 0.0
+                    sampled = False
+                    for pid in pids:
+                        if pid not in procs:
+                            with contextlib.suppress(psutil.Error):
+                                procs[pid] = psutil.Process(pid)
+                                procs[pid].cpu_percent(None)
+                            continue
+                        try:
+                            p = procs[pid]
+                            group = [p, *p.children(recursive=True)]
+                            for proc in group:
+                                with contextlib.suppress(psutil.Error):
+                                    if proc.pid not in procs:
+                                        procs[proc.pid] = proc
+                                        proc.cpu_percent(None)
+                                        continue
+                                    cpu += procs[proc.pid].cpu_percent(None)
+                                    rss += proc.memory_info().rss
+                            sampled = True
+                        except psutil.Error:
+                            procs.pop(pid, None)
+                    if sampled:
+                        self.cpu.setdefault(name, []).append(cpu)
+                        self.rss.setdefault(name, []).append(rss / 1024**2)
+
+        self._thread = threading.Thread(target=loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> dict[str, Any]:
+        self._stop.set()
+        if self._thread:
+            self._thread.join()
+        return {
+            name: {
+                "cpu_avg_pct": round(statistics.fmean(self.cpu[name]), 1)
+                if self.cpu[name]
+                else None,
+                "cpu_max_pct": round(max(self.cpu[name]), 1) if self.cpu[name] else None,
+                "rss_max_mib": round(max(self.rss[name]), 1) if self.rss[name] else None,
+            }
+            for name in self.cpu
+        }
+
+
+class Bench:
+    def __init__(
+        self,
+        backend: str,
+        profile: Profile,
+        pg_url: str,
+        workdir: Path,
+        topology: str = "serve",
+        api_workers: int = 3,
+        workers: int = 2,
+    ) -> None:
+        self.backend = backend
+        self.topology = topology
+        self.api_workers = api_workers
+        self.workers = workers
+        self.procs: list[subprocess.Popen[bytes]] = []
+        self.profile = profile
+        self.pg_url = pg_url
+        self.workdir = workdir
+        self.enc_key = Fernet.generate_key().decode()
+        self.service: subprocess.Popen[bytes] | None = None
+        self.receiver: subprocess.Popen[bytes] | None = None
+        self.sampler = Sampler()
+        self.sampler.watch("load_generator", [os.getpid()])
+
+    # -------------------------------------------------------------- processos
+    @property
+    def db_url(self) -> str:
+        if self.backend == "sqlite":
+            return f"sqlite:///{self.workdir / 'bench.db'}"
+        return self.pg_url
+
+    def reset_db(self) -> None:
+        if self.backend == "sqlite":
+            for suffix in ("", "-wal", "-shm"):
+                with contextlib.suppress(FileNotFoundError):
+                    (self.workdir / f"bench.db{suffix}").unlink()
+            return
+        from sqlalchemy import create_engine, text
+
+        engine = create_engine(self.pg_url)
+        with engine.begin() as conn:
+            conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
+            conn.execute(text("CREATE SCHEMA public"))
+        engine.dispose()
+
+    def db_size(self) -> int:
+        if self.backend == "sqlite":
+            return sum(
+                (self.workdir / f"bench.db{s}").stat().st_size
+                for s in ("", "-wal", "-shm")
+                if (self.workdir / f"bench.db{s}").exists()
+            )
+        from sqlalchemy import create_engine, text
+
+        engine = create_engine(self.pg_url)
+        with engine.connect() as conn:
+            size = int(
+                conn.execute(text("SELECT pg_database_size(current_database())")).scalar_one()
+            )
+        engine.dispose()
+        return size
+
+    def _env(self, **env: Any) -> dict[str, str]:
+        full_env = {
+            **os.environ,
+            "MENSAGEIRO_DATABASE_URL": self.db_url,
+            "MENSAGEIRO_DATA_DIR": str(self.workdir),
+            "MENSAGEIRO_API_TOKENS": TOKEN,
+            "MENSAGEIRO_ENCRYPTION_KEYS": self.enc_key,
+            "MENSAGEIRO_HOST": "127.0.0.1",
+            "MENSAGEIRO_PORT": str(API_PORT),
+            "MENSAGEIRO_LOG_LEVEL": "warning",
+            "MENSAGEIRO_CONCURRENCY": "64",
+            "MENSAGEIRO_PER_HOST_CONCURRENCY": "32",
+            "MENSAGEIRO_POLL_INTERVAL": "0.2",
+            "MENSAGEIRO_DB_POOL_SIZE": "20",
+        }
+        full_env.update({f"MENSAGEIRO_{k.upper()}": str(v) for k, v in env.items()})
+        return full_env
+
+    def _spawn(self, mode: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "mensageiro", mode], env=env, cwd=self.workdir
+        )
+        self.procs.append(proc)
+        return proc
+
+    def start_service(self, mode: str = "serve", **env: Any) -> None:
+        """mode: serve | api. Na topologia split, "serve" vira API multiprocesso + workers."""
+        self.procs = []
+        if mode == "serve" and self.topology == "split":
+            api_env = self._env(api_workers=self.api_workers, **env)
+            self._spawn("api", api_env)
+            self._wait_http(f"http://127.0.0.1:{API_PORT}/ready", "serviço")
+            for _ in range(self.workers):
+                self._spawn("worker", self._env(**env))
+        else:
+            self._spawn(mode, self._env(**env))
+            self._wait_http(f"http://127.0.0.1:{API_PORT}/ready", "serviço")
+        self.service = self.procs[0]
+        self.sampler.watch("service", [p.pid for p in self.procs])
+
+    def stop_service(self, kill: bool = False) -> None:
+        for proc in self.procs:
+            proc.send_signal(signal.SIGKILL if kill else signal.SIGTERM)
+        for proc in self.procs:
+            try:
+                proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        self.procs = []
+        self.service = None
+
+    def start_receiver(self) -> None:
+        self.receiver = subprocess.Popen(
+            [sys.executable, "-m", "bench.receiver", "--port", str(RX_PORT)], cwd=ROOT
+        )
+        self.sampler.watch("receiver", [self.receiver.pid])
+        self._wait_http(f"http://127.0.0.1:{RX_PORT}/__count", "receptor")
+
+    def stop_receiver(self) -> None:
+        if self.receiver:
+            self.receiver.terminate()
+            try:
+                self.receiver.wait(timeout=3)
+            except subprocess.TimeoutExpired:  # conexões /hang seguram o desligamento
+                self.receiver.kill()
+                self.receiver.wait()
+            self.receiver = None
+
+    def _wait_http(self, url: str, what: str) -> None:
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            with contextlib.suppress(httpx.HTTPError):
+                if httpx.get(url, timeout=2).status_code == 200:
+                    return
+            time.sleep(0.2)
+        raise RuntimeError(f"{what} não respondeu")
+
+    # -------------------------------------------------------------- consultas
+    def api(self, method: str, path: str, **kw: Any) -> Any:
+        r = httpx.request(
+            method,
+            f"http://127.0.0.1:{API_PORT}{path}",
+            headers={"authorization": f"Bearer {TOKEN}"},
+            timeout=30,
+            **kw,
+        )
+        r.raise_for_status()
+        return r.json()
+
+    def rx(self, path: str) -> Any:
+        return httpx.get(f"http://127.0.0.1:{RX_PORT}{path}", timeout=60).json()
+
+    def wait_drained(self, timeout: float, expect_pending: int = 0) -> float | None:
+        start = time.time()
+        while time.time() - start < timeout:
+            s = self.api("GET", "/v1/stats/summary")
+            if s["pending"]["total"] <= expect_pending:
+                return time.time() - start
+            time.sleep(0.25)
+        return None
+
+    # -------------------------------------------------------------- carga
+    async def load(
+        self,
+        n: int,
+        make: Callable[[int], tuple[str, dict[str, Any]]],
+        concurrency: int | None = None,
+    ) -> dict[str, Any]:
+        """Envia ``n`` PUTs com um cliente HTTP enxuto (o gerador não pode ser o gargalo)."""
+        if n > MAX_REQUESTS_PER_SCENARIO:
+            raise ValueError("limite de segurança de requisições excedido")
+        concurrency = concurrency or self.profile.concurrency
+        latencies: list[float] = []
+        errors: dict[str, int] = {}
+        acks: dict[str, tuple[int, float]] = {}
+        changed = 0
+        counter = iter(range(n))
+
+        async def worker() -> None:
+            nonlocal changed
+            conn = RawConnection("127.0.0.1", API_PORT, {"authorization": f"Bearer {TOKEN}"})
+            try:
+                for i in counter:
+                    key, body = make(i)
+                    t0 = time.perf_counter()
+                    try:
+                        status, data = await conn.request("PUT", f"/v1/webhooks/{key}", body)
+                    except (OSError, asyncio.IncompleteReadError) as exc:
+                        errors[type(exc).__name__] = errors.get(type(exc).__name__, 0) + 1
+                        continue
+                    latencies.append(time.perf_counter() - t0)
+                    if status in (200, 201):
+                        if data["changed"]:
+                            changed += 1
+                            prev = acks.get(key)
+                            if prev is None or data["revision"] > prev[0]:
+                                acks[key] = (data["revision"], time.time())
+                    else:
+                        errors[str(status)] = errors.get(str(status), 0) + 1
+            finally:
+                await conn.close()
+
+        t0 = time.perf_counter()
+        await asyncio.gather(*(worker() for _ in range(concurrency)))
+        elapsed = time.perf_counter() - t0
+        return {
+            "requests": n,
+            "seconds": round(elapsed, 2),
+            "requests_per_second": round(n / elapsed, 1),
+            "latency_ms": summary(latencies, 1000),
+            "errors": errors,
+            "changed": changed,
+            "_acks": acks,
+        }
+
+    def delivery_lags(self, acks: dict[str, tuple[int, float]]) -> dict[str, Any]:
+        """Atraso entre o ack do PUT e a primeira chegada 200 da revisão final de cada chave."""
+        stats = self.rx("/__stats")
+        first_ok: dict[tuple[str, int], float] = {}
+        per_message: dict[str, int] = {}
+        for key, rev, msg, ts, status in stats["arrivals"]:
+            if status == 200:
+                first_ok.setdefault((key, rev), ts)
+                per_message[msg] = per_message.get(msg, 0) + 1
+        lags = [first_ok[(k, rev)] - t for k, (rev, t) in acks.items() if (k, rev) in first_ok]
+        return {
+            "delivered_keys": len(lags),
+            "receiver_requests": len(stats["arrivals"]),
+            "duplicate_messages": sum(1 for c in per_message.values() if c > 1),
+            "lag_ms": summary(lags, 1000),
+            "counts": stats["counts"],
+        }
+
+    # -------------------------------------------------------------- cenários
+    def fresh(self, mode: str = "serve", **env: Any) -> None:
+        self.stop_service()
+        self.reset_db()
+        self.rx("/__reset") if self.receiver else None
+        self.start_service(mode, **env)
+
+    async def scenario(
+        self, name: str, fn: Callable[[], Awaitable[dict[str, Any]]]
+    ) -> dict[str, Any]:
+        print(f"[{self.backend}] cenário {name}...", flush=True)
+        if self.receiver is None:
+            self.start_receiver()
+        size0 = None
+        self.sampler.start()
+        t0 = time.time()
+        try:
+            result = await asyncio.wait_for(fn(), timeout=MAX_SCENARIO_SECONDS)
+        except TimeoutError:
+            result = {"error": "cenário excedeu o tempo máximo"}
+        resources = self.sampler.stop()
+        result["resources"] = resources
+        result["wall_seconds"] = round(time.time() - t0, 1)
+        with contextlib.suppress(Exception):
+            size0 = self.db_size()
+        result["db_size_mib"] = round(size0 / 1024**2, 2) if size0 is not None else None
+        result.pop("_acks", None)
+        if "ingest" in result:
+            result["ingest"].pop("_acks", None)
+        print(
+            json.dumps({k: v for k, v in result.items() if k != "resources"}, default=str)[:400],
+            flush=True,
+        )
+        return result
+
+    async def s_ingest(self) -> dict[str, Any]:
+        self.fresh()
+        size_before = self.db_size()
+        ing = await self.load(
+            self.profile.ingest,
+            lambda i: (
+                f"ing:{i}",
+                {
+                    "url": FAST,
+                    "payload": {"order_id": i, "task_status": "pendente"},
+                    "source_version": 1,
+                    "labels": {"user_id": str(i % 100)},
+                },
+            ),
+        )
+        drain = self.wait_drained(300)
+        out = {
+            "ingest": ing,
+            "drain_after_ingest_seconds": drain,
+            "db_growth_mib": round((self.db_size() - size_before) / 1024**2, 2),
+        }
+        out.update(self.delivery_lags(ing.pop("_acks")))
+        return out
+
+    async def s_overwrite(self) -> dict[str, Any]:
+        self.fresh()
+        k = self.profile.overwrite_keys
+        statuses = ["pendente", "executando", "falha", "executando", "entregue"]
+        ing = await self.load(
+            self.profile.overwrite_total,
+            lambda i: (
+                f"ow:{i % k}",
+                {
+                    "url": FAST,
+                    "payload": {
+                        "order_id": i % k,
+                        "task_status": statuses[(i // k) % 5],
+                        "seq": i // k,
+                    },
+                    "source_version": i // k + 1,
+                },
+            ),
+        )
+        drain = self.wait_drained(300)
+        out = {"ingest": ing, "drain_seconds": drain}
+        lag = self.delivery_lags(ing.pop("_acks"))
+        out.update(lag)
+        out["revisions_created"] = ing["changed"]
+        out["sent_per_revision"] = round(lag["receiver_requests"] / max(1, ing["changed"]), 3)
+        # todas as chaves devem terminar na revisão final
+        final_ok = 0
+        for i in range(k):
+            s = self.api("GET", f"/v1/webhooks/ow:{i}", params={"attempts": 0})
+            final_ok += int(
+                s["status"] == "delivered"
+                and s["source_version"] == (self.profile.overwrite_total - 1 - i) // k + 1
+            )
+        out["keys_final_state_delivered"] = f"{final_ok}/{k}"
+        return out
+
+    async def s_delivery_fast(self) -> dict[str, Any]:
+        self.fresh(mode="api")
+        ing = await self.load(
+            self.profile.backlog,
+            lambda i: (
+                f"bk:{i}",
+                {"url": FAST, "payload": {"order_id": i, "task_status": "entregue"}},
+            ),
+        )
+        self.stop_service()
+        self.rx("/__reset")
+        t0 = time.time()
+        self.start_service("serve")
+        ready = time.time()
+        drain = self.wait_drained(600)
+        total = time.time() - ready if drain is not None else None
+        n = self.profile.backlog
+        out: dict[str, Any] = {
+            "backlog": n,
+            "ingest_requests_per_second": ing["requests_per_second"],
+            "startup_seconds": round(ready - t0, 2),
+            "drain_seconds": round(total, 2) if total else None,
+            "deliveries_per_second": round(n / total, 1) if total else None,
+        }
+        lag = self.delivery_lags({})
+        out["receiver_requests"] = lag["receiver_requests"]
+        out["duplicate_messages"] = lag["duplicate_messages"]
+        return out
+
+    async def s_slow(self) -> dict[str, Any]:
+        self.fresh(per_host_concurrency=8)
+        slow_url = f"http://localhost:{RX_PORT}/slow?d={self.profile.slow_delay}"
+        p = self.profile
+        slow = await self.load(
+            p.slow_keys, lambda i: (f"slow:{i}", {"url": slow_url, "payload": {"i": i}})
+        )
+        t_fast = time.time()
+        fast = await self.load(
+            p.fast_keys, lambda i: (f"fast:{i}", {"url": FAST, "payload": {"i": i}})
+        )
+        # espera só os rápidos
+        while self.rx("/__count")["ok_keys"] < p.fast_keys and time.time() - t_fast < 120:
+            await asyncio.sleep(0.1)
+        fast_done = time.time() - t_fast
+        drain = self.wait_drained(600)
+        lag_fast = self.delivery_lags(fast.pop("_acks"))
+        lag_slow = self.delivery_lags(slow.pop("_acks"))
+        return {
+            "slow_keys": p.slow_keys,
+            "slow_delay_seconds": p.slow_delay,
+            "per_host_concurrency": 8,
+            "fast_keys": p.fast_keys,
+            "fast_all_delivered_seconds": round(fast_done, 2),
+            "fast_lag_ms": lag_fast["lag_ms"],
+            "slow_lag_ms": lag_slow["lag_ms"],
+            "slow_expected_drain_seconds": round(p.slow_keys / 8 * p.slow_delay, 1),
+            "total_drain_seconds": drain,
+        }
+
+    async def s_errors(self) -> dict[str, Any]:
+        self.fresh()
+        p = self.profile
+        policy = {"timeout_seconds": 1, "retry_schedule": [2]}
+        await self.load(
+            p.error_keys,
+            lambda i: (
+                f"err:{i}",
+                {"url": f"http://127.0.0.1:{RX_PORT}/err", "payload": {"i": i}, "delivery": policy},
+            ),
+        )
+        await self.load(
+            p.error_keys,
+            lambda i: (
+                f"hang:{i}",
+                {
+                    "url": f"http://127.0.0.1:{RX_PORT}/hang",
+                    "payload": {"i": i},
+                    "delivery": policy,
+                },
+            ),
+        )
+        await asyncio.sleep(p.error_seconds / 2)
+        # tráfego saudável no meio da tempestade de erros
+        probe = await self.load(500, lambda i: (f"probe:{i}", {"url": FAST, "payload": {"i": i}}))
+        while self.rx("/__count")["ok_keys"] < 500:
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(p.error_seconds / 2)
+        s = self.api("GET", "/v1/stats/summary", params={"window": 3600})
+        lag = self.delivery_lags(probe.pop("_acks"))
+        alerts = self.api("GET", "/v1/alerts")
+        return {
+            "failing_keys": 2 * p.error_keys,
+            "observed_seconds": p.error_seconds,
+            "attempts": s["window"]["attempts"],
+            "attempts_failed": s["window"]["attempts_failed"],
+            "pending_after": s["pending"]["total"],
+            "max_attempts_per_key": s["pending"]["max_attempts"],
+            "healthy_probe_put_latency_ms": probe["latency_ms"],
+            "healthy_probe_lag_ms": lag["lag_ms"],
+            "alerts": [a["id"] for a in alerts["alerts"]],
+        }
+
+    async def s_outage(self) -> dict[str, Any]:
+        self.fresh()
+        self.stop_receiver()
+        n = self.profile.outage_keys
+        await self.load(n, lambda i: (f"out:{i}", {"url": FAST, "payload": {"i": i}}))
+        t0 = time.time()
+        while time.time() - t0 < 120:
+            s = self.api("GET", "/v1/stats/summary")
+            if s["pending"]["retrying"] >= n:
+                break
+            await asyncio.sleep(0.25)
+        first_fail_seconds = time.time() - t0
+        self.start_receiver()
+        t_up = time.time()
+        bulk = self.api("POST", "/v1/bulk/retry", params={"host": "127.0.0.1"})
+        drain = self.wait_drained(600)
+        return {
+            "keys": n,
+            "all_failed_once_seconds": round(first_fail_seconds, 2),
+            "bulk_retry_updated": bulk["updated"],
+            "drain_after_recovery_seconds": round(time.time() - t_up, 2) if drain else None,
+            "deliveries_per_second_after_recovery": round(n / (time.time() - t_up), 1)
+            if drain
+            else None,
+            "note": "sem bulk retry, a drenagem natural espera o próximo degrau do backoff",
+        }
+
+    async def s_prune(self) -> dict[str, Any]:
+        self.fresh(
+            terminal_retention_seconds=2,
+            attempt_retention_seconds=2,
+            dedup_window_seconds=5,
+            maintenance_interval=1,
+            sqlite_checkpoint_interval=5,
+        )
+        sizes: list[float] = []
+        stop = asyncio.Event()
+
+        async def watch_size() -> None:
+            while not stop.is_set():
+                sizes.append(self.db_size() / 1024**2)
+                await asyncio.sleep(1)
+
+        watcher = asyncio.create_task(watch_size())
+        ing = await self.load(
+            self.profile.prune_requests,
+            lambda i: (f"pr:{i}", {"url": FAST, "payload": {"i": i, "blob": "x" * 2000}}),
+        )
+        self.wait_drained(300)
+        await asyncio.sleep(8)
+        stop.set()
+        await watcher
+        s = self.api("GET", "/v1/stats/summary")
+        ing.pop("_acks")
+        return {
+            "ingest": ing,
+            "retention": "terminal 2s, dedup 5s, manutenção a cada 1s",
+            "rows_remaining": sum(s["by_status"].values()),
+            "db_size_mib": {
+                "peak": round(max(sizes), 2) if sizes else None,
+                "end": round(sizes[-1], 2) if sizes else None,
+            },
+        }
+
+    async def s_restart(self) -> dict[str, Any]:
+        self.fresh(lease_margin_seconds=2)
+        n = self.profile.restart_keys
+        url = f"http://127.0.0.1:{RX_PORT}/slow?d=0.5"
+        await self.load(
+            n,
+            lambda i: (
+                f"rs:{i}",
+                {"url": url, "payload": {"i": i}, "delivery": {"timeout_seconds": 3}},
+            ),
+        )
+        await asyncio.sleep(1.0)
+        in_flight = self.api("GET", "/v1/stats/summary")["pending"]["in_flight"]
+        self.stop_service(kill=True)
+        t0 = time.time()
+        self.start_service("serve", lease_margin_seconds=2)
+        drain = self.wait_drained(600)
+        lag = self.delivery_lags({})
+        return {
+            "keys": n,
+            "in_flight_when_killed": in_flight,
+            "lease_seconds": 3 + 2,
+            "recovery_seconds": round(time.time() - t0, 2) if drain is not None else None,
+            "receiver_requests": lag["receiver_requests"],
+            "duplicate_messages": lag["duplicate_messages"],
+            "note": "entregas em trânsito no kill -9 são reenviadas com o mesmo webhook-id",
+        }
+
+    async def run(self, only: list[str] | None) -> dict[str, Any]:
+        scenarios = {
+            "ingest_new_keys": self.s_ingest,
+            "overwrite_same_keys": self.s_overwrite,
+            "delivery_fast_receiver": self.s_delivery_fast,
+            "slow_receiver_isolation": self.s_slow,
+            "errors_and_timeouts": self.s_errors,
+            "outage_and_recovery": self.s_outage,
+            "prune_during_load": self.s_prune,
+            "restart_during_processing": self.s_restart,
+        }
+        results = {}
+        try:
+            for name, fn in scenarios.items():
+                if only and name not in only:
+                    continue
+                results[name] = await self.scenario(name, fn)
+        finally:
+            self.stop_service()
+            self.stop_receiver()
+        return results
+
+
+def environment(backend: str, pg_url: str) -> dict[str, Any]:
+    info: dict[str, Any] = {
+        "date": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "cpu_model": _cpu_model(),
+        "cpu_count": psutil.cpu_count(logical=True),
+        "memory_gib": round(psutil.virtual_memory().total / 1024**3, 1),
+        "sqlite": sqlite3.sqlite_version,
+    }
+    with contextlib.suppress(Exception):
+        info["commit"] = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=ROOT,
+            text=True,
+        ).strip()
+    if backend == "postgres":
+        from sqlalchemy import create_engine, text
+
+        engine = create_engine(pg_url)
+        with engine.connect() as conn:
+            info["postgres"] = conn.execute(text("SHOW server_version")).scalar_one()
+        engine.dispose()
+    return info
+
+
+def _cpu_model() -> str:
+    with contextlib.suppress(OSError):
+        for line in Path("/proc/cpuinfo").read_text().splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    return platform.processor() or "desconhecido"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter
+    )
+    parser.add_argument("--backend", choices=["sqlite", "postgres"], default="sqlite")
+    parser.add_argument("--profile", choices=sorted(PROFILES), default="smoke")
+    parser.add_argument("--only", nargs="*", help="rodar só estes cenários")
+    parser.add_argument(
+        "--topology",
+        choices=["serve", "split"],
+        default="serve",
+        help="serve: um processo (API+worker). split: API multiprocesso + workers separados",
+    )
+    parser.add_argument("--api-workers", type=int, default=3)
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument(
+        "--pg-url",
+        default=os.environ.get(
+            "MENSAGEIRO_BENCH_PG_URL",
+            "postgresql+psycopg://mensageiro:mensageiro@localhost/mensageiro_test",
+        ),
+    )
+    args = parser.parse_args()
+    if (
+        args.backend == "postgres"
+        and "@localhost" not in args.pg_url
+        and "@127.0.0.1" not in args.pg_url
+    ):
+        raise SystemExit("por segurança o benchmark só usa PostgreSQL local (o banco é apagado)")
+    profile = PROFILES[args.profile]
+    with tempfile.TemporaryDirectory(prefix="mensageiro-bench-") as tmp:
+        bench = Bench(
+            args.backend,
+            profile,
+            args.pg_url,
+            Path(tmp),
+            topology=args.topology,
+            api_workers=args.api_workers,
+            workers=args.workers,
+        )
+        results = asyncio.run(bench.run(args.only))
+    report = {
+        "backend": args.backend,
+        "profile": args.profile,
+        "profile_values": asdict(profile),
+        "service_config": {
+            "topology": args.topology,
+            "mode": "serve (API + worker num processo)"
+            if args.topology == "serve"
+            else f"api com {args.api_workers} processos + {args.workers} workers",
+            "concurrency": 64,
+            "per_host_concurrency": 32,
+            "poll_interval": 0.2,
+            "db_pool_size": 20,
+        },
+        "environment": environment(args.backend, args.pg_url),
+        "scenarios": results,
+    }
+    args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False))
+    print(f"resultado em {args.out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -6,16 +6,16 @@ import hmac
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from importlib import resources
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
+import anyio.to_thread
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from starlette.routing import Match
 
 from .. import __version__
 from ..crypto import is_valid_secret
@@ -84,6 +84,60 @@ class RotateBody(BaseModel):
         return value
 
 
+class _GuardAndMeasure:
+    def __init__(self, app: Any, services: Services) -> None:
+        self.app = app
+        self.settings = services.settings
+        self.metrics = services.metrics
+        self.paths: dict[Any, str] = {}
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        for name, value in scope["headers"]:
+            if name == b"content-length":
+                if value.isdigit() and int(value) > self.settings.max_body_bytes:
+                    response = JSONResponse(
+                        {"error": "payload_too_large", "message": "corpo maior que o limite"},
+                        status_code=413,
+                    )
+                    await response(scope, receive, send)
+                    return
+                break
+        status = 500
+        t0 = time.perf_counter()
+
+        async def send_wrapper(message: Any) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            route = self._route(scope)
+            self.metrics.http_requests.labels(
+                method=scope["method"], route=route, status=str(status)
+            ).inc()
+            self.metrics.http_latency.labels(route=route).observe(time.perf_counter() - t0)
+
+    def _route(self, scope: Any) -> str:
+        endpoint = scope.get("endpoint")
+        if endpoint is None:
+            return "unmatched"
+        path = self.paths.get(endpoint)
+        if path is None:
+            path = "unmatched"
+            for r in scope["app"].router.routes:
+                if getattr(r, "endpoint", None) is endpoint:
+                    path = getattr(r, "path", "unmatched")
+                    break
+            self.paths[endpoint] = path
+        return path
+
+
 def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     settings = services.settings
     repo = services.repo
@@ -93,6 +147,8 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         state["loop"] = asyncio.get_running_loop()
+        pool = settings.threadpool_size or (8 if services.db.is_sqlite else 40)
+        anyio.to_thread.current_default_thread_limiter().total_tokens = pool
         task = None
         if run_worker:
             from ..worker import Worker
@@ -121,29 +177,8 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     )
 
     # ------------------------------------------------------------ middleware
-    @app.middleware("http")
-    async def guard_and_measure(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        length = request.headers.get("content-length")
-        if length and length.isdigit() and int(length) > settings.max_body_bytes:
-            return JSONResponse(
-                {"error": "payload_too_large", "message": "corpo maior que o limite configurado"},
-                status_code=413,
-            )
-        route = "unmatched"
-        for r in request.app.router.routes:
-            match, _ = r.matches(request.scope)
-            if match == Match.FULL:
-                route = getattr(r, "path", "unmatched")
-                break
-        t0 = time.perf_counter()
-        response = await call_next(request)
-        services.metrics.http_requests.labels(
-            method=request.method, route=route, status=str(response.status_code)
-        ).inc()
-        services.metrics.http_latency.labels(route=route).observe(time.perf_counter() - t0)
-        return response
+    # ASGI puro (BaseHTTPMiddleware custa caro por requisição): limite de corpo + métricas.
+    app.add_middleware(_GuardAndMeasure, services=services)
 
     @app.exception_handler(ServiceError)
     async def service_error(_: Request, exc: ServiceError) -> JSONResponse:
@@ -309,6 +344,19 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         notify_worker()
         return data
 
+    @app.post("/v1/bulk/retry", dependencies=auth, tags=["webhooks"])
+    def bulk_retry(
+        f: Annotated[Filters, Depends(filters_dep)],
+        limit: Annotated[int, Query(ge=1, le=100_000)] = 10_000,
+    ) -> dict[str, int]:
+        """Antecipa as pendentes filtradas (ex.: ``?host=api.cliente.com`` após uma queda)."""
+        if f.status and f.status != ["pending"]:
+            raise ServiceError("bulk retry só se aplica a status pending")
+        updated = repo.retry_bulk(f, limit)
+        if updated:
+            notify_worker()
+        return {"updated": updated}
+
     @app.delete("/v1/webhooks/{key}", dependencies=auth, tags=["webhooks"])
     def cancel_webhook(key: KeyParam) -> dict[str, Any]:
         return repo.cancel(key)
@@ -407,3 +455,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         )
 
     return app
+
+
+def app_from_env() -> FastAPI:
+    """Fábrica usada pelo uvicorn com vários processos (``MENSAGEIRO_API_WORKERS``)."""
+    from ..config import Settings
+    from ..services import build_services
+
+    return create_app(build_services(Settings()))

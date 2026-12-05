@@ -24,7 +24,7 @@ import urllib.request
 IMAGE = sys.argv[1] if len(sys.argv) > 1 else "mensageiro:dev"
 API_PORT = 18080
 RX_PORT = 18081
-TOKEN = "smoke-token"  # noqa: S105
+TOKEN = "smoke-token"
 received: list[tuple[dict[str, str], bytes]] = []
 
 
@@ -47,7 +47,7 @@ def call(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
         headers={"authorization": f"Bearer {TOKEN}", "content-type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read() or b"{}")
@@ -71,11 +71,22 @@ def main() -> None:
     name = f"mensageiro-smoke-{int(time.time())}"
     subprocess.run(
         [
-            "docker", "run", "-d", "--rm", "--name", name, "--network", "host",
-            "-e", f"MENSAGEIRO_API_TOKENS={TOKEN}",
-            "-e", f"MENSAGEIRO_PORT={API_PORT}",
-            "-e", "MENSAGEIRO_POLL_INTERVAL=0.2",
-            IMAGE, "serve",
+            "docker",
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            name,
+            "--network",
+            "host",
+            "-e",
+            f"MENSAGEIRO_API_TOKENS={TOKEN}",
+            "-e",
+            f"MENSAGEIRO_PORT={API_PORT}",
+            "-e",
+            "MENSAGEIRO_POLL_INTERVAL=0.2",
+            IMAGE,
+            "serve",
         ],
         check=True,
     )
@@ -91,17 +102,29 @@ def main() -> None:
             },
         )
         assert status == 201 and data["revision"] == 1, (status, data)
-        wait(lambda: call("GET", "/v1/webhooks/order:smoke")[1]["status"] == "delivered",
-             20, "webhook não foi entregue")
+        wait(
+            lambda: call("GET", "/v1/webhooks/order:smoke")[1]["status"] == "delivered",
+            20,
+            "webhook não foi entregue",
+        )
         headers, body = received[0]
         _, secret = call("GET", "/v1/webhooks/order:smoke/secret")
         key = base64.b64decode(secret["secret"].removeprefix("whsec_"))
         signed = f"{headers['webhook-id']}.{headers['webhook-timestamp']}.".encode() + body
         expected = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
         assert f"v1,{expected}" in headers["webhook-signature"].split(" "), "assinatura inválida"
-        assert call("PUT", "/v1/webhooks/order:smoke", {
-            "url": f"http://127.0.0.1:{RX_PORT}/cb", "payload": {"x": 1}, "source_version": 0,
-        })[0] == 409
+        assert (
+            call(
+                "PUT",
+                "/v1/webhooks/order:smoke",
+                {
+                    "url": f"http://127.0.0.1:{RX_PORT}/cb",
+                    "payload": {"x": 1},
+                    "source_version": 0,
+                },
+            )[0]
+            == 409
+        )
         assert call("GET", "/v1/alerts")[0] == 200
         assert call("GET", "/health")[0] == 200
         print("smoke test OK")

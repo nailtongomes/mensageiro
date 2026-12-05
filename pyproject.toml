@@ -4,7 +4,6 @@ version = "0.1.0"
 description = "Fila persistente de webhooks com sobrescrita por chave: entrega sempre a versão mais recente."
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "MIT" }
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
@@ -51,7 +50,8 @@ ignore = ["S101", "S311", "RUF001", "RUF002", "RUF003", "B008"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S", "B017"]
-"bench/**" = ["S"]
+"bench/**" = ["S", "ASYNC110", "ASYNC230", "E501"]
+"scripts/**" = ["S"]
 "src/mensageiro/migrations/**" = ["E501"]
 
 [tool.mypy]

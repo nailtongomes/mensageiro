@@ -74,6 +74,10 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"  # noqa: S104 - serviço roda em container
     port: int = 8080
     http_limit_concurrency: int | None = None
+    # Processos da API no modo "api" (escala com núcleos; ideal com PostgreSQL).
+    api_workers: int = 1
+    # Threads que executam as rotas síncronas. None = 8 no SQLite, 40 no PostgreSQL.
+    threadpool_size: int | None = None
     log_level: str = "info"
 
     # --- Retenção / prune ------------------------------------------------

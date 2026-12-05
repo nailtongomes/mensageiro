@@ -18,7 +18,6 @@ ARG VERSION=dev
 LABEL org.opencontainers.image.title="mensageiro" \
       org.opencontainers.image.description="Fila persistente de webhooks com sobrescrita por chave" \
       org.opencontainers.image.source="https://github.com/nailtongomes/mensageiro" \
-      org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.version="${VERSION}"
 RUN useradd --uid 10001 --create-home app && mkdir -p /data && chown app:app /data
 COPY --from=build /app/.venv /app/.venv

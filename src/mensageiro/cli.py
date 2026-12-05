@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import signal
 import sys
 
@@ -36,13 +37,31 @@ def _run_http(settings: Settings, run_worker: bool) -> None:
     from .services import build_services
 
     _require_tokens(settings)
-    services = build_services(settings)
-    app = create_app(services, run_worker=run_worker)
     limit = settings.http_limit_concurrency
     if limit is None and settings.is_sqlite:
         limit = 64  # SQLite: um escritor por vez; limitar evita filas longas de busy_timeout
+    target: object
+    workers = None
+    if settings.api_workers > 1 and not run_worker:
+        # Vários processos: migra uma vez aqui e cada processo monta seus serviços.
+        from .db import Database, migrate
+
+        if settings.auto_migrate:
+            db = Database(settings)
+            migrate(db)
+            db.dispose()
+        os.environ["MENSAGEIRO_AUTO_MIGRATE"] = "false"
+        target, workers = "mensageiro.api.app:app_from_env", settings.api_workers
+    else:
+        if settings.api_workers > 1:
+            logging.getLogger(__name__).warning(
+                "MENSAGEIRO_API_WORKERS só vale no modo api; serve usa um processo"
+            )
+        target = create_app(build_services(settings), run_worker=run_worker)
     uvicorn.run(
-        app,
+        target,
+        factory=workers is not None,
+        workers=workers,
         host=settings.host,
         port=settings.port,
         log_level=settings.log_level,

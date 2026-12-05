@@ -1,0 +1,153 @@
+# Operação
+
+## Modos de execução
+
+A mesma imagem roda em três modos:
+
+| Modo | Uso |
+|---|---|
+| `serve` | API e worker no mesmo processo. Instalação simples (SQLite). |
+| `api` | Somente API. Com `MENSAGEIRO_API_WORKERS=N`, sobe N processos (PostgreSQL). |
+| `worker` | Somente entregas e manutenção. Rode quantos quiser com PostgreSQL. |
+
+Outros comandos: `migrate`, `maintenance` (uma rodada de prune agora), `gen-token`, `gen-key` e
+`reencrypt-secrets` (recifra os secrets após trocar a chave mestra).
+
+## Instalação simples (SQLite) com Caddy e cloudflared
+
+```bash
+cd deploy
+cp .env.example .env    # preencha MENSAGEIRO_API_TOKENS, MENSAGEIRO_ENCRYPTION_KEYS e CLOUDFLARE_TUNNEL_TOKEN
+docker compose -f compose.sqlite.yml up -d
+```
+
+- No painel da Cloudflare (Zero Trust › Networks › Tunnels), aponte o hostname público para
+  `http://caddy:80`.
+- O [Caddyfile](../deploy/Caddyfile) limita o corpo a 4 MB e esconde `/metrics` do público.
+  Proteja `/dashboard` com Cloudflare Access se quiser uma segunda barreira além do token.
+- **SQLite: uma instância.** Use volume local; não use filesystem de rede (NFS, SMB, EFS) e não
+  rode duas instâncias sobre o mesmo arquivo.
+
+## Para crescer (PostgreSQL)
+
+```bash
+docker compose -f compose.postgres.yml up -d --scale worker=3
+```
+
+API e workers escalam horizontalmente. A reserva usa `FOR UPDATE SKIP LOCKED`, a manutenção roda
+em um só worker por vez (advisory lock) e as migrations também usam advisory lock, então várias
+réplicas podem subir juntas. Regras e contratos são os mesmos do SQLite: a mesma suíte de testes
+roda nos dois bancos.
+
+Migração de SQLite para PostgreSQL: não há ferramenta automática. Como só importa o último
+estado, o caminho simples é apontar o cliente para a instalação nova e republicar o estado
+atual (o exemplo Flask faz isso com a marca de sincronização). Mantenha a antiga ativa até
+drenar.
+
+## Configuração
+
+Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
+
+| Variável | Padrão | Descrição |
+|---|---|---|
+| `API_TOKENS` | — (obrigatório) | Tokens aceitos, separados por vírgula |
+| `ENCRYPTION_KEYS` | gera `/data/encryption.key` | Chaves Fernet separadas por vírgula; a primeira cifra, todas decifram |
+| `DATABASE_URL` | `sqlite:////data/mensageiro.db` | Ou `postgresql+psycopg://usuario:senha@host/banco` |
+| `SUCCESS_STATUS_CODES` | `200` | Códigos que confirmam entrega (o cliente pode sobrescrever por chave) |
+| `RETRY_SCHEDULE` | `60,300,1800,7200,21600` | Degraus do backoff em segundos; o último se repete |
+| `RETRY_MAX_INTERVAL` | `21600` | Teto do intervalo |
+| `RETRY_JITTER` | `0.2` | Variação aleatória ±20% |
+| `TTL_SECONDS` | `604800` | Prazo para entregar cada revisão (7 dias) |
+| `MAX_ATTEMPTS` | vazio | Sem limite de tentativas: vale o prazo |
+| `TIMEOUT_SECONDS` | `10` | Timeout total de cada envio |
+| `CONCURRENCY` | `32` | Envios simultâneos por worker |
+| `PER_HOST_CONCURRENCY` | `8` | Envios simultâneos por destino: um destino lento não bloqueia os outros |
+| `MAX_PAYLOAD_BYTES` / `MAX_BODY_BYTES` | 1 MiB / 2 MiB | Limites de entrada |
+| `ALLOWED_HOSTS` | vazio (qualquer) | Restringe destinos (`api.x.com,.parceiro.com`) |
+| `API_WORKERS` | `1` | Processos da API no modo `api` |
+| `HTTP_LIMIT_CONCURRENCY` | 64 no SQLite | Requisições HTTP simultâneas |
+| `METRICS_PUBLIC` | `false` | `/metrics` sem token |
+
+Política de entrega, retenção e alertas: ver as seções abaixo e
+[`config.py`](../src/mensageiro/config.py), que lista todas as opções.
+
+Não há pausa automática por falhas prolongadas: uma chave só sai de `pending` por entrega,
+cancelamento ou prazo.
+
+## Retenção, auto prune e janela de deduplicação
+
+A limpeza é automática, incremental (lotes de `PRUNE_BATCH`, a cada `MAINTENANCE_INTERVAL`
+segundos) e configurável:
+
+| O quê | Quando sai | Variável |
+|---|---|---|
+| Tentativas de entrega | Após 3 dias, e no máximo 20 por chave | `ATTEMPT_RETENTION_SECONDS`, `MAX_ATTEMPTS_KEPT_PER_KEY` |
+| Trecho da resposta do destino | Só de falhas, até 1 KiB | `RESPONSE_EXCERPT_BYTES` |
+| Payloads de revisões substituídas | Imediatamente: só a revisão atual tem payload | — |
+| Histórico resumido de revisões | No máximo 20 por chave | `MAX_REVISIONS_KEPT_PER_KEY` |
+| Payload, labels, tentativas e histórico de chaves finalizadas (`delivered`, `cancelled`, `expired`) | 7 dias após finalizar | `TERMINAL_RETENTION_SECONDS` |
+| Registro mínimo (chave, status, revisão, `source_version`, hash, secret cifrado) | 30 dias após finalizar | `DEDUP_WINDOW_SECONDS` |
+
+**Uma revisão atual pendente nunca é apagada por idade.** Ela fica em `pending` até ser
+entregue, cancelada ou expirar pelo prazo. Expirada, mantém o payload pelos 7 dias de retenção,
+e `/retry` pode reabri-la nesse período.
+
+### A janela de deduplicação
+
+Deduplicação eterna e remoção completa dos registros são requisitos incompatíveis. Por isso:
+
+- **Durante 30 dias após finalizar** (padrão), o registro mínimo continua lá: um PUT repetido é
+  reconhecido como repetição, e uma `source_version` antiga recebe `409`.
+- **Depois da janela**, a chave some por completo. Reutilizá-la cria uma solicitação nova
+  (revisão 1), mesmo com o conteúdo idêntico ao antigo.
+
+Se o seu cliente pode reenviar estados muito antigos, aumente `DEDUP_WINDOW_SECONDS` ou use
+chaves que nunca se repetem.
+
+### SQLite: checkpoint e espaço em disco
+
+Apagar linhas não reduz o arquivo na hora. O serviço:
+
+- usa `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout`, transações curtas e um único
+  escritor por processo;
+- cria o banco com `auto_vacuum=INCREMENTAL` e, a cada `SQLITE_CHECKPOINT_INTERVAL` (5 min), roda
+  `wal_checkpoint(TRUNCATE)` (o WAL não cresce sem limite), `incremental_vacuum` (devolve páginas
+  livres ao sistema de arquivos aos poucos) e `PRAGMA optimize`.
+
+`mensageiro maintenance` força uma rodada completa. Um `VACUUM` completo (bloqueante) só é
+necessário em casos extremos; rode com o serviço parado.
+
+## Backup
+
+- **SQLite:** com o serviço rodando, use `sqlite3 /data/mensageiro.db ".backup /backup/m.db"` (ou
+  Litestream). Copiar o arquivo enquanto ele está aberto pode gerar uma cópia inconsistente.
+- **PostgreSQL:** `pg_dump` ou o backup do seu provedor.
+- **Guarde `MENSAGEIRO_ENCRYPTION_KEYS`** (ou `/data/encryption.key`) separado do backup. Sem ela,
+  os secrets não podem ser decifrados.
+
+## Trocar a chave de criptografia
+
+1. `MENSAGEIRO_ENCRYPTION_KEYS=<nova>,<antiga>` e reinicie.
+2. `mensageiro reencrypt-secrets`.
+3. Remova a antiga da variável e reinicie.
+
+## Alertas no celular
+
+Defina `MENSAGEIRO_ALERT_WEBHOOK_URL` para receber notificações quando um alerta começa, se
+repete (a cada 6h) ou se resolve:
+
+- `ALERT_WEBHOOK_FORMAT=text`: texto puro, por exemplo `https://ntfy.sh/<tópico-secreto>`;
+- `slack`: `{"text": ...}` (Slack, Mattermost, Google Chat e Discord com `/slack`);
+- `json`: corpo estruturado com o alerta completo.
+
+A lista de alertas e os limiares estão em [observabilidade.md](observabilidade.md).
+
+## Checklist do dia a dia (5 minutos)
+
+1. Abra `/dashboard`: o selo do topo deve estar "saudável".
+2. Se houver alerta `destination_failing:<host>`, o destino está fora. Quando voltar, use
+   `POST /v1/bulk/retry?host=<host>` para não esperar o backoff.
+3. `expired_recently` significa notificações que não chegaram em 7 dias. Avalie e use `/retry`
+   se ainda fizer sentido.
+4. Atualizações: o Dependabot abre PRs semanais. Se o CI passar, faça merge e crie uma tag
+   `vX.Y.Z`; o release publica a imagem.

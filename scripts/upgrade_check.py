@@ -15,7 +15,7 @@ import urllib.error
 import urllib.request
 
 PORT = 18090
-TOKEN = "upgrade-token"  # noqa: S105
+TOKEN = "upgrade-token"
 KEYS = [f"upgrade:{i}" for i in range(20)]
 
 
@@ -27,7 +27,7 @@ def call(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
         headers={"authorization": f"Bearer {TOKEN}", "content-type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as exc:
         return exc.code, json.loads(exc.read() or b"{}")
@@ -40,8 +40,8 @@ def start(project: str) -> subprocess.Popen[bytes]:
         "MENSAGEIRO_PORT": str(PORT),
         "MENSAGEIRO_HOST": "127.0.0.1",
     }
-    proc = subprocess.Popen(  # noqa: S603
-        ["uv", "run", "--project", project, "--no-dev", "mensageiro", "api"],  # noqa: S607
+    proc = subprocess.Popen(
+        ["uv", "run", "--project", project, "--no-dev", "mensageiro", "api"],
         env=env,
     )
     for _ in range(120):

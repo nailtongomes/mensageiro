@@ -48,6 +48,9 @@ class Worker:
         self._inflight: set[asyncio.Task[None]] = set()
         self._host_counts: Counter[str] = Counter()
         self._stop = asyncio.Event()
+        # Resultados aguardando gravação: a escritora grava tudo o que acumulou numa transação.
+        self._results: list[tuple[Claim, AttemptResult, asyncio.Future[str]]] = []
+        self._results_ready = asyncio.Event()
 
     def notify(self) -> None:
         """Acorda o loop (chamado pela API no modo ``serve`` após um PUT)."""
@@ -72,6 +75,7 @@ class Worker:
             transport=self.transport,
             headers={"user-agent": f"{s.user_agent}/{__version__}"},
         ) as client:
+            writer = asyncio.create_task(self._result_writer())
             background = [asyncio.create_task(self._heartbeat_loop())]
             if self.run_maintenance:
                 background.append(asyncio.create_task(self._maintenance_loop()))
@@ -80,6 +84,9 @@ class Worker:
                 await self._loop(client)
             finally:
                 await self._drain()
+                writer.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await writer
                 for task in background:
                     task.cancel()
                 for task in background:
@@ -132,8 +139,11 @@ class Worker:
 
     async def _deliver(self, client: httpx.AsyncClient, claim: Claim) -> None:
         result = await self.send(client, claim)
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self._results.append((claim, result, future))
+        self._results_ready.set()
         try:
-            outcome = await asyncio.to_thread(self.repo.record_attempt, claim, result)
+            outcome = await future
         except Exception:
             # A reserva expira sozinha e a entrega é tentada de novo (at-least-once).
             log.exception("falha ao registrar resultado de %s", claim.key)
@@ -149,6 +159,26 @@ class Worker:
                 outcome,
                 result.error or result.status_code,
             )
+
+    async def _result_writer(self, max_batch: int = 256) -> None:
+        """Grava resultados em lote: uma transação para tudo o que chegou desde a última."""
+        while True:
+            await self._results_ready.wait()
+            self._results_ready.clear()
+            while self._results:
+                batch, self._results = self._results[:max_batch], self._results[max_batch:]
+                try:
+                    outcomes = await asyncio.to_thread(
+                        self.repo.record_attempts, [(c, r) for c, r, _ in batch]
+                    )
+                except Exception as exc:
+                    for _, _, fut in batch:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                    continue
+                for (_, _, fut), outcome in zip(batch, outcomes, strict=True):
+                    if not fut.done():
+                        fut.set_result(outcome)
 
     async def send(self, client: httpx.AsyncClient, claim: Claim) -> AttemptResult:
         timestamp = int(time.time())

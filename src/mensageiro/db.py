@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -25,6 +26,10 @@ class Database:
         self.engine = make_engine(settings)
         self.dialect = self.engine.dialect.name
         self.is_sqlite = self.dialect == "sqlite"
+        # SQLite aceita um escritor por vez. Serializar no processo evita que dezenas de
+        # threads disputem o lock do arquivo (e o GIL) e estourem o busy_timeout; o
+        # busy_timeout continua cobrindo a disputa entre processos.
+        self._write_lock = threading.RLock()
 
     @contextmanager
     def read(self) -> Iterator[Connection]:
@@ -34,9 +39,12 @@ class Database:
     @contextmanager
     def write(self) -> Iterator[Connection]:
         """Transação de escrita. No SQLite usa BEGIN IMMEDIATE para evitar upgrade de lock."""
-        with self.engine.connect() as conn:
-            if self.is_sqlite:
-                conn.execution_options(sqlite_immediate=True)
+        if not self.is_sqlite:
+            with self.engine.connect() as conn, conn.begin():
+                yield conn
+            return
+        with self._write_lock, self.engine.connect() as conn:
+            conn.execution_options(sqlite_immediate=True)
             with conn.begin():
                 yield conn
 
