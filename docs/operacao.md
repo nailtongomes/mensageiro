@@ -110,6 +110,12 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `AUTH_BAN_ALLOWLIST` | loopback e redes privadas | IPs ou redes CIDR nunca banidos |
 | `CLIENT_IP_HEADER` | vazio | Cabeçalho com o IP real (`CF-Connecting-IP` atrás do Cloudflare Tunnel) |
 | `AUTH_BAN_REFRESH_SECONDS` | `10` | Releitura dos banimentos do banco (vários processos, `mensageiro unban`) |
+| `BACKUP_INTERVAL_SECONDS` | `86400` | Backup automático do SQLite a cada N segundos (`0` desliga, [D-54](decisoes.md)) |
+| `BACKUP_KEEP` | `7` | Cópias automáticas guardadas |
+| `BACKUP_DIR` | `<DATA_DIR>/backup` | Pasta das cópias e do `ultimo-backup.json` |
+| `BACKUP_BEFORE_MIGRATE` | `true` | Cópia `pre-migracao-*` antes de migrar um banco SQLite com dados |
+| `ALERT_DISK_FREE_PERCENT` | `10` | Alerta `disk_low` abaixo desse percentual livre no volume de `DATA_DIR` ([D-55](decisoes.md)) |
+| `CONFIG_WARNINGS_IGNORE` | vazio | Códigos de `config_warning` aceitos (ex.: `public_url`) |
 
 Política de entrega, retenção e alertas: ver as seções abaixo e
 [`config.py`](../src/mensageiro/config.py), que lista todas as opções.
@@ -267,7 +273,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.0.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.1.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -295,15 +301,51 @@ legítimo foi banido por um token trocado, corrija o token na origem **antes** d
 
 ## Backup
 
-- **SQLite:** com o serviço rodando, `mensageiro backup /backup/mensageiro-$(date +%F).db` faz a
-  cópia online (API de backup do SQLite), roda `PRAGMA integrity_check` na cópia e só então a
-  coloca no nome final. Dentro do contêiner:
-  `docker compose exec mensageiro mensageiro backup /data/backup/m.db`. Litestream também serve.
-  Copiar o arquivo enquanto ele está aberto pode gerar uma cópia inconsistente. Pedidos ainda no
-  spool local (`GET /v1/spool`) não entram no backup.
+- **SQLite, automático ([D-54](decisoes.md)):** uma vez por dia o serviço copia o banco em uso
+  (API de backup do SQLite, num passo só), roda `PRAGMA integrity_check` na cópia e guarda as 7
+  mais recentes em `/data/backup/mensageiro-AAAAMMDD-HHMMSS.db`. O resultado da última tentativa
+  fica em `/data/backup/ultimo-backup.json`. Se falhar, o alerta `backup_failed` acende e o
+  serviço tenta de novo em até 1 hora; sem cópia boa há mais de 2 dias, acende `backup_stale`.
+- **Antes de cada migration**, num banco que já tem dados, sai uma cópia
+  `/data/backup/pre-migracao-<de>-para-<até>-*.db` (ficam as 3 últimas). Se essa cópia falhar, a
+  migration não roda e o serviço não sobe: confira o espaço em disco.
+- **Fora do servidor:** as cópias ficam no mesmo volume do banco. Elas protegem de erro de
+  software, de migration ou de corrupção, mas não da perda do disco. Sincronize `/data/backup`
+  para fora (rclone, restic, o snapshot do provedor) e guarde a chave de criptografia em outro
+  lugar.
+- **Manual**, com o serviço rodando: `mensageiro backup /backup/mensageiro-$(date +%F).db` (a mesma
+  cópia conferida). Dentro do contêiner:
+  `docker compose exec mensageiro mensageiro backup /data/backup/manual.db`. Copiar o arquivo
+  enquanto ele está aberto pode gerar uma cópia inconsistente. Pedidos ainda no spool local
+  (`GET /v1/spool`) não entram no backup.
+- **Restaurar:** pare o serviço, troque `/data/mensageiro.db` pela cópia (apague
+  `mensageiro.db-wal` e `mensageiro.db-shm`), use a imagem da versão em que a cópia foi feita (uma
+  `pre-migracao-*` volta para a versão anterior) e suba.
 - **PostgreSQL:** `pg_dump` ou o backup do seu provedor.
 - **Guarde `MENSAGEIRO_ENCRYPTION_KEYS`** (ou `/data/encryption.key`) separado do backup. Sem ela,
-  os secrets não podem ser decifrados.
+  os secrets não podem ser decifrados. O alerta `config_warning` (`encryption_key_in_volume`)
+  lembra disso enquanto a chave só existir no volume.
+
+## Disco, logs e avisos de configuração
+
+- **Disco ([D-55](decisoes.md)):** o alerta `disk_low` acende com menos de 10% livre no volume de
+  `/data` (banco, spool e backups) e fica crítico abaixo de 5%. A métrica
+  `mensageiro_disk_free_ratio` mostra o mesmo no Prometheus.
+- **Logs ([D-56](decisoes.md)):** todos os serviços dos compose usam o driver `json-file` com
+  rotação, até 3 arquivos de 10 MiB cada. Se você monta o seu próprio compose, copie o bloco
+  `x-logging`.
+- **Avisos de configuração:** na partida, o log mostra `configuração a revisar [<código>]`, e o
+  alerta `config_warning` fica aceso até corrigir. Os códigos:
+
+  | Código | O que significa |
+  |---|---|
+  | `weak_token` | Token com menos de 24 caracteres ou de exemplo (`troque...`) |
+  | `encryption_key_in_volume` | Sem `ENCRYPTION_KEYS`: a chave só existe no volume |
+  | `public_url` | Sem `PUBLIC_URL`: o link compartilhado usa o endereço da requisição |
+  | `client_ip_header` | Chega `CF-Connecting-IP` (ou parecido) de rede privada e `CLIENT_IP_HEADER` está vazio: o banimento não protege nada |
+  | `backup_disabled` | SQLite com `BACKUP_INTERVAL_SECONDS=0` |
+
+  Para aceitar um aviso de propósito: `MENSAGEIRO_CONFIG_WARNINGS_IGNORE=public_url`.
 
 ## Trocar a chave de criptografia
 
@@ -334,5 +376,9 @@ A lista de alertas e os limiares estão em [observabilidade.md](observabilidade.
    terminal (ou conflitos do spool). Libere os falsos positivos e descarte o resto.
 5. Um cliente desativou a integração ou trocou de URL: filtre por `user_id` ou prefixo de URL e
    use **Abortar pendentes** (ou **Exportar e assumir envio** para mandar por outro meio).
-6. Atualizações: o Dependabot abre PRs semanais. Se o CI passar, faça merge e crie uma tag
-   `vX.Y.Z`; o release publica a imagem.
+6. Atualizações: o Dependabot abre PRs (dependências Python toda semana; imagens e actions todo
+   mês). Se o CI passar, faça merge. Para lançar, suba a versão e o `CHANGELOG.md` e use o botão
+   *Run workflow* do workflow `release` ([release](release.md)). Se a issue "Varredura semanal"
+   aparecer, há CVE com correção na imagem publicada.
+7. Uma vez por mês, confira se a sincronização de `/data/backup` para fora do servidor está em
+   dia.

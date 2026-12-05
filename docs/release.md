@@ -1,7 +1,8 @@
 # Release e versões
 
-Cada versão é uma tag `vX.Y.Z` no `main`. A tag dispara o workflow `release`, que roda a suíte, o
-teste de atualização a partir da versão anterior e o benchmark. Se tudo passar, ele publica a
+Cada versão é uma tag `vX.Y.Z` no `main`. O workflow `release` (pelo botão *Run workflow* ou por
+um `git push` da tag) roda a suíte, o teste de atualização a partir da versão anterior e o
+benchmark. Se tudo passar, ele publica a
 imagem multi-arquitetura (amd64 e arm64) em `ghcr.io/nailtongomes/mensageiro`, com SBOM,
 proveniência e atestado, e cria a release no GitHub (D-53).
 
@@ -24,7 +25,7 @@ versão exata (`:1.2.3`) no compose. Atualizar é trocar a tag de propósito, de
 `CHANGELOG.md`. Evite `latest`: um `docker compose pull` não deve trocar a versão sem você saber.
 
 Para fixar também o conteúdo (imune a uma tag republicada), use o digest que aparece na release:
-`ghcr.io/nailtongomes/mensageiro:1.0.0@sha256:...`.
+`ghcr.io/nailtongomes/mensageiro:1.1.0@sha256:...`.
 
 ## Como lançar
 
@@ -32,32 +33,50 @@ Para fixar também o conteúdo (imune a uma tag republicada), use o digest que a
    suba a versão em `pyproject.toml` e `src/mensageiro/__init__.py` (o teste
    `test_version_is_consistent_and_in_changelog` confere os três), depois rode `uv lock`.
 2. Faça o merge com o CI verde.
-3. Crie a tag no commit do merge e envie:
+3. Lance pelo GitHub ([D-56](decisoes.md)): aba **Actions** → workflow **release** → **Run
+   workflow**, com a branch `main`. O workflow lê a versão do `pyproject.toml`, confere a seção
+   no `CHANGELOG.md` e recusa uma versão que já tem tag. A tag `vX.Y.Z` só é criada no fim,
+   junto com a release, se tudo passar. Pelo celular (app do GitHub) ou pela linha de comando:
 
    ```bash
-   git checkout main && git pull
+   gh workflow run release.yml --ref main
+   ```
+
+   Também vale criar e enviar a tag do commit do merge, como antes:
+
+   ```bash
+   git tag -a vX.Y.Z -m "mensageiro X.Y.Z" <commit-do-merge>
    ```
 
    ```bash
-   git tag -a v1.0.0 -m "mensageiro 1.0.0"
-   ```
-
-   ```bash
-   git push origin v1.0.0
+   git push origin vX.Y.Z
    ```
 
 4. Acompanhe o workflow `release`. A imagem e a release aparecem no fim.
 
+## Manutenção contínua
+
+- O Dependabot abre PRs das dependências Python (semanal), das GitHub Actions e das imagens do
+  Dockerfile e dos compose (mensal). A imagem do mensageiro e as versões maiores do PostgreSQL
+  ficam de fora: atualizar o PostgreSQL de versão maior exige dump e restore.
+- O workflow `varredura semanal` passa a imagem da última release pelo Trivy e as dependências
+  travadas pelo pip-audit toda segunda. Achou algo com correção: abre (ou comenta) a issue
+  "Varredura semanal: vulnerabilidades com correção disponível". Se for só pacote do Debian,
+  basta lançar uma versão patch (o build aplica o `apt-get upgrade`). Quando a varredura volta
+  a passar, a issue é fechada sozinha.
+
 ## Atualizar a produção
 
-1. Faça o backup (`mensageiro backup`, ou `pg_dump` no PostgreSQL) e guarde
-   `MENSAGEIRO_ENCRYPTION_KEYS` à parte.
+1. Com SQLite, a partir da 1.1.0 a cópia antes da migration é automática
+   (`/data/backup/pre-migracao-*`, [D-54](decisoes.md)); confira se há espaço em disco. Com
+   PostgreSQL, faça o `pg_dump`. Guarde `MENSAGEIRO_ENCRYPTION_KEYS` à parte.
 2. Troque a tag da imagem no compose e rode `docker compose pull && docker compose up -d`. As
    migrations rodam na partida (`MENSAGEIRO_AUTO_MIGRATE`, ligado por padrão), e `/ready` fica
    `503` até terminarem.
 3. Confira: `GET /health` (versão nova), `POST /v1/smoke` (`200`) e, se quiser,
    `mensageiro adequacy` contra a URL de produção.
-4. Para voltar: pare o serviço, restaure o backup e suba a tag anterior.
+4. Para voltar: pare o serviço, restaure a cópia `pre-migracao-*` (ou o `pg_dump`) e suba a tag
+   anterior (ver [operação](operacao.md#backup)).
 
 ## Antes da primeira produção: a demo
 

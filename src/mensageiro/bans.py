@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import delete, insert, select
 
 from .schema import ip_bans
+from .upkeep import proxy_header_in
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -60,13 +61,26 @@ class Bans:
         self._banned: set[str] = set()
         self._failures: dict[str, deque[int]] = {}
         self._lock = threading.Lock()
+        # Cabeçalho de IP real de um proxy visto vindo de rede privada sem CLIENT_IP_HEADER
+        # configurado (aviso client_ip_header, D-55). Só procura até achar uma vez.
+        self.proxy_header_seen: str | None = None
 
     @property
     def enabled(self) -> bool:
         return self.max_failures > 0
 
     def ip_of(self, scope: Any) -> str:
-        return client_ip(scope, self.header)
+        ip = client_ip(scope, self.header)
+        if self.header is None and self.proxy_header_seen is None and self.exempt(ip):
+            seen = proxy_header_in(scope.get("headers"))
+            if seen:
+                self.proxy_header_seen = seen
+                log.warning(
+                    "requisição de rede privada com o cabeçalho %s e "
+                    "MENSAGEIRO_CLIENT_IP_HEADER vazio: o banimento só vê o IP do proxy",
+                    seen,
+                )
+        return ip
 
     def exempt(self, ip: str) -> bool:
         try:

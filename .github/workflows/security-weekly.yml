@@ -1,0 +1,113 @@
+name: varredura semanal
+
+# Vulnerabilidades novas aparecem sem ninguém mexer no código (D-56). Toda semana, a imagem da
+# última release e as dependências travadas dela passam pelo Trivy e pelo pip-audit. Se aparecer
+# algo com correção, abre (ou atualiza) uma issue; quando a varredura volta a passar, fecha.
+on:
+  schedule:
+    - cron: "23 8 * * 1"  # segunda, 08:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  packages: read
+
+concurrency:
+  group: security-weekly
+  cancel-in-progress: true
+
+env:
+  TITLE: "Varredura semanal: vulnerabilidades com correção disponível"
+
+jobs:
+  scan:
+    name: imagem e dependências da última release
+    runs-on: ubuntu-24.04
+    steps:
+      - id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          if [ -z "${tag}" ]; then
+            echo "Nenhuma release publicada ainda: varredura do código da main." >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "Release ${tag}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.release.outputs.tag || github.sha }}
+      - uses: astral-sh/setup-uv@v7
+      - uses: docker/login-action@v4
+        if: steps.release.outputs.tag != ''
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: imagem a verificar
+        id: image
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          if [ -n "${TAG}" ]; then
+            image="ghcr.io/${GITHUB_REPOSITORY}:${TAG#v}"
+            docker pull "${image}"
+          else
+            image="mensageiro:main"
+            docker build -t "${image}" .
+          fi
+          echo "image=${image}" >> "${GITHUB_OUTPUT}"
+      - name: pip-audit e Trivy
+        id: scan
+        env:
+          IMAGE: ${{ steps.image.outputs.image }}
+        run: |
+          set +e
+          uv export --frozen --no-dev --no-hashes --no-emit-project -o requirements.txt
+          uvx pip-audit --strict -r requirements.txt > pip-audit.txt 2>&1
+          audit=$?
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.58.1 image --severity CRITICAL,HIGH --ignore-unfixed \
+            --exit-code 1 --no-progress "${IMAGE}" > trivy.txt 2>&1
+          trivy=$?
+          {
+            echo "Imagem: \`${IMAGE}\` · execução: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo "### pip-audit (saída ${audit})"
+            echo '```'; tail -n 60 pip-audit.txt; echo '```'
+            echo
+            echo "### Trivy, CRITICAL e HIGH com correção (saída ${trivy})"
+            echo '```'; tail -n 120 trivy.txt; echo '```'
+            echo
+            echo "Como resolver: deixe o Dependabot (ou um PR) atualizar a dependência; se for só"
+            echo "pacote do Debian, basta lançar uma versão patch (o build aplica o upgrade). Ver"
+            echo "docs/release.md."
+          } > report.md
+          cat report.md >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${audit}" -ne 0 ] || [ "${trivy}" -ne 0 ]; then
+            echo "found=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "found=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: abrir, atualizar ou fechar a issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FOUND: ${{ steps.scan.outputs.found }}
+        run: |
+          number="$(gh api "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" \
+            --jq "[.[] | select(.title == env.TITLE and .pull_request == null)][0].number // empty")"
+          if [ "${FOUND}" = "true" ]; then
+            if [ -n "${number}" ]; then
+              gh api "repos/${GITHUB_REPOSITORY}/issues/${number}/comments" -F body=@report.md >/dev/null
+            else
+              gh api "repos/${GITHUB_REPOSITORY}/issues" -f title="${TITLE}" -F body=@report.md >/dev/null
+            fi
+            echo "::error::Vulnerabilidades com correção disponível (veja a issue)."
+            exit 1
+          elif [ -n "${number}" ]; then
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${number}/comments" \
+              -f body="A varredura desta semana passou: nada CRITICAL/HIGH com correção. Fechando." >/dev/null
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${number}" -f state=closed >/dev/null
+          fi

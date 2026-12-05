@@ -1,4 +1,6 @@
 version: 2
+# Atualizações automáticas (D-56). Cada PR passa pelo CI completo; depois do merge, uma versão
+# nova sai pelo botão "Run workflow" do release (docs/release.md).
 updates:
   - package-ecosystem: uv
     directory: /
@@ -9,6 +11,20 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: monthly}
+  # Dockerfile: só imagens escritas em linhas FROM (o Dependabot não lê ARG nem COPY --from).
   - package-ecosystem: docker
     directory: /
     schedule: {interval: monthly}
+  # compose.yaml e deploy/compose.*.yml: caddy, postgres, cloudflared e o python do exemplo. A
+  # imagem do próprio mensageiro sobe junto com a versão (ver docs/release.md).
+  - package-ecosystem: docker-compose
+    directories: ["/", "/deploy"]
+    schedule: {interval: monthly}
+    ignore:
+      - dependency-name: ghcr.io/nailtongomes/mensageiro
+      # Versão maior do PostgreSQL muda o formato dos dados: exige dump e restore, à mão.
+      - dependency-name: postgres
+        update-types: ["version-update:semver-major"]
+    groups:
+      compose:
+        patterns: ["*"]

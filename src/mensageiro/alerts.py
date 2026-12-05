@@ -11,10 +11,12 @@ import httpx
 from sqlalchemy import case, delete, func, insert, or_, select, update
 
 from . import __version__
+from .backup import AutoBackup
 from .hashing import canary_key, mask_urls
 from .repository import EXPIRED, PENDING, Filters
 from .schema import alert_state, attempts, webhooks
 from .stats import Stats
+from .upkeep import config_warnings, disk_status
 
 if TYPE_CHECKING:
     from .bans import Bans
@@ -53,6 +55,7 @@ class Alerts:
         self.settings = stats.settings
         self.db = stats.db
         self.clock = stats.clock
+        self.backup = AutoBackup(self.db.sqlite_path(), self.settings, self.clock)
 
     def evaluate(self, summary: dict[str, Any] | None = None) -> list[Alert]:
         s = self.settings
@@ -241,6 +244,7 @@ class Alerts:
             )
 
         alerts += self.spool_alerts()
+        alerts += self.host_alerts(now)
         self._attach_since(alerts)
         alerts.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.id))
         return alerts
@@ -279,6 +283,66 @@ class Alerts:
             )
         return out
 
+    def host_alerts(self, now: int) -> list[Alert]:
+        """Disco, backup e configuração (D-54, D-55): não dependem do banco principal."""
+        s = self.settings
+        out: list[Alert] = []
+        disk = disk_status(s.data_dir)
+        if disk and s.alert_disk_free_percent and disk["free_percent"] < s.alert_disk_free_percent:
+            critical = disk["free_percent"] < s.alert_disk_free_percent / 2
+            out.append(
+                Alert(
+                    "disk_low",
+                    "critical" if critical else "warning",
+                    "Pouco espaço em disco",
+                    f"O volume de {disk['path']} tem {disk['free_percent']:.1f}% livre "
+                    f"({disk['free_bytes'] / 1024**3:.1f} GiB). Banco, spool e backups ficam aí: "
+                    "sem espaço, o banco para de gravar. Libere espaço, reduza BACKUP_KEEP ou a "
+                    "retenção, ou aumente o volume.",
+                    value=disk["free_percent"],
+                    threshold=s.alert_disk_free_percent,
+                )
+            )
+        backup = self.backup.health(now)
+        if backup["failed"]:
+            out.append(
+                Alert(
+                    "backup_failed",
+                    "warning",
+                    "Backup automático falhou",
+                    f"A última tentativa de backup falhou: {backup['failed']}. Uma nova tentativa "
+                    f"acontece em até 1 hora; a pasta é {s.backup_path}.",
+                )
+            )
+        if backup["stale_seconds"] is not None:
+            out.append(
+                Alert(
+                    "backup_stale",
+                    "critical",
+                    "Backup atrasado",
+                    f"O último backup bom tem {backup['stale_seconds'] / 3600:.0f} h (intervalo: "
+                    f"{s.backup_interval_seconds / 3600:.0f} h). Confira backup_failed e o "
+                    "espaço em disco.",
+                    value=backup["stale_seconds"],
+                    threshold=2 * s.backup_interval_seconds,
+                )
+            )
+        seen = self.bans.proxy_header_seen if self.bans is not None else None
+        warnings = config_warnings(s, seen)
+        if warnings:
+            out.append(
+                Alert(
+                    "config_warning",
+                    "warning",
+                    "Configuração a revisar",
+                    " ".join(f"[{w.code}] {w.message}" for w in warnings)
+                    + " Para aceitar um aviso: MENSAGEIRO_CONFIG_WARNINGS_IGNORE=<código>.",
+                    value=len(warnings),
+                    labels={"codes": ",".join(w.code for w in warnings)},
+                )
+            )
+        return out
+
     def database_down(self, exc: BaseException) -> list[Alert]:
         """Usado quando nem o banco responde: o alerta crítico e os do spool."""
         alerts = [
@@ -290,6 +354,7 @@ class Alerts:
                 "aceitos pelo spool local; entregas param até o banco voltar.",
             ),
             *self.spool_alerts(),
+            *self.host_alerts(self.clock.now_ms()),
         ]
         alerts.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.id))
         return alerts
