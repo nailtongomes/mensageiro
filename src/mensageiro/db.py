@@ -37,16 +37,34 @@ class Database:
             yield conn
 
     @contextmanager
-    def write(self) -> Iterator[Connection]:
-        """Transação de escrita. No SQLite usa BEGIN IMMEDIATE para evitar upgrade de lock."""
+    def write(self, bounded: bool = False) -> Iterator[Connection]:
+        """Transação de escrita. No SQLite usa BEGIN IMMEDIATE para evitar upgrade de lock.
+
+        ``bounded=True`` (ingestão): espera no máximo ``INGEST_DB_TIMEOUT_MS`` por locks e pela
+        execução; ao estourar, levanta erro e o PUT vai para o spool em vez de travar.
+        """
+        timeout_ms = self.settings.ingest_db_timeout_ms
         if not self.is_sqlite:
             with self.engine.connect() as conn, conn.begin():
+                if bounded:
+                    conn.exec_driver_sql(
+                        f"SET LOCAL lock_timeout = {int(timeout_ms)}; "
+                        f"SET LOCAL statement_timeout = {int(timeout_ms)}"
+                    )
                 yield conn
             return
-        with self._write_lock, self.engine.connect() as conn:
-            conn.execution_options(sqlite_immediate=True)
-            with conn.begin():
-                yield conn
+        wait = timeout_ms / 1000 if bounded else self.settings.sqlite_busy_timeout_ms / 1000 * 6
+        if not self._write_lock.acquire(timeout=wait):
+            from .spool import DatabaseUnavailable
+
+            raise DatabaseUnavailable("fila de escrita do SQLite não andou a tempo")
+        try:
+            with self.engine.connect() as conn:
+                conn.execution_options(sqlite_immediate=True)
+                with conn.begin():
+                    yield conn
+        finally:
+            self._write_lock.release()
 
     def ping(self) -> None:
         with self.engine.connect() as conn:
@@ -87,6 +105,8 @@ def make_engine(settings: Settings) -> Engine:
         pool_size=settings.db_pool_size,
         max_overflow=settings.db_pool_size,
         pool_pre_ping=True,
+        pool_timeout=settings.db_pool_timeout_seconds,
+        connect_args={"connect_timeout": max(1, int(settings.db_connect_timeout_seconds))},
     )
 
 

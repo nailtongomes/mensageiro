@@ -12,6 +12,7 @@ from prometheus_client.registry import Collector
 
 if TYPE_CHECKING:
     from .alerts import Alerts
+    from .spool import Spool
     from .stats import Stats
 
 
@@ -56,8 +57,50 @@ class Metrics:
             registry=self.registry,
         )
 
+        self.spool_consolidated = Counter(
+            "mensageiro_spool_consolidated_total",
+            "Entradas do spool aplicadas no banco principal, por resultado",
+            ["result"],
+            registry=self.registry,
+        )
+        self.db_errors = Counter(
+            "mensageiro_db_errors_total",
+            "Falhas previsíveis do banco tratadas com spool ou backoff, por operação",
+            ["operation"],
+            registry=self.registry,
+        )
+
     def attach_db(self, stats: Stats, alerts: Alerts, cache_seconds: float = 5.0) -> None:
         self.registry.register(_DbCollector(stats, alerts, cache_seconds))
+
+    def attach_spool(self, spool: Spool) -> None:
+        self.registry.register(_SpoolCollector(spool))
+
+
+class _SpoolCollector(Collector):
+    def __init__(self, spool: Spool) -> None:
+        self.spool = spool
+
+    def describe(self) -> Iterable[Metric]:
+        return []
+
+    def collect(self) -> Iterable[Metric]:
+        sp = self.spool.stats()
+        return [
+            GaugeMetricFamily(
+                "mensageiro_spool_pending", "Pedidos no spool local", value=sp["pending"]
+            ),
+            GaugeMetricFamily(
+                "mensageiro_spool_oldest_age_seconds",
+                "Idade do pedido mais antigo no spool",
+                value=sp["oldest_age_seconds"] or 0,
+            ),
+            GaugeMetricFamily(
+                "mensageiro_spool_rejected_24h",
+                "Pedidos do spool rejeitados na consolidação (24h)",
+                value=sp["rejected_last_24h"],
+            ),
+        ]
 
 
 class _DbCollector(Collector):
@@ -79,10 +122,17 @@ class _DbCollector(Collector):
         return metrics
 
     def _build(self) -> list[Metric]:
-        summary: dict[str, Any] = self.stats.summary(
-            window_seconds=self.stats.settings.alert_failure_window_seconds
-        )
-        out: list[Metric] = []
+        from .spool import DB_ERRORS
+
+        try:
+            summary: dict[str, Any] = self.stats.summary(
+                window_seconds=self.stats.settings.alert_failure_window_seconds
+            )
+        except DB_ERRORS:
+            return [GaugeMetricFamily("mensageiro_db_up", "Banco principal respondendo", value=0)]
+        out: list[Metric] = [
+            GaugeMetricFamily("mensageiro_db_up", "Banco principal respondendo", value=1)
+        ]
         g = GaugeMetricFamily("mensageiro_webhooks", "Chaves por status", labels=["status"])
         for status, count in summary["by_status"].items():
             g.add_metric([status], count)

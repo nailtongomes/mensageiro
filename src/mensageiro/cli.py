@@ -38,8 +38,10 @@ def _run_http(settings: Settings, run_worker: bool) -> None:
 
     _require_tokens(settings)
     limit = settings.http_limit_concurrency
-    if limit is None and settings.is_sqlite:
-        limit = 64  # SQLite: um escritor por vez; limitar evita filas longas de busy_timeout
+    if limit is None:
+        # Teto alto: recusar pedido de envio é o pior resultado. Acima disso, 503 e o cliente
+        # tenta de novo; abaixo, os PUTs esperam a vez ou vão para o spool.
+        limit = 1024
     target: object
     workers = None
     if settings.api_workers > 1 and not run_worker:

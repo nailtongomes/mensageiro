@@ -5,6 +5,7 @@ import contextlib
 import hmac
 import logging
 import re
+import sqlite3
 import time
 from collections.abc import AsyncIterator
 from importlib import resources
@@ -16,14 +17,16 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Reques
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy.exc import SQLAlchemyError
 
 from .. import __version__
 from ..crypto import is_valid_secret
 from ..db import current_revision, head_revision
 from ..hashing import encode_payload
 from ..policy import DeliveryOverrides, validate_overrides
-from ..repository import STATUSES, Filters, PutRequest, ServiceError
+from ..repository import STATUSES, Filters, PutRequest, ServiceError, Unavailable
 from ..services import Services
+from ..spool import DB_ERRORS, DatabaseUnavailable, SpoolFull
 
 log = logging.getLogger(__name__)
 
@@ -64,11 +67,13 @@ class PutBody(BaseModel):
 
 class PutResponse(BaseModel):
     key: str
-    revision: int
+    # Nulos quando o pedido foi para o spool (202): a revisão só existe após a consolidação.
+    revision: int | None
     status: str
-    changed: bool
+    changed: bool | None
     source_version: int | None
-    message_id: str
+    message_id: str | None
+    spooled: bool = False
 
 
 class RotateBody(BaseModel):
@@ -150,6 +155,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         pool = settings.threadpool_size or (8 if services.db.is_sqlite else 40)
         anyio.to_thread.current_default_thread_limiter().total_tokens = pool
         task = None
+        consolidator = None
+        if services.spool is not None:
+            consolidator = asyncio.create_task(consolidate_spool())
         if run_worker:
             from ..worker import Worker
 
@@ -168,6 +176,57 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             if task is not None:
                 state["worker"].stop()
                 await task
+            if consolidator is not None:
+                consolidator.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await consolidator
+            if services.spool is not None:
+                services.spool.close()
+
+    async def consolidate_spool() -> None:
+        """Aplica o spool no banco principal; com backoff enquanto o banco estiver fora."""
+        spool = services.spool
+        assert spool is not None
+        interval = settings.spool_consolidate_interval
+        delay = 0.0
+        last_scan = 0.0
+        while True:
+            await asyncio.sleep(delay)
+            scan = time.monotonic() - last_scan >= 10  # órfãos de processos que morreram
+            if not spool.pending and not scan:
+                delay = interval
+                continue
+            try:
+                report = await asyncio.to_thread(spool.consolidate, repo.put, include_orphans=scan)
+            except Exception as exc:
+                services.metrics.db_errors.labels(operation="spool_consolidate").inc()
+                delay = min(max(delay * 2, interval), settings.spool_max_backoff_seconds)
+                if isinstance(exc, DB_ERRORS):
+                    log.warning(
+                        "spool: banco indisponível (%s); %d pendentes, nova tentativa em %.0fs",
+                        type(exc).__name__,
+                        spool.pending,
+                        delay,
+                    )
+                else:
+                    log.exception("spool: falha ao consolidar; nova tentativa em %.0fs", delay)
+                continue
+            if scan:
+                last_scan = time.monotonic()
+            for name in ("applied", "unchanged", "stale", "rejected"):
+                if value := getattr(report, name):
+                    services.metrics.spool_consolidated.labels(result=name).inc(value)
+            if report.total:
+                log.info(
+                    "spool: %d aplicados, %d repetidos, %d obsoletos, %d rejeitados",
+                    report.applied,
+                    report.unchanged,
+                    report.stale,
+                    report.rejected,
+                )
+            if report.applied:
+                notify_worker()
+            delay = interval
 
     app = FastAPI(
         title="mensageiro",
@@ -185,6 +244,16 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return JSONResponse(
             {"error": exc.code, "message": exc.message, **exc.details},
             status_code=exc.status_code,
+        )
+
+    @app.exception_handler(SQLAlchemyError)
+    @app.exception_handler(DatabaseUnavailable)
+    async def database_error(_: Request, exc: Exception) -> JSONResponse:
+        log.warning("banco indisponível: %s", exc)
+        return JSONResponse(
+            {"error": "database_unavailable", "message": "banco principal indisponível"},
+            status_code=503,
+            headers={"Retry-After": "5"},
         )
 
     @app.exception_handler(ValueError)
@@ -235,22 +304,32 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             errors = validate_overrides(body.delivery, settings)
             if errors:
                 raise ServiceError("; ".join(errors))
+        received_at = repo.clock.now_ms()
+        req = PutRequest(
+            key=key,
+            url=body.url,
+            payload=body.payload,
+            source_version=body.source_version,
+            event=body.event,
+            labels=body.labels,
+            delivery=body.delivery,
+            secret=body.secret,
+        )
+        spool = services.spool
+        if spool is not None and spool.pending:
+            # Há pedidos deste processo no spool: este vai atrás deles, preservando a ordem.
+            return spool_put(req, received_at, response)
         try:
-            result = repo.put(
-                PutRequest(
-                    key=key,
-                    url=body.url,
-                    payload=body.payload,
-                    source_version=body.source_version,
-                    event=body.event,
-                    labels=body.labels,
-                    delivery=body.delivery,
-                    secret=body.secret,
-                )
-            )
+            result = repo.put(req)
         except ServiceError as exc:
             services.metrics.puts.labels(result=exc.code).inc()
             raise
+        except DB_ERRORS as exc:
+            services.metrics.db_errors.labels(operation="put").inc()
+            if spool is None:
+                raise
+            log.warning("PUT %s: banco indisponível (%s); gravando no spool", key, exc)
+            return spool_put(req, received_at, response)
         kind = "created" if result.created else ("changed" if result.changed else "unchanged")
         services.metrics.puts.labels(result=kind).inc()
         if result.changed:
@@ -263,6 +342,26 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             changed=result.changed,
             source_version=result.source_version,
             message_id=result.message_id,
+        )
+
+    def spool_put(req: PutRequest, received_at: int, response: Response) -> PutResponse:
+        assert services.spool is not None
+        try:
+            services.spool.append(req, received_at)
+        except (SpoolFull, OSError, sqlite3.Error) as exc:
+            services.metrics.puts.labels(result="unavailable").inc()
+            log.error("spool indisponível: %s", exc)
+            raise Unavailable("banco principal e spool local indisponíveis") from exc
+        services.metrics.puts.labels(result="spooled").inc()
+        response.status_code = 202
+        return PutResponse(
+            key=req.key,
+            revision=None,
+            status="queued",
+            changed=None,
+            source_version=req.source_version,
+            message_id=None,
+            spooled=True,
         )
 
     @app.get("/v1/webhooks/{key}", dependencies=auth, tags=["webhooks"])
@@ -382,7 +481,10 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     # ------------------------------------------------------------ observabilidade
     @app.get("/v1/stats/summary", dependencies=auth, tags=["observabilidade"])
     def stats_summary(window: Annotated[int, Query(ge=60, le=7 * 86_400)] = 3600) -> dict[str, Any]:
-        return services.stats.summary(window_seconds=window)
+        summary = services.stats.summary(window_seconds=window)
+        if services.spool is not None:
+            summary["spool"] = services.spool.stats()
+        return summary
 
     @app.get("/v1/stats/groups", dependencies=auth, tags=["observabilidade"])
     def stats_groups(
@@ -396,12 +498,26 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     @app.get("/v1/alerts", dependencies=auth, tags=["observabilidade"])
     def list_alerts() -> dict[str, Any]:
-        alerts = services.alerts.evaluate()
+        try:
+            alerts = services.alerts.evaluate()
+        except DB_ERRORS as exc:
+            alerts = services.alerts.database_down(exc)
         return {
             "status": "critical"
             if any(a.severity == "critical" for a in alerts)
             else ("warning" if alerts else "ok"),
             "alerts": [a.as_dict() for a in alerts],
+        }
+
+    @app.get("/v1/spool", dependencies=auth, tags=["observabilidade"])
+    def spool_status(limit: Annotated[int, Query(ge=1, le=500)] = 50) -> dict[str, Any]:
+        if services.spool is None:
+            return {"enabled": False}
+        return {
+            "enabled": True,
+            **services.spool.stats(),
+            "process_pending": services.spool.pending,
+            "rejected": services.spool.rejected(limit),
         }
 
     @app.get("/health", tags=["observabilidade"])
@@ -418,6 +534,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             head = state["head"]
         except Exception as exc:
             log.warning("ready: banco indisponível: %s", exc)
+            if services.spool is not None:
+                # Continua recebendo pedidos pelo spool: pronto, mas degradado.
+                return JSONResponse(
+                    {"status": "degraded", "reason": "database", "accepting": "spool"}
+                )
             return JSONResponse({"status": "unavailable", "reason": "database"}, status_code=503)
         if current != head:
             return JSONResponse(

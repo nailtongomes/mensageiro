@@ -51,6 +51,11 @@ class ServiceError(Exception):
         self.details = details
 
 
+class Unavailable(ServiceError):
+    status_code = 503
+    code = "unavailable"
+
+
 class NotFound(ServiceError):
     status_code = 404
     code = "not_found"
@@ -71,6 +76,8 @@ class PutRequest:
     labels: dict[str, str] | None = None
     delivery: DeliveryOverrides | None = None
     secret: str | None = None
+    # Quando veio do spool: instante em que o serviço recebeu o pedido original.
+    received_at: int | None = None
 
 
 @dataclass
@@ -82,6 +89,8 @@ class PutResult:
     created: bool
     source_version: int | None
     message_id: str
+    # Entrada do spool descartada porque o banco já tem uma revisão posterior a ela.
+    stale: bool = False
 
 
 @dataclass
@@ -211,7 +220,7 @@ class Repository:
         last_error: IntegrityError | None = None
         for _ in range(3):
             try:
-                with self.db.write() as conn:
+                with self.db.write(bounded=True) as conn:
                     return self._put(conn, req)
             except IntegrityError as exc:  # corrida de inserção da mesma chave nova
                 last_error = exc
@@ -298,6 +307,23 @@ class Repository:
                 sv = req.source_version
             return PutResult(
                 req.key, row["revision"], row["status"], False, False, sv, row["message_id"]
+            )
+
+        if (
+            req.received_at is not None
+            and req.source_version is None
+            and row["revision_created_at"] > req.received_at
+        ):
+            # Pedido do spool, sem source_version, mais antigo que a revisão atual: obsoleto.
+            return PutResult(
+                req.key,
+                row["revision"],
+                row["status"],
+                False,
+                False,
+                row["source_version"],
+                row["message_id"],
+                stale=True,
             )
 
         # Conteúdo novo: nova revisão, envio imediato, histórico operacional reiniciado.

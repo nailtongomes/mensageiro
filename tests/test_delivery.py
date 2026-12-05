@@ -358,3 +358,82 @@ def test_backoff_schedule_and_jitter():
     values = [backoff_seconds(jittered, 1, rng) for _ in range(500)]
     assert min(values) >= 80 and max(values) <= 120
     assert len({round(v) for v in values}) > 20
+
+
+def test_backoff_delay_grows_and_caps():
+    from mensageiro.worker import backoff_delay
+
+    assert [backoff_delay(n, 30) for n in range(1, 8)] == [1, 2, 4, 8, 16, 30, 30]
+
+
+def _run_until(worker, done, rounds=300):  # type: ignore[no-untyped-def]
+    async def main():
+        task = asyncio.create_task(worker.run())
+        for _ in range(rounds):
+            await asyncio.sleep(0.02)
+            if await asyncio.to_thread(done):
+                break
+        worker.stop()
+        await task
+
+    asyncio.run(main())
+
+
+def test_worker_backs_off_while_claim_fails_and_recovers(services, repo, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    services.settings.db_retry_max_seconds = 0.05
+    put(repo, key="k:1")
+    real_claim = services.repo.claim
+    calls = {"n": 0}
+
+    def flaky(*a, **kw):  # type: ignore[no-untyped-def]
+        calls["n"] += 1
+        if calls["n"] <= 3:
+            raise OperationalError("SELECT", {}, Exception("database is locked"))
+        return real_claim(*a, **kw)
+
+    monkeypatch.setattr(services.repo, "claim", flaky)
+    worker = Worker(
+        services.repo,
+        services.maintenance,
+        services.metrics,
+        transport=httpx.MockTransport(lambda r: httpx.Response(200)),
+        run_maintenance=False,
+    )
+    _run_until(worker, lambda: repo.get("k:1")["status"] == "delivered")
+    assert repo.get("k:1")["status"] == "delivered"
+    assert calls["n"] >= 4
+
+
+def test_result_write_is_retried_instead_of_resending(services, repo, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    services.settings.db_retry_max_seconds = 0.05
+    put(repo, key="k:1")
+    real = services.repo.record_attempts
+    calls = {"n": 0}
+
+    def flaky(items):  # type: ignore[no-untyped-def]
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise OperationalError("UPDATE", {}, Exception("database is locked"))
+        return real(items)
+
+    monkeypatch.setattr(services.repo, "record_attempts", flaky)
+    sent = []
+
+    def handler(request):  # type: ignore[no-untyped-def]
+        sent.append(request.headers["webhook-id"])
+        return httpx.Response(200)
+
+    worker = Worker(
+        services.repo,
+        services.maintenance,
+        services.metrics,
+        transport=httpx.MockTransport(handler),
+        run_maintenance=False,
+    )
+    _run_until(worker, lambda: repo.get("k:1")["status"] == "delivered")
+    assert repo.get("k:1")["status"] == "delivered"
+    assert len(sent) == 1  # o resultado esperou o banco; nada foi reenviado

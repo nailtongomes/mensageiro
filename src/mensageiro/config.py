@@ -27,6 +27,20 @@ class Settings(BaseSettings):
     auto_migrate: bool = True
     db_pool_size: int = 10
     sqlite_busy_timeout_ms: int = 5_000
+    db_connect_timeout_seconds: float = 5.0
+    db_pool_timeout_seconds: float = 5.0
+    # Espera máxima de um PUT pelo banco principal antes de ir para o spool local.
+    ingest_db_timeout_ms: int = 5_000
+    # Spool local: aceita PUTs com o banco principal travado ou fora do ar.
+    spool_enabled: bool = True
+    spool_dir: Path | None = None  # padrão: <DATA_DIR>/spool
+    spool_max_bytes: int = 1024**3
+    spool_rejected_retention_seconds: int = 7 * 86_400
+    spool_consolidate_interval: float = 1.0
+    spool_max_backoff_seconds: float = 30.0
+    alert_spool_age_seconds: int = 60
+    # Backoff do worker quando o banco falha (reserva e gravação de resultados): 1s, 2s, 4s...
+    db_retry_max_seconds: float = 30.0
 
     # --- Segurança -------------------------------------------------------
     api_tokens: Annotated[list[str], NoDecode] = Field(default_factory=list)

@@ -1,0 +1,407 @@
+"""Spool local de ingestão: aceita pedidos de envio mesmo com o banco principal indisponível.
+
+Quando gravar no banco principal falha por um motivo previsível (lock, timeout, conexão
+recusada, banco fora do ar), o PUT é gravado num SQLite auxiliar local com ``fsync`` e o
+cliente recebe ``202`` (``spooled: true``). Um consolidador aplica as entradas no banco
+principal, em ordem de chegada, com as mesmas regras de um PUT, e com backoff enquanto o
+banco continuar indisponível.
+
+Garantias e regras:
+
+- **Durável antes de responder:** a entrada só é confirmada após o commit com
+  ``synchronous=FULL`` no arquivo do spool.
+- **Ordem por processo:** enquanto houver entradas pendentes, os PUTs seguintes do mesmo
+  processo também vão para o spool, para que uma versão nova nunca seja aplicada antes de uma
+  antiga que ainda está no spool.
+- **Versão antiga não sobrescreve nova:** com ``source_version``, as regras normais decidem
+  (uma entrada mais antiga recebe 409 e vai para ``rejected``). Sem ``source_version``, uma
+  entrada cujo conteúdo é diferente e que chegou antes da revisão atual do banco é descartada
+  como obsoleta.
+- **Um arquivo por processo**, com ``flock``. Arquivos de processos que morreram (órfãos) são
+  drenados por qualquer processo vivo que compartilhe o diretório.
+- **Reaplicar é seguro:** se o processo cair entre o commit no banco principal e a remoção da
+  entrada, reaplicá-la é uma repetição (mesmo conteúdo, sem nova revisão).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import logging
+import os
+import secrets
+import sqlite3
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import IO, Any
+
+from sqlalchemy.exc import SQLAlchemyError
+
+from .clock import Clock
+from .crypto import SecretBox
+from .policy import DeliveryOverrides
+from .repository import PutRequest, PutResult, ServiceError
+
+log = logging.getLogger(__name__)
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT NOT NULL,
+    body TEXT NOT NULL,
+    received_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rejected (
+    id INTEGER PRIMARY KEY,
+    key TEXT NOT NULL,
+    body TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    rejected_at INTEGER NOT NULL,
+    reason TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_rejected_at ON rejected (rejected_at);
+"""
+
+
+class DatabaseUnavailable(Exception):
+    """O banco principal não respondeu a tempo (lock, timeout ou indisponibilidade)."""
+
+
+# Falhas previsíveis do banco principal: vão para o spool (PUT) ou para o backoff (consolidação).
+DB_ERRORS: tuple[type[BaseException], ...] = (SQLAlchemyError, DatabaseUnavailable, TimeoutError)
+
+
+class SpoolFull(Exception):
+    pass
+
+
+@dataclass
+class ConsolidationReport:
+    applied: int = 0
+    unchanged: int = 0
+    stale: int = 0
+    rejected: int = 0
+    orphans_removed: int = 0
+    changed_keys: list[str] = field(default_factory=list)
+
+    @property
+    def total(self) -> int:
+        return self.applied + self.unchanged + self.stale + self.rejected
+
+
+def encode_request(req: PutRequest, box: SecretBox) -> str:
+    return json.dumps(
+        {
+            "url": req.url,
+            "payload": req.payload,
+            "source_version": req.source_version,
+            "event": req.event,
+            "labels": req.labels,
+            "delivery": req.delivery.model_dump(exclude_none=True) if req.delivery else None,
+            # O secret opcional do cliente nunca fica em texto puro no disco.
+            "secret_enc": box.encrypt(req.secret) if req.secret else None,
+        },
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def decode_request(key: str, body: str, received_at: int, box: SecretBox) -> PutRequest:
+    data = json.loads(body)
+    return PutRequest(
+        key=key,
+        url=data["url"],
+        payload=data["payload"],
+        source_version=data.get("source_version"),
+        event=data.get("event"),
+        labels=data.get("labels"),
+        delivery=DeliveryOverrides.model_validate(data["delivery"])
+        if data.get("delivery")
+        else None,
+        secret=box.decrypt(data["secret_enc"]) if data.get("secret_enc") else None,
+        received_at=received_at,
+    )
+
+
+class _SpoolFile:
+    """Um arquivo de spool aberto, com o lock exclusivo do processo dono."""
+
+    def __init__(self, path: Path, lock: IO[str]) -> None:
+        self.path = path
+        self.lock = lock
+        self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=FULL")
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.executescript(_SCHEMA)
+
+    def count(self) -> int:
+        row = self.conn.execute("SELECT count(*) FROM entries").fetchone()
+        return int(row[0])
+
+    def close(self, remove: bool = False) -> None:
+        self.conn.close()
+        if remove:
+            for suffix in ("", "-wal", "-shm"):
+                Path(f"{self.path}{suffix}").unlink(missing_ok=True)
+            self.path.with_suffix(".lock").unlink(missing_ok=True)
+        fcntl.flock(self.lock, fcntl.LOCK_UN)
+        self.lock.close()
+
+
+def _try_lock(path: Path) -> IO[str] | None:
+    handle = open(path, "a+")  # noqa: SIM115 - o lock vive enquanto o arquivo estiver aberto
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+class Spool:
+    def __init__(
+        self,
+        directory: Path,
+        box: SecretBox,
+        clock: Clock,
+        max_bytes: int = 1024**3,
+        rejected_retention_seconds: int = 7 * 86_400,
+    ) -> None:
+        self.dir = directory
+        self.box = box
+        self.clock = clock
+        self.max_bytes = max_bytes
+        self.rejected_retention_ms = rejected_retention_seconds * 1000
+        self.id = f"{int(time.time())}-{os.getpid()}-{secrets.token_hex(3)}"
+        self._own: _SpoolFile | None = None
+        self._lock = threading.Lock()  # protege o arquivo próprio e o contador
+        self._consolidate_lock = threading.Lock()  # uma consolidação por vez no processo
+        self._pending = 0
+        self.on_spooled: Callable[[], None] | None = None
+
+    # ------------------------------------------------------------ escrita (PUT)
+    @property
+    def pending(self) -> int:
+        """Entradas do próprio processo ainda não consolidadas."""
+        return self._pending
+
+    def _open_own(self) -> _SpoolFile:
+        if self._own is None:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            path = self.dir / f"spool-{self.id}.db"
+            lock = _try_lock(path.with_suffix(".lock"))
+            if lock is None:  # pragma: no cover - id único por processo
+                raise RuntimeError(f"spool {path} já está em uso")
+            self._own = _SpoolFile(path, lock)
+            self._pending = self._own.count()
+        return self._own
+
+    def append(self, req: PutRequest, received_at: int) -> int:
+        """Grava o pedido de forma durável e devolve o id da entrada."""
+        body = encode_request(req, self.box)
+        with self._lock:
+            own = self._open_own()
+            if self._size(own.path) + len(body) > self.max_bytes:
+                raise SpoolFull("spool local cheio")
+            cur = own.conn.execute(
+                "INSERT INTO entries (key, body, received_at) VALUES (?, ?, ?)",
+                (req.key, body, received_at),
+            )
+            self._pending += 1
+            entry_id = int(cur.lastrowid or 0)
+        if self.on_spooled:
+            self.on_spooled()
+        return entry_id
+
+    @staticmethod
+    def _size(path: Path) -> int:
+        total = 0
+        for suffix in ("", "-wal"):
+            p = Path(f"{path}{suffix}")
+            if p.exists():
+                total += p.stat().st_size
+        return total
+
+    # ------------------------------------------------------------ consolidação
+    def consolidate(
+        self,
+        put: Callable[[PutRequest], PutResult],
+        batch: int = 500,
+        include_orphans: bool = True,
+    ) -> ConsolidationReport:
+        """Aplica entradas no banco principal, em ordem. Propaga as falhas previsíveis do banco
+        (``DB_ERRORS``) para que o chamador aplique backoff; o que já foi aplicado fica aplicado.
+        """
+        report = ConsolidationReport()
+        with self._consolidate_lock:
+            if self._own is not None:
+                self._drain(self._own, put, batch, report, own=True)
+            if include_orphans:
+                for orphan in self._claim_orphans():
+                    try:
+                        self._drain(orphan, put, batch, report, own=False)
+                    finally:
+                        empty = orphan.count() == 0
+                        orphan.close(remove=empty)
+                        report.orphans_removed += int(empty)
+            self._prune_rejected()
+        return report
+
+    def _drain(
+        self,
+        sf: _SpoolFile,
+        put: Callable[[PutRequest], PutResult],
+        batch: int,
+        report: ConsolidationReport,
+        own: bool,
+    ) -> None:
+        while True:
+            rows = sf.conn.execute(
+                "SELECT id, key, body, received_at FROM entries ORDER BY id LIMIT ?", (batch,)
+            ).fetchall()
+            if not rows:
+                return
+            for entry_id, key, body, received_at in rows:
+                reason: str | None = None
+                try:
+                    result = put(decode_request(key, body, received_at, self.box))
+                except ServiceError as exc:  # 409/400: regra de negócio, não falha do banco
+                    reason = f"{exc.code}: {exc.message}"
+                    result = None
+                if result is None:
+                    report.rejected += 1
+                elif result.stale:
+                    report.stale += 1
+                elif result.changed:
+                    report.applied += 1
+                    report.changed_keys.append(key)
+                else:
+                    report.unchanged += 1
+                with self._lock if own else _nolock:
+                    if reason is not None:
+                        sf.conn.execute("BEGIN")
+                        sf.conn.execute(
+                            "INSERT INTO rejected (id, key, body, received_at, rejected_at, "
+                            "reason) VALUES (?, ?, ?, ?, ?, ?)",
+                            (entry_id, key, body, received_at, self.clock.now_ms(), reason),
+                        )
+                        sf.conn.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
+                        sf.conn.execute("COMMIT")
+                        log.warning("spool: entrada %s (%s) rejeitada: %s", entry_id, key, reason)
+                    else:
+                        sf.conn.execute("DELETE FROM entries WHERE id = ?", (entry_id,))
+                    # O contador só cai depois de aplicada e removida: até lá, PUTs novos do
+                    # processo continuam indo para o spool, atrás desta entrada.
+                    if own:
+                        self._pending -= 1
+
+    def _claim_orphans(self) -> list[_SpoolFile]:
+        if not self.dir.exists():
+            return []
+        own_path = self._own.path if self._own else None
+        found: list[_SpoolFile] = []
+        for path in sorted(self.dir.glob("spool-*.db")):
+            if path == own_path:
+                continue
+            lock = _try_lock(path.with_suffix(".lock"))
+            if lock is None:
+                continue  # dono vivo
+            try:
+                found.append(_SpoolFile(path, lock))
+            except sqlite3.Error:
+                log.exception("spool: não foi possível abrir o órfão %s", path)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                lock.close()
+        return found
+
+    def _prune_rejected(self) -> None:
+        if self._own is None:
+            return
+        cutoff = self.clock.now_ms() - self.rejected_retention_ms
+        with self._lock:
+            self._own.conn.execute("DELETE FROM rejected WHERE rejected_at < ?", (cutoff,))
+
+    # ------------------------------------------------------------ observação
+    def stats(self) -> dict[str, Any]:
+        """Visão de todos os arquivos do diretório (todos os processos do container)."""
+        pending = 0
+        oldest: int | None = None
+        rejected_recent = 0
+        files = 0
+        size = 0
+        since = self.clock.now_ms() - 86_400_000
+        if self.dir.exists():
+            for path in self.dir.glob("spool-*.db"):
+                files += 1
+                size += self._size(path)
+                try:
+                    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
+                    try:
+                        n, first = conn.execute(
+                            "SELECT count(*), min(received_at) FROM entries"
+                        ).fetchone()
+                        r = conn.execute(
+                            "SELECT count(*) FROM rejected WHERE rejected_at >= ?", (since,)
+                        ).fetchone()[0]
+                    finally:
+                        conn.close()
+                except sqlite3.Error:
+                    continue
+                pending += n
+                rejected_recent += r
+                if first is not None and (oldest is None or first < oldest):
+                    oldest = first
+        now = self.clock.now_ms()
+        return {
+            "pending": pending,
+            "oldest_age_seconds": round((now - oldest) / 1000, 1) if oldest else None,
+            "rejected_last_24h": rejected_recent,
+            "files": files,
+            "size_bytes": size,
+        }
+
+    def rejected(self, limit: int = 50) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        if not self.dir.exists():
+            return out
+        for path in self.dir.glob("spool-*.db"):
+            try:
+                conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
+                try:
+                    rows = conn.execute(
+                        "SELECT key, received_at, rejected_at, reason FROM rejected "
+                        "ORDER BY rejected_at DESC LIMIT ?",
+                        (limit,),
+                    ).fetchall()
+                finally:
+                    conn.close()
+            except sqlite3.Error:
+                continue
+            out += [
+                {"key": k, "received_at": ra, "rejected_at": rj, "reason": reason}
+                for k, ra, rj, reason in rows
+            ]
+        out.sort(key=lambda r: r["rejected_at"], reverse=True)
+        return out[:limit]
+
+    def close(self) -> None:
+        with self._lock:
+            if self._own is not None:
+                empty = self._own.count() == 0
+                self._own.close(remove=empty)
+                self._own = None
+
+
+class _NoLock:
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+_nolock = _NoLock()

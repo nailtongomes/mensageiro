@@ -17,10 +17,23 @@ from .crypto import signature_header
 from .maintenance import Maintenance
 from .metrics import Metrics
 from .repository import AttemptResult, Claim, Repository
+from .spool import DB_ERRORS
 
 log = logging.getLogger(__name__)
 
 HEARTBEAT_SECONDS = 10.0
+
+
+def backoff_delay(failures: int, maximum: float) -> float:
+    """1s, 2s, 4s... até ``maximum``: falhas previsíveis do banco não viram laço apertado."""
+    return float(min(maximum, 2 ** max(0, failures - 1)))
+
+
+def _log_db_failure(what: str, exc: BaseException, delay: float) -> None:
+    if isinstance(exc, DB_ERRORS):
+        log.warning("%s: banco indisponível (%s); nova tentativa em %.0fs", what, exc, delay)
+    else:
+        log.error("%s: falha inesperada; nova tentativa em %.0fs", what, delay, exc_info=exc)
 
 
 class Worker:
@@ -55,6 +68,7 @@ class Worker:
         # Resultados aguardando gravação: a escritora grava tudo o que acumulou numa transação.
         self._results: list[tuple[Claim, AttemptResult, asyncio.Future[str]]] = []
         self._results_ready = asyncio.Event()
+        self._claim_failures = 0
 
     def notify(self) -> None:
         """Acorda o loop (chamado pela API no modo ``serve`` após um PUT)."""
@@ -117,9 +131,15 @@ class Worker:
                     claims = await asyncio.to_thread(
                         self.repo.claim, min(free, s.claim_batch), saturated
                     )
-                except Exception:
-                    log.exception("falha ao reservar entregas")
-                    claims = []
+                    self._claim_failures = 0
+                except Exception as exc:
+                    self._claim_failures += 1
+                    self.metrics.db_errors.labels(operation="claim").inc()
+                    delay = backoff_delay(self._claim_failures, s.db_retry_max_seconds)
+                    _log_db_failure("reserva de entregas", exc, delay)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                    continue
                 claimed = len(claims)
                 overflow: list[Claim] = []
                 for claim in claims:
@@ -212,18 +232,40 @@ class Worker:
             self._results_ready.clear()
             while self._results:
                 batch, self._results = self._results[:max_batch], self._results[max_batch:]
-                try:
-                    outcomes = await asyncio.to_thread(
-                        self.repo.record_attempts, [(c, r) for c, r, _ in batch]
-                    )
-                except Exception as exc:
-                    for _, _, fut in batch:
-                        if not fut.done():
-                            fut.set_exception(exc)
+                outcomes = await self._write_with_backoff(batch)
+                if outcomes is None:
                     continue
                 for (_, _, fut), outcome in zip(batch, outcomes, strict=True):
                     if not fut.done():
                         fut.set_result(outcome)
+
+    async def _write_with_backoff(
+        self, batch: list[tuple[Claim, AttemptResult, asyncio.Future[str]]]
+    ) -> list[str] | None:
+        """Grava o lote; com o banco fora, tenta de novo com backoff em vez de perder o resultado.
+
+        Gravar tarde é seguro: a comparação usa o token da reserva, que só muda se outro worker
+        reservar a chave de novo (aí o resultado vira ``superseded``). Desistir significa
+        reenviar depois com o mesmo ``webhook-id``, que o destinatário deduplica.
+        """
+        failures = 0
+        while True:
+            try:
+                return await asyncio.to_thread(
+                    self.repo.record_attempts, [(c, r) for c, r, _ in batch]
+                )
+            except Exception as exc:
+                failures += 1
+                self.metrics.db_errors.labels(operation="record_attempts").inc()
+                give_up = failures >= 3 and (self._stop.is_set() or not isinstance(exc, DB_ERRORS))
+                if give_up:
+                    for _, _, fut in batch:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                    return None
+                delay = backoff_delay(failures, self.settings.db_retry_max_seconds)
+                _log_db_failure(f"gravação de {len(batch)} resultados", exc, delay)
+                await asyncio.sleep(delay)
 
     async def send(self, client: httpx.AsyncClient, claim: Claim) -> AttemptResult:
         timestamp = int(time.time())
@@ -320,8 +362,9 @@ class Worker:
                     len(self._inflight),
                     self.started_at,
                 )
-            except Exception:
-                log.exception("falha no heartbeat")
+            except Exception as exc:
+                self.metrics.db_errors.labels(operation="heartbeat").inc()
+                _log_db_failure("heartbeat", exc, HEARTBEAT_SECONDS)
             await asyncio.sleep(HEARTBEAT_SECONDS)
 
     async def _maintenance_loop(self) -> None:
@@ -334,6 +377,7 @@ class Worker:
                         self.metrics.maintenance_runs.labels(kind=kind).inc(value)
                 if self.alerts_sync is not None and not result.get("skipped"):
                     await asyncio.to_thread(self.alerts_sync)
-            except Exception:
-                log.exception("falha na manutenção")
+            except Exception as exc:
+                self.metrics.db_errors.labels(operation="maintenance").inc()
+                _log_db_failure("manutenção", exc, self.settings.maintenance_interval)
             await asyncio.sleep(self.settings.maintenance_interval)
