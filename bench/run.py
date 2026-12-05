@@ -172,6 +172,9 @@ class Sampler:
                         except psutil.Error:
                             procs.pop(pid, None)
                     if sampled:
+                        # Amostras curtas têm ruído de contabilidade do kernel: limita ao
+                        # máximo físico. A média é o número confiável; o pico é indicativo.
+                        cpu = min(cpu, 100.0 * (psutil.cpu_count() or 1))
                         self.cpu.setdefault(name, []).append(cpu)
                         self.rss.setdefault(name, []).append(rss / 1024**2)
 
@@ -619,8 +622,12 @@ class Bench:
             ),
         )
         await asyncio.sleep(p.error_seconds / 2)
-        # tráfego saudável no meio da tempestade de erros
-        probe = await self.load(500, lambda i: (f"probe:{i}", {"url": FAST, "payload": {"i": i}}))
+        # Tráfego saudável para OUTRO destino no meio da tempestade de erros: mede o isolamento
+        # entre destinos (o limite por destino segura os envios que travam em 127.0.0.1).
+        healthy = f"http://localhost:{RX_PORT}/fast"
+        probe = await self.load(
+            500, lambda i: (f"probe:{i}", {"url": healthy, "payload": {"i": i}})
+        )
         while self.rx("/__count")["ok_keys"] < 500:
             await asyncio.sleep(0.1)
         await asyncio.sleep(p.error_seconds / 2)

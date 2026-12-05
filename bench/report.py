@@ -35,7 +35,7 @@ def lat(d: Any) -> str:
 
 def res(s: dict[str, Any]) -> str:
     r = s.get("resources", {}).get("service", {})
-    return f"{fmt(r.get('cpu_avg_pct'))}% / {fmt(r.get('cpu_max_pct'))}% · {fmt(r.get('rss_max_mib'))} MiB"
+    return f"{fmt(r.get('cpu_avg_pct'))}% · {fmt(r.get('rss_max_mib'))} MiB"
 
 
 def label(rep: dict[str, Any]) -> str:
@@ -62,7 +62,7 @@ def table(reports: list[dict[str, Any]]) -> str:
         "Ingestão: do envio do PUT à entrega p50/p95/p99 (ms)",
         lambda s: lat(g(s, "ingest_new_keys", "lag_ms")),
     )
-    row("Ingestão: CPU média/máx · RSS máx", lambda s: res(s.get("ingest_new_keys", {})))
+    row("Ingestão: CPU média · RSS máx", lambda s: res(s.get("ingest_new_keys", {})))
     row(
         "Ingestão: crescimento do banco",
         lambda s: fmt(g(s, "ingest_new_keys", "db_growth_mib"), " MiB"),
@@ -90,7 +90,7 @@ def table(reports: list[dict[str, Any]]) -> str:
         lambda s: fmt(g(s, "delivery_fast_receiver", "deliveries_per_second")),
     )
     row(
-        "Destinatário rápido: CPU média/máx · RSS máx",
+        "Destinatário rápido: CPU média · RSS máx",
         lambda s: res(s.get("delivery_fast_receiver", {})),
     )
     row(
@@ -114,7 +114,7 @@ def table(reports: list[dict[str, Any]]) -> str:
         ),
     )
     row(
-        "500 + timeout: atraso de tráfego saudável p95 (ms)",
+        "500 + timeout: atraso do tráfego saudável (outro destino) p95 (ms)",
         lambda s: fmt(g(s, "errors_and_timeouts", "healthy_probe_lag_ms", "p95")),
     )
     row(
