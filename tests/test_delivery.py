@@ -294,6 +294,52 @@ def test_per_host_concurrency_limit(services, repo):
     assert peak <= 2
 
 
+@pytest.mark.parametrize("lease_margin, expect_released", [(30, 0), (0, 2)])
+def test_surplus_claims_wait_for_host_slot(services, repo, lease_margin, expect_released):
+    """Excedente de um destino cheio espera vaga localmente, se a reserva ainda cobre o envio."""
+    services.settings.per_host_concurrency = 2
+    services.settings.lease_margin_seconds = lease_margin
+    for i in range(4):
+        put(repo, key=f"k:{i}", url="https://one.example/cb")
+    released: list[int] = []
+    original = services.repo.release_many
+
+    def spy(claims):
+        released.extend(c.id for c in claims)
+        original(claims)
+
+    services.repo.release_many = spy
+
+    async def handler(request):
+        await asyncio.sleep(0.05)
+        return httpx.Response(200)
+
+    def all_done():
+        return all(repo.get(f"k:{i}")["status"] == "delivered" for i in range(4))
+
+    worker = Worker(
+        services.repo,
+        services.maintenance,
+        services.metrics,
+        transport=httpx.MockTransport(handler),
+        run_maintenance=False,
+    )
+
+    async def main():
+        task = asyncio.create_task(worker.run())
+        for _ in range(200):
+            await asyncio.sleep(0.03)
+            if await asyncio.to_thread(all_done):
+                break
+        worker.stop()
+        await task
+
+    asyncio.run(main())
+    assert all_done()
+    assert len(released) == expect_released
+    assert all(repo.get(f"k:{i}")["attempts"] == 1 for i in range(4))
+
+
 def test_backoff_schedule_and_jitter():
     p = Policy((200,), (60, 300, 1800, 7200, 21600), 21600, None, 604800, 10, 0.0)
     assert [backoff_seconds(p, n) for n in range(1, 8)] == [
@@ -312,3 +358,124 @@ def test_backoff_schedule_and_jitter():
     values = [backoff_seconds(jittered, 1, rng) for _ in range(500)]
     assert min(values) >= 80 and max(values) <= 120
     assert len({round(v) for v in values}) > 20
+
+
+def test_backoff_delay_grows_and_caps():
+    from mensageiro.worker import backoff_delay
+
+    assert [backoff_delay(n, 30) for n in range(1, 8)] == [1, 2, 4, 8, 16, 30, 30]
+
+
+def _run_until(worker, done, rounds=300):  # type: ignore[no-untyped-def]
+    async def main():
+        task = asyncio.create_task(worker.run())
+        for _ in range(rounds):
+            await asyncio.sleep(0.02)
+            if await asyncio.to_thread(done):
+                break
+        worker.stop()
+        await task
+
+    asyncio.run(main())
+
+
+def test_worker_backs_off_while_claim_fails_and_recovers(services, repo, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    services.settings.db_retry_max_seconds = 0.05
+    put(repo, key="k:1")
+    real_claim = services.repo.claim
+    calls = {"n": 0}
+
+    def flaky(*a, **kw):  # type: ignore[no-untyped-def]
+        calls["n"] += 1
+        if calls["n"] <= 3:
+            raise OperationalError("SELECT", {}, Exception("database is locked"))
+        return real_claim(*a, **kw)
+
+    monkeypatch.setattr(services.repo, "claim", flaky)
+    worker = Worker(
+        services.repo,
+        services.maintenance,
+        services.metrics,
+        transport=httpx.MockTransport(lambda r: httpx.Response(200)),
+        run_maintenance=False,
+    )
+    _run_until(worker, lambda: repo.get("k:1")["status"] == "delivered")
+    assert repo.get("k:1")["status"] == "delivered"
+    assert calls["n"] >= 4
+
+
+def test_result_write_is_retried_instead_of_resending(services, repo, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    services.settings.db_retry_max_seconds = 0.05
+    put(repo, key="k:1")
+    real = services.repo.record_attempts
+    calls = {"n": 0}
+
+    def flaky(items):  # type: ignore[no-untyped-def]
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise OperationalError("UPDATE", {}, Exception("database is locked"))
+        return real(items)
+
+    monkeypatch.setattr(services.repo, "record_attempts", flaky)
+    sent = []
+
+    def handler(request):  # type: ignore[no-untyped-def]
+        sent.append(request.headers["webhook-id"])
+        return httpx.Response(200)
+
+    worker = Worker(
+        services.repo,
+        services.maintenance,
+        services.metrics,
+        transport=httpx.MockTransport(handler),
+        run_maintenance=False,
+    )
+    _run_until(worker, lambda: repo.get("k:1")["status"] == "delivered")
+    assert repo.get("k:1")["status"] == "delivered"
+    assert len(sent) == 1  # o resultado esperou o banco; nada foi reenviado
+
+
+def test_saturated_host_does_not_starve_other_hosts(services, repo):
+    """Destino travado com fila local cheia não pode tomar as vagas dos outros destinos."""
+    services.settings.concurrency = 4
+    services.settings.per_host_concurrency = 2
+    for i in range(10):
+        put(repo, key=f"slow:{i}", url="https://slow.example/cb")
+    for i in range(3):
+        put(repo, key=f"fast:{i}", url="https://fast.example/cb")
+    release = asyncio.Event()
+
+    async def handler(request):
+        if request.url.host == "slow.example":
+            await release.wait()
+        return httpx.Response(200)
+
+    def fast_done():
+        return all(repo.get(f"fast:{i}")["status"] == "delivered" for i in range(3))
+
+    worker = Worker(
+        services.repo,
+        services.maintenance,
+        services.metrics,
+        transport=httpx.MockTransport(handler),
+        run_maintenance=False,
+    )
+    seen = {}
+
+    async def main():
+        task = asyncio.create_task(worker.run())
+        for _ in range(150):
+            await asyncio.sleep(0.02)
+            if await asyncio.to_thread(fast_done):
+                break
+        seen["fast"] = await asyncio.to_thread(fast_done)
+        release.set()
+        worker.stop()
+        await task
+
+    asyncio.run(main())
+    assert seen["fast"], "destino rápido ficou sem vaga por causa do destino travado"

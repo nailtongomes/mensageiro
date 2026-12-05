@@ -7,7 +7,7 @@ import contextlib
 import logging
 import secrets
 import time
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable
 
 import httpx
@@ -17,10 +17,23 @@ from .crypto import signature_header
 from .maintenance import Maintenance
 from .metrics import Metrics
 from .repository import AttemptResult, Claim, Repository
+from .spool import DB_ERRORS
 
 log = logging.getLogger(__name__)
 
 HEARTBEAT_SECONDS = 10.0
+
+
+def backoff_delay(failures: int, maximum: float) -> float:
+    """1s, 2s, 4s... até ``maximum``: falhas previsíveis do banco não viram laço apertado."""
+    return float(min(maximum, 2 ** max(0, failures - 1)))
+
+
+def _log_db_failure(what: str, exc: BaseException, delay: float) -> None:
+    if isinstance(exc, DB_ERRORS):
+        log.warning("%s: banco indisponível (%s); nova tentativa em %.0fs", what, exc, delay)
+    else:
+        log.error("%s: falha inesperada; nova tentativa em %.0fs", what, delay, exc_info=exc)
 
 
 class Worker:
@@ -47,7 +60,15 @@ class Worker:
         self.wake = asyncio.Event()
         self._inflight: set[asyncio.Task[None]] = set()
         self._host_counts: Counter[str] = Counter()
+        # Reservas excedentes de um destino já no limite: esperam uma vaga desse destino em vez
+        # de voltar ao banco e serem reservadas de novo no ciclo seguinte.
+        self._parked: dict[str, deque[Claim]] = {}
+        self._parked_count = 0
         self._stop = asyncio.Event()
+        # Resultados aguardando gravação: a escritora grava tudo o que acumulou numa transação.
+        self._results: list[tuple[Claim, AttemptResult, asyncio.Future[str]]] = []
+        self._results_ready = asyncio.Event()
+        self._claim_failures = 0
 
     def notify(self) -> None:
         """Acorda o loop (chamado pela API no modo ``serve`` após um PUT)."""
@@ -72,6 +93,7 @@ class Worker:
             transport=self.transport,
             headers={"user-agent": f"{s.user_agent}/{__version__}"},
         ) as client:
+            writer = asyncio.create_task(self._result_writer())
             background = [asyncio.create_task(self._heartbeat_loop())]
             if self.run_maintenance:
                 background.append(asyncio.create_task(self._maintenance_loop()))
@@ -80,6 +102,9 @@ class Worker:
                 await self._loop(client)
             finally:
                 await self._drain()
+                writer.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await writer
                 for task in background:
                     task.cancel()
                 for task in background:
@@ -92,29 +117,79 @@ class Worker:
     async def _loop(self, client: httpx.AsyncClient) -> None:
         s = self.settings
         while not self._stop.is_set():
+            await self._unpark(client)
+            # Estacionadas só seguram reserva, não vaga de envio: não descontam da concorrência.
+            # Senão um destino saturado (envios + fila local) ocupa todas as vagas e os outros
+            # destinos esperam: o oposto do isolamento por destino.
             free = s.concurrency - len(self._inflight)
             claimed = 0
             if free > 0:
-                saturated = {h for h, c in self._host_counts.items() if c >= s.per_host_concurrency}
+                # Destino com envios e fila local cheios não entra na reserva.
+                saturated = {
+                    h
+                    for h, c in self._host_counts.items()
+                    if c + len(self._parked.get(h, ())) >= 2 * s.per_host_concurrency
+                }
                 try:
                     claims = await asyncio.to_thread(
                         self.repo.claim, min(free, s.claim_batch), saturated
                     )
-                except Exception:
-                    log.exception("falha ao reservar entregas")
-                    claims = []
+                    self._claim_failures = 0
+                except Exception as exc:
+                    self._claim_failures += 1
+                    self.metrics.db_errors.labels(operation="claim").inc()
+                    delay = backoff_delay(self._claim_failures, s.db_retry_max_seconds)
+                    _log_db_failure("reserva de entregas", exc, delay)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self._stop.wait(), timeout=delay)
+                    continue
                 claimed = len(claims)
+                overflow: list[Claim] = []
                 for claim in claims:
-                    if self._host_counts[claim.url_host] >= s.per_host_concurrency:
-                        await asyncio.to_thread(self.repo.release, claim)
-                        continue
-                    self._start(client, claim)
+                    host = claim.url_host
+                    if self._host_counts[host] < s.per_host_concurrency:
+                        self._start(client, claim)
+                    elif len(self._parked.get(host, ())) < s.per_host_concurrency:
+                        self._parked.setdefault(host, deque()).append(claim)
+                        self._parked_count += 1
+                    else:
+                        overflow.append(claim)
+                if overflow:
+                    await self._release(overflow)
             if claimed and claimed >= min(free, s.claim_batch):
                 await asyncio.sleep(0)  # ainda há trabalho: continua sem esperar
                 continue
             self.wake.clear()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), timeout=s.poll_interval)
+
+    async def _unpark(self, client: httpx.AsyncClient) -> None:
+        """Inicia reservas estacionadas cujo destino ganhou vaga; devolve as de reserva curta."""
+        if not self._parked_count:
+            return
+        s = self.settings
+        now = self.repo.clock.now_ms()
+        stale: list[Claim] = []
+        for host in list(self._parked):
+            queue = self._parked[host]
+            while queue and self._host_counts[host] < s.per_host_concurrency:
+                claim = queue.popleft()
+                self._parked_count -= 1
+                # Só envia se a reserva ainda cobre um envio inteiro; senão, devolve.
+                if claim.lease_expires_at - now > claim.policy.timeout_seconds * 1000 + 1000:
+                    self._start(client, claim)
+                else:
+                    stale.append(claim)
+            if not queue:
+                del self._parked[host]
+        if stale:
+            await self._release(stale)
+
+    async def _release(self, claims: list[Claim]) -> None:
+        try:
+            await asyncio.to_thread(self.repo.release_many, claims)
+        except Exception:
+            log.exception("falha ao devolver reservas")  # a reserva expira sozinha
 
     def _start(self, client: httpx.AsyncClient, claim: Claim) -> None:
         self._host_counts[claim.url_host] += 1
@@ -132,8 +207,11 @@ class Worker:
 
     async def _deliver(self, client: httpx.AsyncClient, claim: Claim) -> None:
         result = await self.send(client, claim)
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self._results.append((claim, result, future))
+        self._results_ready.set()
         try:
-            outcome = await asyncio.to_thread(self.repo.record_attempt, claim, result)
+            outcome = await future
         except Exception:
             # A reserva expira sozinha e a entrega é tentada de novo (at-least-once).
             log.exception("falha ao registrar resultado de %s", claim.key)
@@ -149,6 +227,48 @@ class Worker:
                 outcome,
                 result.error or result.status_code,
             )
+
+    async def _result_writer(self, max_batch: int = 256) -> None:
+        """Grava resultados em lote: uma transação para tudo o que chegou desde a última."""
+        while True:
+            await self._results_ready.wait()
+            self._results_ready.clear()
+            while self._results:
+                batch, self._results = self._results[:max_batch], self._results[max_batch:]
+                outcomes = await self._write_with_backoff(batch)
+                if outcomes is None:
+                    continue
+                for (_, _, fut), outcome in zip(batch, outcomes, strict=True):
+                    if not fut.done():
+                        fut.set_result(outcome)
+
+    async def _write_with_backoff(
+        self, batch: list[tuple[Claim, AttemptResult, asyncio.Future[str]]]
+    ) -> list[str] | None:
+        """Grava o lote; com o banco fora, tenta de novo com backoff em vez de perder o resultado.
+
+        Gravar tarde é seguro: a comparação usa o token da reserva, que só muda se outro worker
+        reservar a chave de novo (aí o resultado vira ``superseded``). Desistir significa
+        reenviar depois com o mesmo ``webhook-id``, que o destinatário deduplica.
+        """
+        failures = 0
+        while True:
+            try:
+                return await asyncio.to_thread(
+                    self.repo.record_attempts, [(c, r) for c, r, _ in batch]
+                )
+            except Exception as exc:
+                failures += 1
+                self.metrics.db_errors.labels(operation="record_attempts").inc()
+                give_up = failures >= 3 and (self._stop.is_set() or not isinstance(exc, DB_ERRORS))
+                if give_up:
+                    for _, _, fut in batch:
+                        if not fut.done():
+                            fut.set_exception(exc)
+                    return None
+                delay = backoff_delay(failures, self.settings.db_retry_max_seconds)
+                _log_db_failure(f"gravação de {len(batch)} resultados", exc, delay)
+                await asyncio.sleep(delay)
 
     async def send(self, client: httpx.AsyncClient, claim: Claim) -> AttemptResult:
         timestamp = int(time.time())
@@ -221,6 +341,11 @@ class Worker:
         return data.decode("utf-8", errors="replace") if data else None
 
     async def _drain(self) -> None:
+        if self._parked_count:
+            parked = [c for q in self._parked.values() for c in q]
+            self._parked.clear()
+            self._parked_count = 0
+            await self._release(parked)
         if not self._inflight:
             return
         log.info("aguardando %d entregas em trânsito", len(self._inflight))
@@ -240,8 +365,9 @@ class Worker:
                     len(self._inflight),
                     self.started_at,
                 )
-            except Exception:
-                log.exception("falha no heartbeat")
+            except Exception as exc:
+                self.metrics.db_errors.labels(operation="heartbeat").inc()
+                _log_db_failure("heartbeat", exc, HEARTBEAT_SECONDS)
             await asyncio.sleep(HEARTBEAT_SECONDS)
 
     async def _maintenance_loop(self) -> None:
@@ -254,6 +380,7 @@ class Worker:
                         self.metrics.maintenance_runs.labels(kind=kind).inc(value)
                 if self.alerts_sync is not None and not result.get("skipped"):
                     await asyncio.to_thread(self.alerts_sync)
-            except Exception:
-                log.exception("falha na manutenção")
+            except Exception as exc:
+                self.metrics.db_errors.labels(operation="maintenance").inc()
+                _log_db_failure("manutenção", exc, self.settings.maintenance_interval)
             await asyncio.sleep(self.settings.maintenance_interval)

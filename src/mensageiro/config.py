@@ -27,6 +27,22 @@ class Settings(BaseSettings):
     auto_migrate: bool = True
     db_pool_size: int = 10
     sqlite_busy_timeout_ms: int = 5_000
+    db_connect_timeout_seconds: float = 5.0
+    # Curto: com o banco travado, esperar conexão do pool não pode segurar o PUT (vai ao spool).
+    db_pool_timeout_seconds: float = 1.0
+    # Espera máxima de um PUT pelo banco principal antes de ir para o spool local.
+    ingest_db_timeout_ms: int = 5_000
+    # Spool local: aceita PUTs com o banco principal travado ou fora do ar.
+    spool_enabled: bool = True
+    spool_dir: Path | None = None  # padrão: <DATA_DIR>/spool
+    spool_max_bytes: int = 1024**3
+    spool_rejected_retention_seconds: int = 7 * 86_400
+    spool_consolidate_interval: float = 1.0
+    # Teto curto: testar se o banco voltou é barato, e o spool deve esvaziar logo depois.
+    spool_max_backoff_seconds: float = 5.0
+    alert_spool_age_seconds: int = 60
+    # Backoff do worker quando o banco falha (reserva e gravação de resultados): 1s, 2s, 4s...
+    db_retry_max_seconds: float = 30.0
 
     # --- Segurança -------------------------------------------------------
     api_tokens: Annotated[list[str], NoDecode] = Field(default_factory=list)
@@ -74,6 +90,10 @@ class Settings(BaseSettings):
     host: str = "0.0.0.0"  # noqa: S104 - serviço roda em container
     port: int = 8080
     http_limit_concurrency: int | None = None
+    # Processos da API no modo "api" (escala com núcleos; ideal com PostgreSQL).
+    api_workers: int = 1
+    # Threads que executam as rotas síncronas. None = 8 no SQLite, 40 no PostgreSQL.
+    threadpool_size: int | None = None
     log_level: str = "info"
 
     # --- Retenção / prune ------------------------------------------------

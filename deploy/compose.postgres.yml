@@ -1,0 +1,65 @@
+# Para crescer: PostgreSQL, API com réplicas e workers separados.
+#   cp .env.example .env && docker compose -f compose.postgres.yml up -d
+# Mais vazão de entrega: docker compose -f compose.postgres.yml up -d --scale worker=3
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mensageiro
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: mensageiro
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mensageiro"]
+      interval: 5s
+      retries: 10
+
+  api:
+    image: ghcr.io/nailtongomes/mensageiro:latest
+    command: ["api"]
+    restart: unless-stopped
+    env_file: .env
+    environment: &pg
+      MENSAGEIRO_DATABASE_URL: postgresql+psycopg://mensageiro:${POSTGRES_PASSWORD}@postgres/mensageiro
+    deploy:
+      replicas: 2
+    volumes:
+      # Spool local: pedidos aceitos com o PostgreSQL fora ficam aqui até a consolidação.
+      # As réplicas compartilham o volume; cada processo usa o seu arquivo (flock) e qualquer
+      # um drena os arquivos de processos que morreram.
+      - api-data:/data
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  worker:
+    image: ghcr.io/nailtongomes/mensageiro:latest
+    command: ["worker"]
+    restart: unless-stopped
+    env_file: .env
+    environment: *pg
+    healthcheck:
+      disable: true
+    stop_grace_period: 30s
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile.postgres:/etc/caddy/Caddyfile:ro
+    depends_on: [api]
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on: [caddy]
+
+volumes:
+  pg-data:
+  api-data:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 from sqlalchemy import case, delete, func, insert, select, update
@@ -14,6 +14,9 @@ from . import __version__
 from .repository import EXPIRED, PENDING, Filters
 from .schema import alert_state, webhooks
 from .stats import Stats
+
+if TYPE_CHECKING:
+    from .spool import Spool
 
 log = logging.getLogger(__name__)
 
@@ -36,8 +39,9 @@ class Alert:
 
 
 class Alerts:
-    def __init__(self, stats: Stats) -> None:
+    def __init__(self, stats: Stats, spool: Spool | None = None) -> None:
         self.stats = stats
+        self.spool = spool
         self.settings = stats.settings
         self.db = stats.db
         self.clock = stats.clock
@@ -182,7 +186,57 @@ class Alerts:
                 )
             )
 
+        alerts += self.spool_alerts()
         self._attach_since(alerts)
+        alerts.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.id))
+        return alerts
+
+    def spool_alerts(self) -> list[Alert]:
+        """Alertas do spool local (não dependem do banco principal)."""
+        if self.spool is None:
+            return []
+        sp = self.spool.stats()
+        out: list[Alert] = []
+        age = sp["oldest_age_seconds"] or 0
+        if sp["pending"] and age >= self.settings.alert_spool_age_seconds:
+            out.append(
+                Alert(
+                    "spool_backlog",
+                    "critical" if age >= 10 * self.settings.alert_spool_age_seconds else "warning",
+                    "Pedidos aguardando consolidação no spool",
+                    f"{sp['pending']} pedidos aceitos estão no spool local há até {age:.0f}s: "
+                    "o banco principal está indisponível ou lento. Eles serão aplicados "
+                    "automaticamente quando o banco voltar.",
+                    value=sp["pending"],
+                    threshold=self.settings.alert_spool_age_seconds,
+                )
+            )
+        if sp["rejected_last_24h"]:
+            out.append(
+                Alert(
+                    "spool_rejected",
+                    "warning",
+                    "Pedidos do spool rejeitados na consolidação",
+                    f"{sp['rejected_last_24h']} pedidos aceitos pelo spool foram rejeitados ao "
+                    "consolidar (ex.: source_version menor que a atual). Veja GET /v1/spool.",
+                    value=sp["rejected_last_24h"],
+                    threshold=0,
+                )
+            )
+        return out
+
+    def database_down(self, exc: BaseException) -> list[Alert]:
+        """Usado quando nem o banco responde: o alerta crítico e os do spool."""
+        alerts = [
+            Alert(
+                "database_unavailable",
+                "critical",
+                "Banco principal indisponível",
+                f"O banco não respondeu ({type(exc).__name__}). Novos pedidos estão sendo "
+                "aceitos pelo spool local; entregas param até o banco voltar.",
+            ),
+            *self.spool_alerts(),
+        ]
         alerts.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.id))
         return alerts
 

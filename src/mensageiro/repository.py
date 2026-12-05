@@ -51,6 +51,11 @@ class ServiceError(Exception):
         self.details = details
 
 
+class Unavailable(ServiceError):
+    status_code = 503
+    code = "unavailable"
+
+
 class NotFound(ServiceError):
     status_code = 404
     code = "not_found"
@@ -71,6 +76,8 @@ class PutRequest:
     labels: dict[str, str] | None = None
     delivery: DeliveryOverrides | None = None
     secret: str | None = None
+    # Quando veio do spool: instante em que o serviço recebeu o pedido original.
+    received_at: int | None = None
 
 
 @dataclass
@@ -82,6 +89,8 @@ class PutResult:
     created: bool
     source_version: int | None
     message_id: str
+    # Entrada do spool descartada porque o banco já tem uma revisão posterior a ela.
+    stale: bool = False
 
 
 @dataclass
@@ -101,6 +110,7 @@ class Claim:
     replay_of_revision: int | None
     expires_at: int | None
     event: str | None
+    lease_expires_at: int = 0
 
 
 @dataclass
@@ -130,6 +140,67 @@ class Filters:
     updated_before: int | None = None
 
 
+# Statements pré-montados para os caminhos quentes: o SQLAlchemy calcula a chave de cache
+# uma vez por objeto, então reutilizá-los corta boa parte do custo por requisição.
+_SELECT_BY_KEY = select(webhooks).where(webhooks.c.key == bindparam("p_key")).with_for_update()
+_INSERT_WEBHOOK = insert(webhooks).returning(webhooks.c.id)
+_INSERT_REVISION = insert(revisions)
+_INSERT_LABEL = insert(labels)
+_INSERT_ATTEMPT = insert(attempts)
+_DELETE_LABELS = delete(labels).where(labels.c.webhook_id == bindparam("p_id"))
+_SET_OUTCOME = (
+    update(revisions)
+    .where(
+        revisions.c.webhook_id == bindparam("p_id"),
+        revisions.c.message_id == bindparam("p_msg"),
+        revisions.c.outcome.is_(None),
+    )
+    .values(outcome=bindparam("p_outcome"))
+)
+_NEW_REVISION_COLUMNS = (
+    "status",
+    "revision",
+    "source_version",
+    "content_hash",
+    "url",
+    "url_host",
+    "payload",
+    "policy",
+    "message_id",
+    "replay_of_revision",
+    "attempts",
+    "next_attempt_at",
+    "expires_at",
+    "lease_token",
+    "lease_expires_at",
+    "last_attempt_at",
+    "last_status_code",
+    "last_error",
+    "revision_created_at",
+    "updated_at",
+    "finished_at",
+    "finish_reason",
+    "compacted",
+    "event",
+    "secret_enc",
+)
+_UPDATE_NEW_REVISION = (
+    update(webhooks)
+    .where(webhooks.c.id == bindparam("p_id"))
+    .values({c: bindparam(f"v_{c}") for c in _NEW_REVISION_COLUMNS})
+)
+_RELEASE_LEASE = (
+    update(webhooks)
+    .where(webhooks.c.id == bindparam("r_id"), webhooks.c.lease_token == bindparam("r_token"))
+    .values(lease_token=None, lease_expires_at=None)
+)
+_CLAIM_LEASE = (
+    update(webhooks)
+    .where(webhooks.c.id == bindparam("b_id"))
+    .values(lease_token=bindparam("b_token"), lease_expires_at=bindparam("b_lease"))
+)
+
+
 PUBLIC_COLUMNS = [
     c
     for c in webhooks.c
@@ -149,12 +220,39 @@ class Repository:
         last_error: IntegrityError | None = None
         for _ in range(3):
             try:
-                with self.db.write() as conn:
+                with self.db.write(bounded=True) as conn:
                     return self._put(conn, req)
             except IntegrityError as exc:  # corrida de inserção da mesma chave nova
                 last_error = exc
         assert last_error is not None
         raise last_error
+
+    def put_many(self, reqs: list[PutRequest]) -> list[PutResult | ServiceError]:
+        """Aplica vários PUTs numa transação (consolidação do spool), em ordem.
+
+        Um conflito de regra (409/400) vale só para o item: ``_put`` valida antes de escrever.
+        Se outro processo inserir a mesma chave nova ao mesmo tempo (IntegrityError), refaz
+        item a item.
+        """
+        if not reqs:
+            return []
+        try:
+            with self.db.write(bounded=True) as conn:
+                out: list[PutResult | ServiceError] = []
+                for req in reqs:
+                    try:
+                        out.append(self._put(conn, req))
+                    except ServiceError as exc:
+                        out.append(exc)
+                return out
+        except IntegrityError:
+            results: list[PutResult | ServiceError] = []
+            for req in reqs:
+                try:
+                    results.append(self.put(req))
+                except ServiceError as exc:
+                    results.append(exc)
+            return results
 
     def _put(self, conn: Connection, req: PutRequest) -> PutResult:
         now = self.clock.now_ms()
@@ -162,42 +260,44 @@ class Repository:
         digest = content_hash(url, req.payload)
         policy_json = req.delivery.to_json() if req.delivery else None
 
-        row = (
-            conn.execute(select(webhooks).where(webhooks.c.key == req.key).with_for_update())
-            .mappings()
-            .first()
-        )
+        row = conn.execute(_SELECT_BY_KEY, {"p_key": req.key}).mappings().first()
 
         if row is None:
             policy = resolve(policy_json, self.settings)
             message_id = new_message_id()
             secret = req.secret or generate_secret()
             webhook_id = conn.execute(
-                insert(webhooks)
-                .values(
-                    key=req.key,
-                    status=PENDING,
-                    revision=1,
-                    source_version=req.source_version,
-                    content_hash=digest,
-                    url=url,
-                    url_host=url_host(url),
-                    payload=encode_payload(req.payload),
-                    event=req.event,
-                    policy=policy_json,
-                    message_id=message_id,
-                    secret_enc=self.box.encrypt(secret),
-                    attempts=0,
-                    next_attempt_at=now,
-                    expires_at=now + policy.ttl_seconds * 1000,
-                    revision_created_at=now,
-                    created_at=now,
-                    updated_at=now,
-                    compacted=0,
-                )
-                .returning(webhooks.c.id)
+                _INSERT_WEBHOOK,
+                {
+                    "key": req.key,
+                    "status": PENDING,
+                    "revision": 1,
+                    "source_version": req.source_version,
+                    "content_hash": digest,
+                    "url": url,
+                    "url_host": url_host(url),
+                    "payload": encode_payload(req.payload),
+                    "event": req.event,
+                    "policy": policy_json,
+                    "message_id": message_id,
+                    "secret_enc": self.box.encrypt(secret),
+                    "attempts": 0,
+                    "next_attempt_at": now,
+                    "expires_at": now + policy.ttl_seconds * 1000,
+                    "revision_created_at": now,
+                    "created_at": now,
+                    "updated_at": now,
+                    "compacted": 0,
+                },
             ).scalar_one()
-            self._replace_labels(conn, webhook_id, req.labels or {})
+            if req.labels:
+                conn.execute(
+                    _INSERT_LABEL,
+                    [
+                        {"webhook_id": webhook_id, "name": k, "value": v}
+                        for k, v in req.labels.items()
+                    ],
+                )
             self._add_revision(
                 conn, webhook_id, 1, req.source_version, digest, message_id, "revision", now
             )
@@ -236,6 +336,23 @@ class Repository:
                 req.key, row["revision"], row["status"], False, False, sv, row["message_id"]
             )
 
+        if (
+            req.received_at is not None
+            and req.source_version is None
+            and row["revision_created_at"] > req.received_at
+        ):
+            # Pedido do spool, sem source_version, mais antigo que a revisão atual: obsoleto.
+            return PutResult(
+                req.key,
+                row["revision"],
+                row["status"],
+                False,
+                False,
+                row["source_version"],
+                row["message_id"],
+                stale=True,
+            )
+
         # Conteúdo novo: nova revisão, envio imediato, histórico operacional reiniciado.
         new_policy_json = policy_json if req.delivery is not None else row["policy"]
         policy = resolve(new_policy_json, self.settings)
@@ -268,11 +385,13 @@ class Repository:
             "finish_reason": None,
             "compacted": 0,
         }
-        if req.event is not None:
-            values["event"] = req.event
-        if req.secret is not None:
-            values["secret_enc"] = self.box.encrypt(req.secret)
-        conn.execute(update(webhooks).where(webhooks.c.id == row["id"]).values(**values))
+        values["event"] = req.event if req.event is not None else row["event"]
+        values["secret_enc"] = (
+            self.box.encrypt(req.secret) if req.secret is not None else row["secret_enc"]
+        )
+        conn.execute(
+            _UPDATE_NEW_REVISION, {"p_id": row["id"], **{f"v_{k}": v for k, v in values.items()}}
+        )
         if row["status"] == PENDING:
             self._set_outcome(conn, row["id"], row["message_id"], "superseded")
         if req.labels is not None or row["compacted"]:
@@ -285,10 +404,10 @@ class Repository:
         )
 
     def _replace_labels(self, conn: Connection, webhook_id: int, data: dict[str, str]) -> None:
-        conn.execute(delete(labels).where(labels.c.webhook_id == webhook_id))
+        conn.execute(_DELETE_LABELS, {"p_id": webhook_id})
         if data:
             conn.execute(
-                insert(labels),
+                _INSERT_LABEL,
                 [{"webhook_id": webhook_id, "name": k, "value": v} for k, v in data.items()],
             )
 
@@ -304,18 +423,21 @@ class Repository:
         now: int,
     ) -> None:
         conn.execute(
-            insert(revisions).values(
-                webhook_id=webhook_id,
-                revision=revision,
-                source_version=source_version,
-                content_hash=digest,
-                message_id=message_id,
-                kind=kind,
-                created_at=now,
-            )
+            _INSERT_REVISION,
+            {
+                "webhook_id": webhook_id,
+                "revision": revision,
+                "source_version": source_version,
+                "content_hash": digest,
+                "message_id": message_id,
+                "kind": kind,
+                "created_at": now,
+            },
         )
         keep = self.settings.max_revisions_kept_per_key
-        self._trim(conn, revisions, webhook_id, keep)
+        # Só há o que podar quando o número de revisões (e replays) pode passar do limite.
+        if revision > keep or kind == "replay":
+            self._trim(conn, revisions, webhook_id, keep)
 
     def _trim(self, conn: Connection, table: Any, webhook_id: int, keep: int) -> None:
         """Mantém só os ``keep`` registros mais recentes da chave."""
@@ -334,15 +456,7 @@ class Repository:
     def _set_outcome(
         self, conn: Connection, webhook_id: int, message_id: str, outcome: str
     ) -> None:
-        conn.execute(
-            update(revisions)
-            .where(
-                revisions.c.webhook_id == webhook_id,
-                revisions.c.message_id == message_id,
-                revisions.c.outcome.is_(None),
-            )
-            .values(outcome=outcome)
-        )
+        conn.execute(_SET_OUTCOME, {"p_id": webhook_id, "p_msg": message_id, "p_outcome": outcome})
 
     # ---------------------------------------------------------------- Worker
     def claim(self, limit: int, exclude_hosts: set[str] | None = None) -> list[Claim]:
@@ -401,118 +515,129 @@ class Repository:
                         replay_of_revision=row["replay_of_revision"],
                         expires_at=row["expires_at"],
                         event=row["event"],
+                        lease_expires_at=lease,
                     )
                 )
-            conn.execute(
-                update(webhooks)
-                .where(webhooks.c.id == bindparam("b_id"))
-                .values(lease_token=bindparam("b_token"), lease_expires_at=bindparam("b_lease")),
-                params,
-            )
+            conn.execute(_CLAIM_LEASE, params)
             return claims
 
     def record_attempt(self, claim: Claim, result: AttemptResult) -> str:
         """Registra o resultado de um envio. Retorna delivered | failed | expired | superseded."""
-        with self.db.write() as conn:
-            now = self.clock.now_ms()
-            match = and_(
-                webhooks.c.id == claim.id,
-                webhooks.c.revision == claim.revision,
-                webhooks.c.message_id == claim.message_id,
-                webhooks.c.lease_token == claim.lease_token,
-                webhooks.c.status == PENDING,
-            )
-            common = {
-                "attempts": webhooks.c.attempts + 1,
-                "lease_token": None,
-                "lease_expires_at": None,
-                "last_attempt_at": result.started_at,
-                "last_status_code": result.status_code,
-                "last_error": result.error,
-                "updated_at": now,
-            }
-            if result.success:
-                updated = conn.execute(
-                    update(webhooks)
-                    .where(match)
-                    .values(
-                        **common,
-                        status=DELIVERED,
-                        next_attempt_at=None,
-                        finished_at=now,
-                        finish_reason="delivered",
-                    )
-                ).rowcount
-                outcome = "delivered" if updated else "superseded"
-                if updated:
-                    self._set_outcome(conn, claim.id, claim.message_id, "delivered")
-            else:
-                failures = claim.attempts + 1
-                policy = claim.policy
-                next_at = now + int(backoff_seconds(policy, failures) * 1000)
-                reason: str | None = None
-                if policy.max_attempts is not None and failures >= policy.max_attempts:
-                    reason = "max_attempts"
-                elif claim.expires_at is not None:
-                    if now >= claim.expires_at - 1000:
-                        reason = "ttl"
-                    else:
-                        # Garante uma última tentativa antes de expirar.
-                        next_at = min(next_at, claim.expires_at - 1000)
-                if reason:
-                    values = {
-                        **common,
-                        "status": EXPIRED,
-                        "next_attempt_at": None,
-                        "finished_at": now,
-                        "finish_reason": reason,
-                    }
-                else:
-                    values = {**common, "next_attempt_at": next_at}
-                updated = conn.execute(update(webhooks).where(match).values(**values)).rowcount
-                if not updated:
-                    outcome = "superseded"
-                elif reason:
-                    outcome = "expired"
-                    self._set_outcome(conn, claim.id, claim.message_id, "expired")
-                else:
-                    outcome = "failed"
+        return self.record_attempts([(claim, result)])[0]
 
-            still_exists = conn.execute(
-                select(webhooks.c.id).where(webhooks.c.id == claim.id)
-            ).scalar()
-            if still_exists is not None:
-                conn.execute(
-                    insert(attempts).values(
-                        webhook_id=claim.id,
-                        revision=claim.revision,
-                        message_id=claim.message_id,
-                        attempt=claim.attempts + 1,
-                        url_host=claim.url_host,
-                        started_at=result.started_at,
-                        duration_ms=result.duration_ms,
-                        status_code=result.status_code,
-                        success=1 if result.success else 0,
-                        outcome="delivered"
-                        if outcome == "delivered"
-                        else ("superseded" if outcome == "superseded" else "failed"),
-                        error=result.error,
-                        response_excerpt=result.response_excerpt,
-                    )
+    def record_attempts(self, items: list[tuple[Claim, AttemptResult]]) -> list[str]:
+        """Registra vários resultados numa transação, cada um com sua comparação atômica."""
+        with self.db.write() as conn:
+            return [self._record(conn, claim, result) for claim, result in items]
+
+    def _record(self, conn: Connection, claim: Claim, result: AttemptResult) -> str:
+        now = self.clock.now_ms()
+        match = and_(
+            webhooks.c.id == claim.id,
+            webhooks.c.revision == claim.revision,
+            webhooks.c.message_id == claim.message_id,
+            webhooks.c.lease_token == claim.lease_token,
+            webhooks.c.status == PENDING,
+        )
+        common = {
+            "attempts": webhooks.c.attempts + 1,
+            "lease_token": None,
+            "lease_expires_at": None,
+            "last_attempt_at": result.started_at,
+            "last_status_code": result.status_code,
+            "last_error": result.error,
+            "updated_at": now,
+        }
+        if result.success:
+            updated = conn.execute(
+                update(webhooks)
+                .where(match)
+                .values(
+                    **common,
+                    status=DELIVERED,
+                    next_attempt_at=None,
+                    finished_at=now,
+                    finish_reason="delivered",
                 )
-                self._trim(conn, attempts, claim.id, self.settings.max_attempts_kept_per_key)
-            return outcome
+            ).rowcount
+            outcome = "delivered" if updated else "superseded"
+            if updated:
+                self._set_outcome(conn, claim.id, claim.message_id, "delivered")
+        else:
+            failures = claim.attempts + 1
+            policy = claim.policy
+            next_at = now + int(backoff_seconds(policy, failures) * 1000)
+            reason: str | None = None
+            if policy.max_attempts is not None and failures >= policy.max_attempts:
+                reason = "max_attempts"
+            elif claim.expires_at is not None:
+                if now >= claim.expires_at - 1000:
+                    reason = "ttl"
+                else:
+                    # Garante uma última tentativa antes de expirar.
+                    next_at = min(next_at, claim.expires_at - 1000)
+            if reason:
+                values = {
+                    **common,
+                    "status": EXPIRED,
+                    "next_attempt_at": None,
+                    "finished_at": now,
+                    "finish_reason": reason,
+                }
+            else:
+                values = {**common, "next_attempt_at": next_at}
+            updated = conn.execute(update(webhooks).where(match).values(**values)).rowcount
+            if not updated:
+                outcome = "superseded"
+            elif reason:
+                outcome = "expired"
+                self._set_outcome(conn, claim.id, claim.message_id, "expired")
+            else:
+                outcome = "failed"
+
+        # Se a linha foi atualizada ela existe; senão confere (pode ter sido removida).
+        exists_now = updated or (
+            conn.execute(select(webhooks.c.id).where(webhooks.c.id == claim.id)).scalar()
+            is not None
+        )
+        if exists_now:
+            conn.execute(
+                _INSERT_ATTEMPT,
+                {
+                    "webhook_id": claim.id,
+                    "revision": claim.revision,
+                    "message_id": claim.message_id,
+                    "attempt": claim.attempts + 1,
+                    "url_host": claim.url_host,
+                    "started_at": result.started_at,
+                    "duration_ms": result.duration_ms,
+                    "status_code": result.status_code,
+                    "success": 1 if result.success else 0,
+                    "outcome": "delivered"
+                    if outcome == "delivered"
+                    else ("superseded" if outcome == "superseded" else "failed"),
+                    "error": result.error,
+                    "response_excerpt": result.response_excerpt,
+                },
+            )
+            keep = self.settings.max_attempts_kept_per_key
+            # Tentativas acumulam por revisão; só consulta a poda quando pode haver excesso.
+            if claim.attempts + 1 >= keep or claim.revision > 1 or claim.replay_of_revision:
+                self._trim(conn, attempts, claim.id, keep)
+        return outcome
 
     def release(self, claim: Claim) -> None:
         """Devolve uma reserva não enviada (ex.: desligamento) sem contar tentativa."""
+        self.release_many([claim])
+
+    def release_many(self, claims: list[Claim]) -> None:
+        """Devolve várias reservas numa transação; ignora as que já mudaram de dono."""
+        if not claims:
+            return
         with self.db.write() as conn:
             conn.execute(
-                update(webhooks)
-                .where(
-                    webhooks.c.id == claim.id,
-                    webhooks.c.lease_token == claim.lease_token,
-                )
-                .values(lease_token=None, lease_expires_at=None)
+                _RELEASE_LEASE,
+                [{"r_id": c.id, "r_token": c.lease_token} for c in claims],
             )
 
     # ------------------------------------------------------------ Operações
@@ -607,6 +732,24 @@ class Repository:
                 now,
             )
         return self.get(key)
+
+    def retry_bulk(self, f: Filters, limit: int) -> int:
+        """Antecipa para agora as pendentes que casam com os filtros (ex.: destino voltou)."""
+        with self.db.write() as conn:
+            now = self.clock.now_ms()
+            conds = [
+                *self.filter_conditions(f),
+                webhooks.c.status == PENDING,
+                webhooks.c.next_attempt_at > now,
+            ]
+            ids = select(webhooks.c.id).where(*conds).limit(limit).scalar_subquery()
+            return int(
+                conn.execute(
+                    update(webhooks)
+                    .where(webhooks.c.id.in_(ids))
+                    .values(next_attempt_at=now, updated_at=now)
+                ).rowcount
+            )
 
     def cancel(self, key: str) -> dict[str, Any]:
         with self.db.write() as conn:

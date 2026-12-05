@@ -13,6 +13,7 @@ from .db import Database, migrate
 from .maintenance import Maintenance
 from .metrics import Metrics
 from .repository import Repository
+from .spool import Spool
 from .stats import Stats
 
 log = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ class Services:
     alerts: Alerts
     maintenance: Maintenance
     metrics: Metrics
+    spool: Spool | None = None
 
 
 def build_services(
@@ -38,7 +40,20 @@ def build_services(
     box = SecretBox(load_encryption_keys(settings))
     repo = Repository(db, settings, box, clock or Clock())
     stats = Stats(repo)
-    alerts = Alerts(stats)
+    spool = (
+        Spool(
+            settings.spool_dir or settings.data_dir / "spool",
+            box,
+            repo.clock,
+            max_bytes=settings.spool_max_bytes,
+            rejected_retention_seconds=settings.spool_rejected_retention_seconds,
+        )
+        if settings.spool_enabled
+        else None
+    )
+    alerts = Alerts(stats, spool)
     metrics = Metrics()
     metrics.attach_db(stats, alerts)
-    return Services(settings, db, repo, stats, alerts, Maintenance(repo), metrics)
+    if spool is not None:
+        metrics.attach_spool(spool)
+    return Services(settings, db, repo, stats, alerts, Maintenance(repo), metrics, spool)

@@ -1,0 +1,95 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quality:
+    name: formatação, lint e tipos
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      - run: uv run ruff format --check src tests bench scripts
+      - run: uv run ruff check src tests bench scripts
+      - run: uv run mypy
+
+  test:
+    name: testes (${{ matrix.db }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        db: [sqlite, postgres]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: mensageiro
+          POSTGRES_PASSWORD: mensageiro
+          POSTGRES_DB: mensageiro_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U mensageiro" --health-interval 5s --health-retries 10
+    env:
+      MENSAGEIRO_TEST_DATABASES: ${{ matrix.db }}
+      MENSAGEIRO_TEST_PG_URL: postgresql+psycopg://mensageiro:mensageiro@localhost:5432/mensageiro_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen
+      # Inclui concorrência, sobrescrita, corrida de confirmação, recuperação de reservas e prune.
+      - run: uv run pytest -q
+
+  security:
+    name: dependências e segredos
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - name: auditoria de dependências (pip-audit)
+        run: |
+          uv export --frozen --no-dev --no-hashes --no-emit-project -o requirements.txt
+          uvx pip-audit --strict -r requirements.txt
+      - name: varredura de segredos (gitleaks)
+        run: |
+          docker run --rm -v "$PWD:/repo" ghcr.io/gitleaks/gitleaks:v8.24.2 \
+            git /repo --redact --no-banner
+
+  image:
+    name: imagem e smoke test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: mensageiro:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - run: python3 scripts/smoke.py mensageiro:ci
+      - name: varredura da imagem (Trivy)
+        # Imagem oficial fixada por versão, lendo a imagem local pelo socket do Docker.
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.58.1 image --severity CRITICAL,HIGH --ignore-unfixed \
+            --exit-code 1 --no-progress mensageiro:ci

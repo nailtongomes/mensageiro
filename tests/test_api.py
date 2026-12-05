@@ -304,3 +304,13 @@ def test_allowed_hosts(client, services):
         client.put("/v1/webhooks/a", json={**BODY, "url": "https://api.partner.io/x"}).status_code
         == 201
     )
+
+
+def test_bulk_retry(client, repo, clock):
+    seed(client, repo, clock)  # o:2 está falhando em b.example, agendado para +60s
+    r = client.post("/v1/bulk/retry", params={"host": "a.example"})
+    assert r.json() == {"updated": 0}  # a.example já está vencido, nada a antecipar
+    r = client.post("/v1/bulk/retry", params={"label": "user_id:42"})
+    assert r.json() == {"updated": 1}
+    assert "o:2" in [c.key for c in repo.claim(10)]
+    assert client.post("/v1/bulk/retry", params={"status": "delivered"}).status_code == 400

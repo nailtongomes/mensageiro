@@ -5,25 +5,28 @@ import contextlib
 import hmac
 import logging
 import re
+import sqlite3
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from importlib import resources
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
+import anyio.to_thread
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from starlette.routing import Match
+from sqlalchemy.exc import SQLAlchemyError
 
 from .. import __version__
 from ..crypto import is_valid_secret
 from ..db import current_revision, head_revision
 from ..hashing import encode_payload
 from ..policy import DeliveryOverrides, validate_overrides
-from ..repository import STATUSES, Filters, PutRequest, ServiceError
+from ..repository import STATUSES, Filters, PutRequest, ServiceError, Unavailable
 from ..services import Services
+from ..spool import DB_ERRORS, DatabaseUnavailable, SpoolFull
 
 log = logging.getLogger(__name__)
 
@@ -64,11 +67,13 @@ class PutBody(BaseModel):
 
 class PutResponse(BaseModel):
     key: str
-    revision: int
+    # Nulos quando o pedido foi para o spool (202): a revisão só existe após a consolidação.
+    revision: int | None
     status: str
-    changed: bool
+    changed: bool | None
     source_version: int | None
-    message_id: str
+    message_id: str | None
+    spooled: bool = False
 
 
 class RotateBody(BaseModel):
@@ -84,6 +89,60 @@ class RotateBody(BaseModel):
         return value
 
 
+class _GuardAndMeasure:
+    def __init__(self, app: Any, services: Services) -> None:
+        self.app = app
+        self.settings = services.settings
+        self.metrics = services.metrics
+        self.paths: dict[Any, str] = {}
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        for name, value in scope["headers"]:
+            if name == b"content-length":
+                if value.isdigit() and int(value) > self.settings.max_body_bytes:
+                    response = JSONResponse(
+                        {"error": "payload_too_large", "message": "corpo maior que o limite"},
+                        status_code=413,
+                    )
+                    await response(scope, receive, send)
+                    return
+                break
+        status = 500
+        t0 = time.perf_counter()
+
+        async def send_wrapper(message: Any) -> None:
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            route = self._route(scope)
+            self.metrics.http_requests.labels(
+                method=scope["method"], route=route, status=str(status)
+            ).inc()
+            self.metrics.http_latency.labels(route=route).observe(time.perf_counter() - t0)
+
+    def _route(self, scope: Any) -> str:
+        endpoint = scope.get("endpoint")
+        if endpoint is None:
+            return "unmatched"
+        path = self.paths.get(endpoint)
+        if path is None:
+            path = "unmatched"
+            for r in scope["app"].router.routes:
+                if getattr(r, "endpoint", None) is endpoint:
+                    path = getattr(r, "path", "unmatched")
+                    break
+            self.paths[endpoint] = path
+        return path
+
+
 def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     settings = services.settings
     repo = services.repo
@@ -93,7 +152,12 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         state["loop"] = asyncio.get_running_loop()
+        pool = settings.threadpool_size or (8 if services.db.is_sqlite else 40)
+        anyio.to_thread.current_default_thread_limiter().total_tokens = pool
         task = None
+        consolidator = None
+        if services.spool is not None:
+            consolidator = asyncio.create_task(consolidate_spool())
         if run_worker:
             from ..worker import Worker
 
@@ -112,6 +176,59 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             if task is not None:
                 state["worker"].stop()
                 await task
+            if consolidator is not None:
+                consolidator.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await consolidator
+            if services.spool is not None:
+                services.spool.close()
+
+    async def consolidate_spool() -> None:
+        """Aplica o spool no banco principal; com backoff enquanto o banco estiver fora."""
+        spool = services.spool
+        assert spool is not None
+        interval = settings.spool_consolidate_interval
+        delay = 0.0
+        last_scan = 0.0
+        while True:
+            await asyncio.sleep(delay)
+            scan = time.monotonic() - last_scan >= 10  # órfãos de processos que morreram
+            if not spool.pending and not scan:
+                delay = interval
+                continue
+            try:
+                report = await asyncio.to_thread(
+                    spool.consolidate, repo.put_many, include_orphans=scan
+                )
+            except Exception as exc:
+                services.metrics.db_errors.labels(operation="spool_consolidate").inc()
+                delay = min(max(delay * 2, interval), settings.spool_max_backoff_seconds)
+                if isinstance(exc, DB_ERRORS):
+                    log.warning(
+                        "spool: banco indisponível (%s); %d pendentes, nova tentativa em %.0fs",
+                        type(exc).__name__,
+                        spool.pending,
+                        delay,
+                    )
+                else:
+                    log.exception("spool: falha ao consolidar; nova tentativa em %.0fs", delay)
+                continue
+            if scan:
+                last_scan = time.monotonic()
+            for name in ("applied", "unchanged", "stale", "rejected"):
+                if value := getattr(report, name):
+                    services.metrics.spool_consolidated.labels(result=name).inc(value)
+            if report.total:
+                log.info(
+                    "spool: %d aplicados, %d repetidos, %d obsoletos, %d rejeitados",
+                    report.applied,
+                    report.unchanged,
+                    report.stale,
+                    report.rejected,
+                )
+            if report.applied:
+                notify_worker()
+            delay = interval
 
     app = FastAPI(
         title="mensageiro",
@@ -121,35 +238,24 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     )
 
     # ------------------------------------------------------------ middleware
-    @app.middleware("http")
-    async def guard_and_measure(
-        request: Request, call_next: Callable[[Request], Awaitable[Response]]
-    ) -> Response:
-        length = request.headers.get("content-length")
-        if length and length.isdigit() and int(length) > settings.max_body_bytes:
-            return JSONResponse(
-                {"error": "payload_too_large", "message": "corpo maior que o limite configurado"},
-                status_code=413,
-            )
-        route = "unmatched"
-        for r in request.app.router.routes:
-            match, _ = r.matches(request.scope)
-            if match == Match.FULL:
-                route = getattr(r, "path", "unmatched")
-                break
-        t0 = time.perf_counter()
-        response = await call_next(request)
-        services.metrics.http_requests.labels(
-            method=request.method, route=route, status=str(response.status_code)
-        ).inc()
-        services.metrics.http_latency.labels(route=route).observe(time.perf_counter() - t0)
-        return response
+    # ASGI puro (BaseHTTPMiddleware custa caro por requisição): limite de corpo + métricas.
+    app.add_middleware(_GuardAndMeasure, services=services)
 
     @app.exception_handler(ServiceError)
     async def service_error(_: Request, exc: ServiceError) -> JSONResponse:
         return JSONResponse(
             {"error": exc.code, "message": exc.message, **exc.details},
             status_code=exc.status_code,
+        )
+
+    @app.exception_handler(SQLAlchemyError)
+    @app.exception_handler(DatabaseUnavailable)
+    async def database_error(_: Request, exc: Exception) -> JSONResponse:
+        log.warning("banco indisponível: %s", exc)
+        return JSONResponse(
+            {"error": "database_unavailable", "message": "banco principal indisponível"},
+            status_code=503,
+            headers={"Retry-After": "5"},
         )
 
     @app.exception_handler(ValueError)
@@ -200,22 +306,32 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             errors = validate_overrides(body.delivery, settings)
             if errors:
                 raise ServiceError("; ".join(errors))
+        received_at = repo.clock.now_ms()
+        req = PutRequest(
+            key=key,
+            url=body.url,
+            payload=body.payload,
+            source_version=body.source_version,
+            event=body.event,
+            labels=body.labels,
+            delivery=body.delivery,
+            secret=body.secret,
+        )
+        spool = services.spool
+        if spool is not None and spool.pending:
+            # Há pedidos deste processo no spool: este vai atrás deles, preservando a ordem.
+            return spool_put(req, received_at, response)
         try:
-            result = repo.put(
-                PutRequest(
-                    key=key,
-                    url=body.url,
-                    payload=body.payload,
-                    source_version=body.source_version,
-                    event=body.event,
-                    labels=body.labels,
-                    delivery=body.delivery,
-                    secret=body.secret,
-                )
-            )
+            result = repo.put(req)
         except ServiceError as exc:
             services.metrics.puts.labels(result=exc.code).inc()
             raise
+        except DB_ERRORS as exc:
+            services.metrics.db_errors.labels(operation="put").inc()
+            if spool is None:
+                raise
+            log.warning("PUT %s: banco indisponível (%s); gravando no spool", key, exc)
+            return spool_put(req, received_at, response)
         kind = "created" if result.created else ("changed" if result.changed else "unchanged")
         services.metrics.puts.labels(result=kind).inc()
         if result.changed:
@@ -228,6 +344,26 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             changed=result.changed,
             source_version=result.source_version,
             message_id=result.message_id,
+        )
+
+    def spool_put(req: PutRequest, received_at: int, response: Response) -> PutResponse:
+        assert services.spool is not None
+        try:
+            services.spool.append(req, received_at)
+        except (SpoolFull, OSError, sqlite3.Error) as exc:
+            services.metrics.puts.labels(result="unavailable").inc()
+            log.error("spool indisponível: %s", exc)
+            raise Unavailable("banco principal e spool local indisponíveis") from exc
+        services.metrics.puts.labels(result="spooled").inc()
+        response.status_code = 202
+        return PutResponse(
+            key=req.key,
+            revision=None,
+            status="queued",
+            changed=None,
+            source_version=req.source_version,
+            message_id=None,
+            spooled=True,
         )
 
     @app.get("/v1/webhooks/{key}", dependencies=auth, tags=["webhooks"])
@@ -309,6 +445,19 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         notify_worker()
         return data
 
+    @app.post("/v1/bulk/retry", dependencies=auth, tags=["webhooks"])
+    def bulk_retry(
+        f: Annotated[Filters, Depends(filters_dep)],
+        limit: Annotated[int, Query(ge=1, le=100_000)] = 10_000,
+    ) -> dict[str, int]:
+        """Antecipa as pendentes filtradas (ex.: ``?host=api.cliente.com`` após uma queda)."""
+        if f.status and f.status != ["pending"]:
+            raise ServiceError("bulk retry só se aplica a status pending")
+        updated = repo.retry_bulk(f, limit)
+        if updated:
+            notify_worker()
+        return {"updated": updated}
+
     @app.delete("/v1/webhooks/{key}", dependencies=auth, tags=["webhooks"])
     def cancel_webhook(key: KeyParam) -> dict[str, Any]:
         return repo.cancel(key)
@@ -334,7 +483,10 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     # ------------------------------------------------------------ observabilidade
     @app.get("/v1/stats/summary", dependencies=auth, tags=["observabilidade"])
     def stats_summary(window: Annotated[int, Query(ge=60, le=7 * 86_400)] = 3600) -> dict[str, Any]:
-        return services.stats.summary(window_seconds=window)
+        summary = services.stats.summary(window_seconds=window)
+        if services.spool is not None:
+            summary["spool"] = services.spool.stats()
+        return summary
 
     @app.get("/v1/stats/groups", dependencies=auth, tags=["observabilidade"])
     def stats_groups(
@@ -348,12 +500,26 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     @app.get("/v1/alerts", dependencies=auth, tags=["observabilidade"])
     def list_alerts() -> dict[str, Any]:
-        alerts = services.alerts.evaluate()
+        try:
+            alerts = services.alerts.evaluate()
+        except DB_ERRORS as exc:
+            alerts = services.alerts.database_down(exc)
         return {
             "status": "critical"
             if any(a.severity == "critical" for a in alerts)
             else ("warning" if alerts else "ok"),
             "alerts": [a.as_dict() for a in alerts],
+        }
+
+    @app.get("/v1/spool", dependencies=auth, tags=["observabilidade"])
+    def spool_status(limit: Annotated[int, Query(ge=1, le=500)] = 50) -> dict[str, Any]:
+        if services.spool is None:
+            return {"enabled": False}
+        return {
+            "enabled": True,
+            **services.spool.stats(),
+            "process_pending": services.spool.pending,
+            "rejected": services.spool.rejected(limit),
         }
 
     @app.get("/health", tags=["observabilidade"])
@@ -365,9 +531,16 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         try:
             services.db.ping()
             current = current_revision(services.db)
-            head = head_revision(services.db)
+            if "head" not in state:
+                state["head"] = head_revision(services.db)
+            head = state["head"]
         except Exception as exc:
             log.warning("ready: banco indisponível: %s", exc)
+            if services.spool is not None:
+                # Continua recebendo pedidos pelo spool: pronto, mas degradado.
+                return JSONResponse(
+                    {"status": "degraded", "reason": "database", "accepting": "spool"}
+                )
             return JSONResponse({"status": "unavailable", "reason": "database"}, status_code=503)
         if current != head:
             return JSONResponse(
@@ -405,3 +578,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         )
 
     return app
+
+
+def app_from_env() -> FastAPI:
+    """Fábrica usada pelo uvicorn com vários processos (``MENSAGEIRO_API_WORKERS``)."""
+    from ..config import Settings
+    from ..services import build_services
+
+    return create_app(build_services(Settings()))
