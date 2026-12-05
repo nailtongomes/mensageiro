@@ -59,7 +59,7 @@ def table(reports: list[dict[str, Any]]) -> str:
         lambda s: lat(g(s, "ingest_new_keys", "ingest", "latency_ms")),
     )
     row(
-        "Ingestão: atraso até entrega p50/p95/p99 (ms)",
+        "Ingestão: do envio do PUT à entrega p50/p95/p99 (ms)",
         lambda s: lat(g(s, "ingest_new_keys", "lag_ms")),
     )
     row("Ingestão: CPU média/máx · RSS máx", lambda s: res(s.get("ingest_new_keys", {})))
@@ -142,7 +142,7 @@ def table(reports: list[dict[str, Any]]) -> str:
     row(
         "Prune durante carga: banco pico → final",
         lambda s: (
-            f"{fmt(g(s, 'prune_during_load', 'db_size_mib', 'peak'))} → {fmt(g(s, 'prune_during_load', 'db_size_mib', 'end'))} MiB"
+            f"{fmt(g(s, 'prune_during_load', 'db_size_during_mib', 'peak'))} → {fmt(g(s, 'prune_during_load', 'db_size_during_mib', 'end'))} MiB"
         ),
     )
     row(

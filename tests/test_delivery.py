@@ -294,6 +294,52 @@ def test_per_host_concurrency_limit(services, repo):
     assert peak <= 2
 
 
+@pytest.mark.parametrize("lease_margin, expect_released", [(30, 0), (0, 2)])
+def test_surplus_claims_wait_for_host_slot(services, repo, lease_margin, expect_released):
+    """Excedente de um destino cheio espera vaga localmente, se a reserva ainda cobre o envio."""
+    services.settings.per_host_concurrency = 2
+    services.settings.lease_margin_seconds = lease_margin
+    for i in range(4):
+        put(repo, key=f"k:{i}", url="https://one.example/cb")
+    released: list[int] = []
+    original = services.repo.release_many
+
+    def spy(claims):
+        released.extend(c.id for c in claims)
+        original(claims)
+
+    services.repo.release_many = spy
+
+    async def handler(request):
+        await asyncio.sleep(0.05)
+        return httpx.Response(200)
+
+    def all_done():
+        return all(repo.get(f"k:{i}")["status"] == "delivered" for i in range(4))
+
+    worker = Worker(
+        services.repo,
+        services.maintenance,
+        services.metrics,
+        transport=httpx.MockTransport(handler),
+        run_maintenance=False,
+    )
+
+    async def main():
+        task = asyncio.create_task(worker.run())
+        for _ in range(200):
+            await asyncio.sleep(0.03)
+            if await asyncio.to_thread(all_done):
+                break
+        worker.stop()
+        await task
+
+    asyncio.run(main())
+    assert all_done()
+    assert len(released) == expect_released
+    assert all(repo.get(f"k:{i}")["attempts"] == 1 for i in range(4))
+
+
 def test_backoff_schedule_and_jitter():
     p = Policy((200,), (60, 300, 1800, 7200, 21600), 21600, None, 604800, 10, 0.0)
     assert [backoff_seconds(p, n) for n in range(1, 8)] == [

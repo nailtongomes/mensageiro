@@ -141,6 +141,7 @@ class Sampler:
                 for name, pids in list(self.pids.items()):
                     cpu = rss = 0.0
                     sampled = False
+                    seen: set[int] = set()  # um processo pode estar na lista e ser filho de outro
                     for pid in pids:
                         if pid not in procs:
                             with contextlib.suppress(psutil.Error):
@@ -151,6 +152,9 @@ class Sampler:
                             p = procs[pid]
                             group = [p, *p.children(recursive=True)]
                             for proc in group:
+                                if proc.pid in seen:
+                                    continue
+                                seen.add(proc.pid)
                                 with contextlib.suppress(psutil.Error):
                                     if proc.pid not in procs:
                                         procs[proc.pid] = proc
@@ -372,6 +376,7 @@ class Bench:
             try:
                 for i in counter:
                     key, body = make(i)
+                    sent_at = time.time()
                     t0 = time.perf_counter()
                     try:
                         status, data = await conn.request("PUT", f"/v1/webhooks/{key}", body)
@@ -384,7 +389,7 @@ class Bench:
                             changed += 1
                             prev = acks.get(key)
                             if prev is None or data["revision"] > prev[0]:
-                                acks[key] = (data["revision"], time.time())
+                                acks[key] = (data["revision"], sent_at)
                     else:
                         errors[str(status)] = errors.get(str(status), 0) + 1
             finally:
@@ -404,7 +409,11 @@ class Bench:
         }
 
     def delivery_lags(self, acks: dict[str, tuple[int, float]]) -> dict[str, Any]:
-        """Atraso entre o ack do PUT e a primeira chegada 200 da revisão final de cada chave."""
+        """Atraso entre o envio do PUT e a primeira chegada 200 da revisão final de cada chave.
+
+        Medido a partir do envio (e não da resposta) porque a entrega pode chegar ao destino
+        antes de a resposta do PUT chegar ao cliente.
+        """
         stats = self.rx("/__stats")
         first_ok: dict[tuple[str, int], float] = {}
         per_message: dict[str, int] = {}
@@ -676,7 +685,7 @@ class Bench:
             "ingest": ing,
             "retention": "terminal 2s, dedup 5s, manutenção a cada 1s",
             "rows_remaining": sum(s["by_status"].values()),
-            "db_size_mib": {
+            "db_size_during_mib": {
                 "peak": round(max(sizes), 2) if sizes else None,
                 "end": round(sizes[-1], 2) if sizes else None,
             },

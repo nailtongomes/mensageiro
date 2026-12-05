@@ -101,6 +101,7 @@ class Claim:
     replay_of_revision: int | None
     expires_at: int | None
     event: str | None
+    lease_expires_at: int = 0
 
 
 @dataclass
@@ -178,6 +179,11 @@ _UPDATE_NEW_REVISION = (
     update(webhooks)
     .where(webhooks.c.id == bindparam("p_id"))
     .values({c: bindparam(f"v_{c}") for c in _NEW_REVISION_COLUMNS})
+)
+_RELEASE_LEASE = (
+    update(webhooks)
+    .where(webhooks.c.id == bindparam("r_id"), webhooks.c.lease_token == bindparam("r_token"))
+    .values(lease_token=None, lease_expires_at=None)
 )
 _CLAIM_LEASE = (
     update(webhooks)
@@ -456,6 +462,7 @@ class Repository:
                         replay_of_revision=row["replay_of_revision"],
                         expires_at=row["expires_at"],
                         event=row["event"],
+                        lease_expires_at=lease,
                     )
                 )
             conn.execute(_CLAIM_LEASE, params)
@@ -568,14 +575,16 @@ class Repository:
 
     def release(self, claim: Claim) -> None:
         """Devolve uma reserva não enviada (ex.: desligamento) sem contar tentativa."""
+        self.release_many([claim])
+
+    def release_many(self, claims: list[Claim]) -> None:
+        """Devolve várias reservas numa transação; ignora as que já mudaram de dono."""
+        if not claims:
+            return
         with self.db.write() as conn:
             conn.execute(
-                update(webhooks)
-                .where(
-                    webhooks.c.id == claim.id,
-                    webhooks.c.lease_token == claim.lease_token,
-                )
-                .values(lease_token=None, lease_expires_at=None)
+                _RELEASE_LEASE,
+                [{"r_id": c.id, "r_token": c.lease_token} for c in claims],
             )
 
     # ------------------------------------------------------------ Operações
