@@ -86,7 +86,7 @@ def test_terminal_compacted_then_deleted_after_dedup_window(services, repo, cloc
     put(repo, payload={"s": "a"}, source_version=3, labels={"user_id": "1"})
     deliver(repo, clock)
 
-    clock.advance(s.terminal_retention_seconds + 1)
+    clock.advance(s.retention_delivered_seconds + 1)
     assert services.maintenance.prune()["compacted"] == 1
     state = repo.get("order:1")
     assert state["payload"] is None and state["compacted"] is True
@@ -109,7 +109,7 @@ def test_terminal_compacted_then_deleted_after_dedup_window(services, repo, cloc
 def test_compacted_row_can_receive_new_revision(services, repo, clock):
     put(repo, payload={"s": "a"}, labels={"user_id": "1"})
     deliver(repo, clock)
-    clock.advance(services.settings.terminal_retention_seconds + 1)
+    clock.advance(services.settings.retention_delivered_seconds + 1)
     services.maintenance.prune()
     r = put(repo, payload={"s": "b"})
     assert (r.revision, r.status) == (2, "pending")
@@ -123,7 +123,7 @@ def test_retry_after_compaction_requires_new_put(services, repo, clock):
     put(repo)
     clock.advance(7 * DAY + 1)
     services.maintenance.expire_due()
-    clock.advance(services.settings.terminal_retention_seconds + 1)
+    clock.advance(services.settings.retention_failed_seconds + 1)
     services.maintenance.prune()
     with pytest.raises(Conflict):
         repo.retry("order:1")
@@ -136,7 +136,7 @@ def test_prune_is_incremental(services, repo, clock):
     deliver_all = repo.claim(100)
     for c in deliver_all:
         repo.record_attempt(c, AttemptResult(clock.now_ms(), 5, 200, True))
-    clock.advance(services.settings.terminal_retention_seconds + 1)
+    clock.advance(services.settings.retention_delivered_seconds + 1)
     assert services.maintenance.prune()["compacted"] == 35
 
 

@@ -1,7 +1,7 @@
 # mensageiro
 
 Fila persistente de webhooks com **sobrescrita por chave**. Você faz um `PUT` com uma chave
-estável (ex.: `order:123`), uma URL e um payload; o serviço confirma **persistência** e passa
+estável (ex.: `42:123`, usuário 42 e pedido 123), uma URL e um payload; o serviço confirma **persistência** e passa
 a tentar entregar **a versão mais recente** daquela chave até o destino responder com sucesso
 ou o prazo expirar (7 dias por padrão).
 
@@ -17,10 +17,28 @@ estava pendente quando chegou `entregue`, só `entregue` é entregue.
 - Limpeza automática e incremental, com janela de deduplicação documentada.
 - **Sempre aceita o pedido:** com o banco travado ou fora do ar, o `PUT` vai para um spool
   local durável (`202`) e é consolidado sozinho quando o banco volta.
+- **Estado terminal:** marque o estado final com `"terminal": true`; reenvios atrasados da
+  origem são ignorados com motivo e podem ser liberados se forem falso positivo.
+- **Prestação de contas:** detalhe retido por 7 dias (entregues) e 15 dias (falhas e ignorados),
+  configurável; auditoria de ações administrativas.
+- **Operação em lote:** abortar por `user_id` ou prefixo de URL, exportar requisições assinadas
+  para envio externo (com ou sem transferir a responsabilidade), reativar e reenviar.
+- **API primeiro:** relatório de falhas por cliente para automações (ex.: n8n toda segunda).
 - Cada PR recebe um relatório de desempenho (base × PR) e segurança; a `main` guarda o
   histórico no branch `metrics`.
 
+Prints do painel, gerados automaticamente: **https://nailtongomes.github.io/mensageiro/**
+
 ## Começo rápido
+
+Com o [`compose.yaml`](compose.yaml) de exemplo (mensageiro + receptor de demonstração):
+
+```bash
+docker compose up -d
+docker compose --profile demo run --rm seed   # opcional: dados de exemplo
+```
+
+Painel em `http://localhost:8080/dashboard` (token: `troque-este-token`). Ou só o serviço:
 
 ```bash
 docker run -d --name mensageiro -p 8080:8080 \
@@ -30,17 +48,18 @@ docker run -d --name mensageiro -p 8080:8080 \
 ```
 
 ```bash
-curl -X PUT http://localhost:8080/v1/webhooks/order:123 \
+curl -X PUT http://localhost:8080/v1/webhooks/42:123 \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{"url": "https://example.com/callback",
        "payload": {"order_id": "123", "task_status": "entregue"},
+       "user_id": "42",
        "source_version": 5,
-       "labels": {"user_id": "42"}}'
+       "terminal": true}'
 ```
 
 ```json
-{"key": "order:123", "revision": 1, "status": "pending", "changed": true,
- "source_version": 5, "message_id": "msg_..."}
+{"key": "42:123", "revision": 1, "status": "pending", "changed": true,
+ "source_version": 5, "message_id": "msg_...", "ignored": false}
 ```
 
 Abra `http://localhost:8080/dashboard` e informe o token.
@@ -49,11 +68,13 @@ Abra `http://localhost:8080/dashboard` e informe o token.
 
 | Documento | Conteúdo |
 |---|---|
-| [docs/api.md](docs/api.md) | Contrato HTTP completo, regras de sobrescrita, `source_version`, entrega e assinatura |
+| [docs/decisoes.md](docs/decisoes.md) | **Decisões já tomadas** e o porquê (leia antes de mudar comportamento) |
+| [docs/api.md](docs/api.md) | Contrato HTTP completo: sobrescrita, `source_version`, estado terminal, ignorados, abort em lote, exportação, relatório de falhas, auditoria |
 | [docs/operacao.md](docs/operacao.md) | Instalação, configuração, retenção, janela de deduplicação, SQLite, backup, alertas |
 | [docs/observabilidade.md](docs/observabilidade.md) | Painel, filtros, agrupamentos, alertas e métricas para painéis externos |
 | [docs/benchmarks.md](docs/benchmarks.md) | Metodologia, resultados medidos e limites publicados |
 | [docs/desenvolvimento.md](docs/desenvolvimento.md) | Testes, CI, quality gate e processo de release |
+| [docs/integracao-n8n.md](docs/integracao-n8n.md) | Aviso semanal de falhas por cliente com n8n |
 | [docs/integracao-flask.md](docs/integracao-flask.md) | Sugestão de uso a partir de um app Flask (exemplo, não requisito) |
 
 ## Garantias em uma página
@@ -76,6 +97,9 @@ Abra `http://localhost:8080/dashboard` e informe o token.
 - **Falhas previsíveis viram espera, não perda.** Lock ou queda do banco: o `PUT` vai para o
   spool; o worker re-tenta reserva e gravação de resultados com backoff (1s, 2s, 4s... até 30s)
   em vez de descartar um resultado e reenviar.
+- **Estado terminal fecha a chave.** Depois de aceito um PUT com `"terminal": true`, PUTs com
+  conteúdo diferente respondem `200 {"status": "ignored", "reason": "terminal"}`, ficam guardados
+  com o motivo e podem ser liberados (`/v1/ignored/{id}/release`). Nada é descartado em silêncio.
 - **Depois da confirmação do destino, acabou.** Uma entrega confirmada não é reenviada. Se uma
   versão nova chega enquanto o destino demora, só a versão nova é enviada dali em diante.
 

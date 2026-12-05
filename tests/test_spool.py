@@ -56,6 +56,9 @@ def test_put_is_spooled_when_database_fails_and_consolidated_later(client, servi
         "source_version": None,
         "message_id": None,
         "spooled": True,
+        "ignored": False,
+        "reason": None,
+        "ignored_id": None,
     }
     assert client.get("/v1/webhooks/order:1").status_code == 404
     assert client.get("/v1/spool").json()["pending"] == 1
@@ -97,6 +100,8 @@ def test_stale_spooled_entry_without_source_version_does_not_overwrite_newer(ser
     assert report.stale == 1 and report.applied == 0
     got = services.repo.get("order:1")
     assert got["payload"] == {"task_status": "entregue"} and got["revision"] == 1
+    [item] = services.repo.list_ignored(services.repo.ignored_conditions())["items"]
+    assert item["reason"] == "spool_stale"
 
 
 def test_older_source_version_from_spool_is_rejected_and_reported(client, services, clock):
@@ -108,12 +113,15 @@ def test_older_source_version_from_spool_is_rejected_and_reported(client, servic
     report = consolidate(services)
     assert report.rejected == 1
     assert services.repo.get("order:1")["source_version"] == 2
-    status = client.get("/v1/spool").json()
-    assert status["rejected_last_24h"] == 1
-    assert status["rejected"][0]["key"] == "order:1"
-    assert "conflict" in status["rejected"][0]["reason"]
+    # Fica no banco principal (visível de qualquer réplica), com motivo e opção de liberar.
+    [item] = client.get("/v1/ignored?reason=spool_conflict").json()["items"]
+    assert item["key"] == "order:1" and "source_version" in item["detail"]
     alerts = {a["id"] for a in client.get("/v1/alerts").json()["alerts"]}
-    assert "spool_rejected" in alerts
+    assert "spool_ignored" in alerts
+    r = client.post(f"/v1/ignored/{item['id']}/release").json()
+    assert (r["status"], r["revision"]) == ("released", 2)
+    got = services.repo.get("order:1")
+    assert got["payload"] == {"s": "a"} and got["source_version"] == 2  # não regride
 
 
 def test_reapplying_an_entry_after_a_crash_is_a_noop(services, clock):

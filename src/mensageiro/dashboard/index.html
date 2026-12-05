@@ -64,6 +64,17 @@
   .row { display: flex; gap: 8px; align-items: center; }
   .chip { background: var(--chip); border-radius: 4px; padding: 1px 6px; font-size: 12px; margin-right: 4px; }
   .empty { color: var(--muted); padding: 8px 0; }
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: -4px 0 12px; }
+  .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 8px 12px; color: var(--muted); font-weight: 600; }
+  .tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
+  .badge { background: var(--chip); border-radius: 999px; padding: 0 7px; font-size: 11px; margin-left: 4px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 10px; margin-bottom: 10px;
+             border: 1px dashed var(--line); border-radius: 8px; }
+  .pager { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
+  .kpi.click { cursor: pointer; } .kpi.click:hover { border-color: var(--accent); }
+  td.actions-cell { white-space: nowrap; }
+  td.actions-cell button { padding: 2px 8px; font-size: 12px; }
+  .sit { white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -92,79 +103,150 @@
     <h2>Saúde <span id="window" class="muted"></span></h2>
     <div class="kpis" id="kpis"></div>
   </section>
-
   <section>
     <h2>Alertas</h2>
     <div id="alerts"></div>
   </section>
-
   <div class="grid2">
     <section>
-      <h2>Agrupar</h2>
+      <h2>Agrupar situações</h2>
       <div class="filters">
         <select id="g-by">
+          <option value="situation">situação</option>
+          <option value="user_id">usuário (user_id)</option>
           <option value="host">destino (host)</option>
+          <option value="status_code">último HTTP</option>
           <option value="event">evento</option>
           <option value="status">status</option>
           <option value="label">label…</option>
         </select>
-        <input id="g-label" placeholder="nome da label (ex.: user_id)" hidden>
+        <input id="g-label" placeholder="nome da label" hidden>
         <select id="g-sort">
+          <option value="total">total</option>
           <option value="pending">mais pendentes</option>
           <option value="failing">mais falhando</option>
           <option value="expired">mais expirados</option>
           <option value="oldest_pending_age">pendência mais antiga</option>
-          <option value="total">total</option>
         </select>
         <label class="muted"><input type="checkbox" id="g-problems"> só com problemas</label>
       </div>
-      <table><thead><tr><th>grupo</th><th class="num">pend.</th><th class="num">falhando</th>
+      <p class="muted" style="margin:0 0 6px">Os grupos respeitam os filtros da lista de webhooks. Clique para filtrar.</p>
+      <table><thead><tr><th>grupo</th><th class="num">total</th><th class="num">pend.</th><th class="num">falhando</th>
         <th class="num">expirados</th><th class="num">entregues</th><th class="num">mais antigo</th></tr></thead>
         <tbody id="groups"></tbody></table>
     </section>
-
     <section>
       <h2>Workers</h2>
       <table><thead><tr><th>id</th><th>modo</th><th>host</th><th class="num">em trânsito</th><th class="num">heartbeat</th></tr></thead>
         <tbody id="workers"></tbody></table>
+      <p class="muted" id="retention" style="margin-top:12px"></p>
     </section>
   </div>
-
   <section>
-    <h2>Webhooks <span id="total" class="muted"></span></h2>
-    <div class="filters">
-      <select id="f-status">
-        <option value="">todos os status</option>
-        <option value="pending" selected>pending</option>
-        <option value="delivered">delivered</option>
-        <option value="expired">expired</option>
-        <option value="cancelled">cancelled</option>
-      </select>
-      <input id="f-key" placeholder="prefixo da chave">
-      <input id="f-event" placeholder="evento">
-      <input id="f-host" placeholder="host destino">
-      <input id="f-label" placeholder="label nome:valor">
-      <input id="f-min" placeholder="mín. tentativas" type="number" min="0" style="width:120px">
-      <button class="primary" id="f-apply">Filtrar</button>
-      <button id="f-clear">Limpar</button>
+    <div class="tabs">
+      <button data-tab="webhooks" class="active">Webhooks <span id="total" class="badge"></span></button>
+      <button data-tab="ignored">Ignorados <span id="ig-badge" class="badge"></span></button>
+      <button data-tab="audit">Auditoria</button>
     </div>
-    <table><thead><tr><th>chave</th><th>status</th><th class="num">rev</th><th class="num">tent.</th>
-      <th>evento</th><th>destino</th><th>último erro</th><th>próxima</th><th>atualizado</th></tr></thead>
-      <tbody id="list"></tbody></table>
-    <div class="row" style="margin-top:10px"><button id="more" hidden>Carregar mais</button></div>
+
+    <div id="tab-webhooks">
+      <div class="filters">
+        <select id="f-period" title="atualizados no período">
+          <option value="">qualquer data</option>
+          <option value="86400">últimas 24h</option>
+          <option value="604800">últimos 7 dias</option>
+          <option value="1296000">últimos 15 dias</option>
+        </select>
+        <select id="f-status">
+          <option value="">todos os status</option>
+          <option value="pending">pending</option>
+          <option value="delivered">delivered</option>
+          <option value="expired">expired</option>
+          <option value="cancelled">cancelled</option>
+        </select>
+        <select id="f-situation">
+          <option value="">todas as situações</option>
+          <option value="pending">aguardando 1º envio</option>
+          <option value="retrying">em retentativa</option>
+          <option value="delivered">entregue</option>
+          <option value="expired">expirado (prazo ou tentativas)</option>
+          <option value="aborted">abortado</option>
+          <option value="exported">exportado</option>
+          <option value="cancelled">cancelado</option>
+        </select>
+        <input id="f-user" placeholder="user_id">
+        <input id="f-url" placeholder="prefixo da URL de destino" style="width:240px">
+        <input id="f-key" placeholder="prefixo da chave">
+        <input id="f-event" placeholder="evento">
+        <input id="f-host" placeholder="host destino">
+        <input id="f-label" placeholder="label nome:valor">
+        <select id="f-terminal">
+          <option value="">terminal: qualquer</option>
+          <option value="true">só terminais</option>
+          <option value="false">não terminais</option>
+        </select>
+        <button class="primary" id="f-apply">Filtrar</button>
+        <button id="f-clear">Limpar</button>
+      </div>
+      <div class="actions">
+        <span class="muted">Ações para o filtro atual:</span>
+        <button id="a-retry" title="Antecipa para agora as pendentes filtradas">Tentar pendentes agora</button>
+        <button id="a-abort" class="danger" title="Exige filtro de usuário, URL, host, chave, evento ou label">Abortar pendentes…</button>
+        <button id="a-export" title="Baixa as requisições assinadas (NDJSON), sem mudar nada">Exportar NDJSON</button>
+        <button id="a-handoff" class="danger" title="Exporta e tira da fila: o envio passa para o processo externo">Exportar e assumir envio…</button>
+        <span id="a-msg" class="muted"></span>
+      </div>
+      <table><thead><tr><th>chave</th><th>user_id</th><th>situação</th><th class="num">rev</th><th class="num">tent.</th>
+        <th>destino</th><th>último erro</th><th>próxima / fim</th><th>atualizado</th></tr></thead>
+        <tbody id="list"></tbody></table>
+      <div class="pager"><button id="prev">← Anterior</button><span id="page" class="muted"></span><button id="next">Próxima →</button></div>
+    </div>
+
+    <div id="tab-ignored" hidden>
+      <p class="muted" style="margin-top:0">Pedidos recebidos e não aplicados, com o motivo. <b>Liberar</b> aplica o pedido como nova
+        revisão (falso positivo); <b>Descartar</b> marca como revisado.</p>
+      <div class="filters">
+        <select id="i-status">
+          <option value="ignored">aguardando revisão</option>
+          <option value="">todos</option>
+          <option value="released">liberados</option>
+          <option value="dismissed">descartados</option>
+        </select>
+        <select id="i-reason">
+          <option value="">todos os motivos</option>
+          <option value="terminal">chave já em estado terminal</option>
+          <option value="spool_conflict">spool: source_version antiga</option>
+          <option value="spool_stale">spool: mais antigo que a revisão atual</option>
+        </select>
+        <input id="i-user" placeholder="user_id">
+        <input id="i-key" placeholder="prefixo da chave">
+        <button class="primary" id="i-apply">Filtrar</button>
+      </div>
+      <table><thead><tr><th>visto por último</th><th>chave</th><th>user_id</th><th>motivo</th><th>detalhe</th>
+        <th class="num">repetições</th><th>estado</th><th></th></tr></thead>
+        <tbody id="ignored"></tbody></table>
+      <div class="pager"><button id="i-prev">← Anterior</button><span id="i-page" class="muted"></span><button id="i-next">Próxima →</button></div>
+    </div>
+
+    <div id="tab-audit" hidden>
+      <p class="muted" style="margin-top:0">Ações administrativas feitas pelo painel ou pela API (quem = impressão digital do token).</p>
+      <table><thead><tr><th>quando</th><th>quem</th><th>ação</th><th>alvo</th><th class="num">itens</th><th>nota</th></tr></thead>
+        <tbody id="audit"></tbody></table>
+      <div class="pager"><button id="u-prev">← Anterior</button><span id="u-page" class="muted"></span><button id="u-next">Próxima →</button></div>
+    </div>
   </section>
 </main>
-
 <aside id="drawer"></aside>
-
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
 const store = window.localStorage;
 let token = store.getItem("mensageiro.token") || "";
-let cursor = null;
 let timer = null;
-
+const SIT = { pending: "aguardando", retrying: "em retentativa", delivered: "entregue", "expired:ttl": "expirado (prazo)",
+  "expired:max_attempts": "expirado (tentativas)", cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
+const SIT_CLASS = { retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
+const REASON = { terminal: "chave já em estado terminal", spool_conflict: "spool: source_version antiga", spool_stale: "spool: mais antigo que a revisão atual" };
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -178,15 +260,16 @@ function h(tag, attrs, ...children) {
   }
   return el;
 }
-
-async function api(path, opts = {}) {
+async function raw(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { authorization: "Bearer " + token, ...(opts.headers || {}) } });
   if (res.status === 401) { showLogin("Token inválido."); throw new Error("401"); }
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.message || body.detail || ("HTTP " + res.status));
-  return body;
+  if (!res.ok) { const b = await res.json().catch(() => ({})); throw new Error(b.message || b.detail || ("HTTP " + res.status)); }
+  return res;
 }
-
+async function api(path, opts = {}) { return (await raw(path, opts)).json(); }
+function post(path, body) {
+  return api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
+}
 function age(seconds) {
   if (seconds === null || seconds === undefined) return "—";
   const s = Math.abs(seconds);
@@ -208,123 +291,187 @@ function bytes(n) {
   return n.toFixed(i ? 1 : 0) + " " + u[i];
 }
 function pct(x) { return x === null || x === undefined ? "—" : (x * 100).toFixed(1) + "%"; }
-
+function days(s) { return Math.round(s / 86400) + " dias"; }
 function showLogin(msg) {
   $("app").hidden = true; $("login").hidden = false; $("loginerr").textContent = msg || "";
   if (timer) clearInterval(timer);
 }
-
+// ------------------------------------------------------------------ resumo
 async function loadSummary() {
   const [s, a] = await Promise.all([api("/v1/stats/summary"), api("/v1/alerts")]);
-  const p = s.pending, w = s.window;
+  const p = s.pending, w = s.window, ig = s.ignored;
   const overall = $("overall");
   overall.className = "pill " + a.status;
   overall.textContent = { ok: "saudável", warning: "atenção", critical: "crítico" }[a.status];
   const alive = s.workers.filter((x) => x.alive).length;
   $("meta").textContent = `${s.backend} · ${alive} worker(s) ativo(s) · ${new Date().toLocaleTimeString()}`;
   $("window").textContent = "(janela: última " + age(s.window_seconds) + ")";
-  const k = (label, value, cls) => h("div", { class: "kpi " + (cls || "") }, h("div", { class: "label" }, label), h("div", { class: "value" }, value));
+  const k = (label, value, cls, onclick) => h("div", { class: "kpi " + (cls || "") + (onclick ? " click" : ""), onclick }, h("div", { class: "label" }, label), h("div", { class: "value" }, value));
   $("kpis").replaceChildren(
-    k("Pendentes", p.total),
+    k("Pendentes", p.total, "", () => setList({ status: "pending" })),
+    k("Em retentativa", p.retrying, p.retrying ? "warn" : "", () => setList({ situation: "retrying" })),
     k("Vencidos aguardando", p.due, p.due > 0 && (p.oldest_due_lag_seconds || 0) > 60 ? "warn" : ""),
     k("Em trânsito", p.in_flight),
-    k("Em retentativa", p.retrying, p.retrying ? "warn" : ""),
     k("Expiram em breve", p.expiring_soon, p.expiring_soon ? "crit" : ""),
     k("Pendente mais antigo", age(p.oldest_age_seconds)),
-    k("Entregues", w.delivered),
-    k("Expirados", w.expired, w.expired ? "crit" : ""),
+    k("Entregues", w.delivered, "", () => setList({ situation: "delivered", period: "86400" })),
+    k("Expirados", w.expired, w.expired ? "crit" : "", () => setList({ situation: "expired" })),
+    k("Ignorados p/ revisar", ig.awaiting_review, ig.awaiting_review ? "warn" : "", () => showTab("ignored")),
     k("Taxa de falha", pct(w.failure_rate), (w.failure_rate || 0) > 0.5 ? "warn" : ""),
     k("Atraso p95 até entrega", age(w.delivery_lag_seconds.p95)),
-    k("HTTP p95", w.attempt_duration_ms.p95 === null ? "—" : Math.round(w.attempt_duration_ms.p95) + " ms"),
     k("Banco", bytes(s.db_size_bytes)),
   );
+  $("ig-badge").textContent = ig.awaiting_review || "";
+  const r = s.retention_seconds;
+  $("retention").textContent = `Retenção do detalhe: entregues ${days(r.delivered)}, falhas e cancelados ${days(r.failed)}, ignorados ${days(r.ignored)}, auditoria ${days(r.audit)}.`;
   $("alerts").replaceChildren(...(a.alerts.length ? a.alerts.map((x) =>
     h("div", { class: "alert " + x.severity },
       h("b", {}, x.title), " ", h("span", { class: "pill " + x.severity }, x.severity),
       x.since ? h("span", { class: "muted" }, " desde " + dt(x.since)) : null,
       h("div", {}, x.message),
-      x.labels && x.labels.host ? h("button", { onclick: () => { $("f-host").value = x.labels.host; $("f-status").value = "pending"; loadList(true); } }, "ver webhooks deste destino") : null,
+      x.labels && x.labels.host ? h("button", { onclick: () => setList({ host: x.labels.host, status: "pending" }) }, "ver webhooks deste destino") : null,
     )) : [h("div", { class: "empty" }, "Nenhum alerta. Tudo certo.")]));
   $("workers").replaceChildren(...(s.workers.length ? s.workers.map((x) =>
     h("tr", {}, h("td", {}, x.id), h("td", {}, x.mode), h("td", {}, x.hostname), h("td", { class: "num" }, x.in_flight),
       h("td", { class: "num " + (x.alive ? "ok" : "critical") }, "há " + age(x.heartbeat_age_seconds))))
     : [h("tr", {}, h("td", { colspan: 5, class: "critical" }, "Nenhum worker registrado."))]));
 }
-
+// ------------------------------------------------------------------ grupos
 async function loadGroups() {
   let by = $("g-by").value;
   $("g-label").hidden = by !== "label";
   if (by === "label") {
     const name = $("g-label").value.trim();
-    if (!name) { $("groups").replaceChildren(h("tr", {}, h("td", { colspan: 6, class: "empty" }, "Informe o nome da label."))); return; }
+    if (!name) { $("groups").replaceChildren(h("tr", {}, h("td", { colspan: 7, class: "empty" }, "Informe o nome da label."))); return; }
     by = "label:" + name;
   }
-  const q = new URLSearchParams({ by, sort: $("g-sort").value, only_problems: $("g-problems").checked, limit: 30 });
+  const q = filterQuery();
+  q.set("by", by); q.set("sort", $("g-sort").value); q.set("only_problems", $("g-problems").checked); q.set("limit", 30);
   const g = await api("/v1/stats/groups?" + q);
+  const label = (v) => v === null ? "(vazio)" : (by === "situation" ? (SIT[v] || v) : v);
   $("groups").replaceChildren(...(g.items.length ? g.items.map((x) =>
     h("tr", { class: "click", onclick: () => filterByGroup(by, x.group) },
-      h("td", {}, x.group === null ? "(vazio)" : x.group, x.problem ? h("span", { class: "chip critical" }, "problema") : null),
-      h("td", { class: "num" }, x.pending), h("td", { class: "num " + (x.failing ? "warning" : "") }, x.failing),
+      h("td", {}, label(x.group), x.problem ? h("span", { class: "chip critical" }, "problema") : null),
+      h("td", { class: "num" }, x.total), h("td", { class: "num" }, x.pending), h("td", { class: "num " + (x.failing ? "warning" : "") }, x.failing),
       h("td", { class: "num " + (x.expired ? "critical" : "") }, x.expired), h("td", { class: "num" }, x.delivered),
       h("td", { class: "num" }, age(x.oldest_pending_age_seconds))))
-    : [h("tr", {}, h("td", { colspan: 6, class: "empty" }, "Nada aqui."))]));
+    : [h("tr", {}, h("td", { colspan: 7, class: "empty" }, "Nada aqui."))]));
 }
-
 function filterByGroup(by, value) {
-  ["f-host", "f-event", "f-label"].forEach((id) => $(id).value = "");
-  if (by === "host") $("f-host").value = value;
-  else if (by === "event") $("f-event").value = value || "";
-  else if (by === "status") $("f-status").value = value;
-  else if (by.startsWith("label:")) $("f-label").value = by.slice(6) + ":" + value;
-  loadList(true);
+  const map = { host: "host", event: "event", status: "status", user_id: "user", situation: "situation" };
+  if (by.startsWith("label:")) setList({ label: by.slice(6) + ":" + value }, true);
+  else if (map[by]) setList({ [map[by]]: value === null ? "" : (by === "situation" ? value.replace(/:.*/, "") : value) }, true);
+}
+// ------------------------------------------------------------------ webhooks
+const FIELDS = { period: "f-period", status: "f-status", situation: "f-situation", user: "f-user", url: "f-url",
+  key: "f-key", event: "f-event", host: "f-host", label: "f-label", terminal: "f-terminal" };
+let pages = [null];
+function setList(values, keep) {
+  if (!keep) Object.values(FIELDS).forEach((id) => $(id).value = "");
+  for (const [k, v] of Object.entries(values)) $(FIELDS[k]).value = v;
+  showTab("webhooks"); loadList(true); loadGroups();
   $("list").scrollIntoView({ behavior: "smooth", block: "start" });
 }
-
-function listQuery() {
-  const q = new URLSearchParams({ limit: 50, include_total: true });
-  const st = $("f-status").value; if (st) q.append("status", st);
-  if ($("f-key").value) q.set("key_prefix", $("f-key").value);
-  if ($("f-event").value) q.set("event", $("f-event").value);
-  if ($("f-host").value) q.set("host", $("f-host").value);
-  if ($("f-label").value) q.append("label", $("f-label").value);
-  if ($("f-min").value) q.set("min_attempts", $("f-min").value);
+function filterQuery() {
+  const q = new URLSearchParams();
+  const v = (id) => $(id).value.trim();
+  if (v("f-period")) q.set("updated_after", Date.now() - Number(v("f-period")) * 1000);
+  if (v("f-status")) q.append("status", v("f-status"));
+  if (v("f-situation")) q.append("situation", v("f-situation"));
+  if (v("f-user")) q.set("user_id", v("f-user"));
+  if (v("f-url")) q.set("url_prefix", v("f-url"));
+  if (v("f-key")) q.set("key_prefix", v("f-key"));
+  if (v("f-event")) q.set("event", v("f-event"));
+  if (v("f-host")) q.set("host", v("f-host"));
+  if (v("f-label")) q.append("label", v("f-label"));
+  if (v("f-terminal")) q.set("terminal", v("f-terminal"));
   return q;
 }
-
 async function loadList(reset) {
-  const q = listQuery();
-  if (!reset && cursor) q.set("cursor", cursor);
+  if (reset) pages = [null];
+  const q = filterQuery();
+  q.set("limit", 25); q.set("include_total", true);
+  const cur = pages[pages.length - 1];
+  if (cur) q.set("cursor", cur);
   const r = await api("/v1/webhooks?" + q);
   const rows = r.items.map((x) => h("tr", { class: "click", onclick: () => openDetail(x.key) },
-    h("td", {}, x.key), h("td", { class: { delivered: "ok", expired: "critical", pending: x.attempts ? "warning" : "" }[x.status] || "muted" }, x.status + (x.in_flight ? " ↗" : "")),
-    h("td", { class: "num" }, x.revision), h("td", { class: "num" }, x.attempts), h("td", {}, x.event || "—"),
+    h("td", {}, x.key, x.terminal ? h("span", { class: "chip", title: "estado terminal: novos PUTs diferentes são ignorados" }, "terminal") : null),
+    h("td", {}, x.user_id || "—"),
+    h("td", { class: "sit " + (SIT_CLASS[x.situation] || "") }, (SIT[x.situation] || x.situation) + (x.in_flight ? " ↗" : "")),
+    h("td", { class: "num" }, x.revision), h("td", { class: "num" }, x.attempts),
     h("td", {}, x.host), h("td", { class: "err", title: x.last_error || "" }, x.last_error || ""),
-    h("td", {}, x.status === "pending" ? when(x.next_attempt_at) : "—"), h("td", {}, when(x.updated_at))));
-  if (reset) $("list").replaceChildren(...rows); else $("list").append(...rows);
-  if (reset && !rows.length) $("list").replaceChildren(h("tr", {}, h("td", { colspan: 9, class: "empty" }, "Nenhum webhook com esses filtros.")));
-  cursor = r.next_cursor; $("more").hidden = !cursor;
-  if (r.total !== null) $("total").textContent = "(" + r.total + ")";
+    h("td", {}, x.status === "pending" ? when(x.next_attempt_at) : when(x.finished_at)), h("td", {}, when(x.updated_at))));
+  $("list").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 9, class: "empty" }, "Nenhum webhook com esses filtros."))]));
+  $("total").textContent = r.total ?? "";
+  $("page").textContent = `página ${pages.length}` + (r.total !== null ? ` de ${Math.max(1, Math.ceil(r.total / 25))}` : "");
+  $("prev").disabled = pages.length === 1;
+  $("next").disabled = !r.next_cursor;
+  $("next").onclick = () => { pages.push(r.next_cursor); loadList(false); };
 }
-
+$("prev").onclick = () => { if (pages.length > 1) { pages.pop(); loadList(false); } };
+function describeFilter() {
+  const q = filterQuery(); q.delete("updated_after");
+  return q.toString().replaceAll("&", ", ").replaceAll("=", ": ") || "(sem filtro)";
+}
+function msg(text) { $("a-msg").textContent = text; }
+$("a-retry").onclick = async () => {
+  try { const q = filterQuery(); q.delete("status"); q.delete("situation"); q.set("status", "pending");
+    const r = await post("/v1/bulk/retry?" + q); msg(r.updated + " pendente(s) antecipada(s)."); refresh(); loadList(true); }
+  catch (e) { msg("erro: " + e.message); }
+};
+$("a-abort").onclick = async () => {
+  try {
+    const q = filterQuery(); q.delete("status"); q.delete("situation");
+    const dry = await post("/v1/bulk/abort?" + q + "&dry_run=true");
+    if (!dry.matched) { msg("Nenhuma pendente com esse filtro."); return; }
+    const note = prompt(`Abortar ${dry.matched} pendente(s) do filtro ${describeFilter()}?\nNota para a auditoria (opcional):`, "");
+    if (note === null) return;
+    const r = await post("/v1/bulk/abort?" + q, { note: note || null });
+    msg(r.aborted + " abortada(s). Reative uma delas pelo detalhe, se preciso."); refresh(); loadList(true);
+  } catch (e) { msg("erro: " + e.message); }
+};
+async function download(path, opts, name) {
+  const res = await raw(path, opts);
+  const blob = await res.blob();
+  const a = h("a", { href: URL.createObjectURL(blob), download: name });
+  document.body.append(a); a.click(); a.remove();
+  return { lines: (await blob.text()).split("\n").filter(Boolean).length, next: res.headers.get("x-next-cursor") };
+}
+const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
+$("a-export").onclick = async () => {
+  try { const r = await download("/v1/export?" + filterQuery() + "&limit=5000", {}, `mensageiro-export-${stamp()}.ndjson`);
+    msg(`${r.lines} requisição(ões) exportada(s)` + (r.next ? " (há mais: refine o filtro ou use a API com cursor)." : ".")); }
+  catch (e) { msg("erro: " + e.message); }
+};
+$("a-handoff").onclick = async () => {
+  const note = prompt(`Exportar e TIRAR DA FILA as pendentes/expiradas do filtro ${describeFilter()}?\nO envio passa a ser do processo externo. Nota (opcional):`, "");
+  if (note === null) return;
+  try { const r = await download("/v1/export/handoff?" + filterQuery() + "&limit=5000",
+      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ note: note || null }) }, `mensageiro-handoff-${stamp()}.ndjson`);
+    msg(`${r.lines} requisição(ões) transferida(s).`); refresh(); loadList(true); }
+  catch (e) { msg("erro: " + e.message); }
+};
 async function act(key, path, method, confirmMsg) {
   if (confirmMsg && !confirm(confirmMsg)) return;
-  try { await api("/v1/webhooks/" + encodeURIComponent(key) + path, { method }); await openDetail(key); refresh(); }
+  try { await api("/v1/webhooks/" + encodeURIComponent(key) + path, { method }); await openDetail(key); refresh(); loadList(true); }
   catch (e) { alert(e.message); }
 }
-
 async function openDetail(key) {
   const d = await api("/v1/webhooks/" + encodeURIComponent(key) + "?attempts=50");
   const field = (k, v) => [h("dt", {}, k), h("dd", {}, v === null || v === undefined || v === "" ? "—" : v)];
   const drawer = $("drawer");
+  const reopen = (d.status === "expired" || d.status === "cancelled") && d.payload !== null;
   drawer.replaceChildren(
     h("div", { class: "row" }, h("h2", { style: "margin:0;flex:1" }, d.key), h("button", { onclick: () => drawer.classList.remove("open") }, "Fechar")),
     h("div", { class: "row", style: "margin:12px 0" },
-      d.status === "pending" || d.status === "expired" ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST") }, d.status === "expired" ? "Reabrir (retry)" : "Tentar agora") : null,
-      d.status === "delivered" ? h("button", { onclick: () => act(d.key, "/replay", "POST", "Reenviar a revisão entregue com nova identidade de mensagem?") }, "Replay") : null,
+      d.status === "pending" ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST") }, "Tentar agora") : null,
+      reopen ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST", "Reativar com o mesmo webhook-id e prazo novo?") }, "Reativar") : null,
+      d.status === "delivered" && d.payload !== null ? h("button", { onclick: () => act(d.key, "/replay", "POST", "Reenviar a revisão entregue com nova identidade de mensagem?") }, "Reenviar (replay)") : null,
       d.status === "pending" ? h("button", { class: "danger", onclick: () => act(d.key, "", "DELETE", "Cancelar esta solicitação?") }, "Cancelar") : null),
     h("dl", {},
-      field("status", d.status + (d.finish_reason ? " (" + d.finish_reason + ")" : "")), field("revisão", d.revision),
-      field("source_version", d.source_version), field("message_id", d.message_id),
+      field("situação", SIT[d.situation] || d.situation), field("user_id", d.user_id),
+      field("terminal", d.terminal ? "sim: PUTs com conteúdo diferente são ignorados" : "não"),
+      field("revisão", d.revision), field("source_version", d.source_version), field("message_id", d.message_id),
       field("replay da revisão", d.replay_of_revision), field("evento", d.event), field("destino", d.url),
       field("labels", Object.entries(d.labels).map(([k, v]) => h("span", { class: "chip" }, k + "=" + v))),
       field("tentativas", d.attempts), field("próxima tentativa", d.status === "pending" ? dt(d.next_attempt_at) + " (" + when(d.next_attempt_at) + ")" : null),
@@ -341,33 +488,104 @@ async function openDetail(key) {
         h("td", { title: a.response_excerpt || "" }, a.error || ""))))) : h("div", { class: "empty" }, "Sem tentativas registradas."),
     h("h3", {}, "Revisões"),
     h("table", {}, h("thead", {}, h("tr", {}, ["rev", "tipo", "source_version", "criada", "resultado"].map((t) => h("th", {}, t)))),
-      h("tbody", {}, d.revisions.map((r) => h("tr", {}, h("td", {}, r.revision), h("td", {}, r.kind), h("td", {}, r.source_version ?? "—"),
+      h("tbody", {}, d.revisions.map((r) => h("tr", {}, h("td", {}, r.revision, r.terminal ? h("span", { class: "chip" }, "terminal") : null), h("td", {}, r.kind), h("td", {}, r.source_version ?? "—"),
         h("td", {}, dt(r.created_at)), h("td", {}, r.outcome || "em aberto"))))),
   );
   drawer.classList.add("open");
 }
-
+// ------------------------------------------------------------------ ignorados
+let ipages = [null];
+async function loadIgnored(reset) {
+  if (reset) ipages = [null];
+  const q = new URLSearchParams({ limit: 25, include_total: true });
+  if ($("i-status").value) q.set("status", $("i-status").value);
+  if ($("i-reason").value) q.set("reason", $("i-reason").value);
+  if ($("i-user").value.trim()) q.set("user_id", $("i-user").value.trim());
+  if ($("i-key").value.trim()) q.set("key_prefix", $("i-key").value.trim());
+  const cur = ipages[ipages.length - 1]; if (cur) q.set("cursor", cur);
+  const r = await api("/v1/ignored?" + q);
+  const rows = r.items.map((x) => h("tr", {},
+    h("td", {}, when(x.last_seen_at)), h("td", { class: "click", onclick: () => openIgnored(x.id) }, x.key), h("td", {}, x.user_id || "—"),
+    h("td", {}, REASON[x.reason] || x.reason), h("td", { class: "err", title: x.detail || "" }, x.detail || ""),
+    h("td", { class: "num" }, x.repeat_count),
+    h("td", { class: x.status === "ignored" ? "warning" : "muted" }, { ignored: "aguardando", released: "liberado (rev " + x.release_revision + ")", dismissed: "descartado" }[x.status]),
+    h("td", { class: "actions-cell" }, x.status === "ignored" ? [
+      h("button", { class: "primary", onclick: () => resolveIgnored(x, "release") }, "Liberar"), " ",
+      h("button", { onclick: () => resolveIgnored(x, "dismiss") }, "Descartar")] : null)));
+  $("ignored").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 8, class: "empty" }, "Nenhum pedido ignorado com esses filtros."))]));
+  $("i-page").textContent = `página ${ipages.length}` + (r.total !== null ? ` de ${Math.max(1, Math.ceil(r.total / 25))} · ${r.total} no total` : "");
+  $("i-prev").disabled = ipages.length === 1; $("i-next").disabled = !r.next_cursor;
+  $("i-next").onclick = () => { ipages.push(r.next_cursor); loadIgnored(false); };
+}
+$("i-prev").onclick = () => { if (ipages.length > 1) { ipages.pop(); loadIgnored(false); } };
+async function resolveIgnored(x, action) {
+  const text = action === "release"
+    ? `Liberar o pedido ignorado de ${x.key}? Ele vira uma nova revisão e será enviado.\nNota (opcional):`
+    : `Descartar (ignorar estava certo) o pedido de ${x.key}?\nNota (opcional):`;
+  const note = prompt(text, ""); if (note === null) return;
+  try { await post(`/v1/ignored/${x.id}/${action}`, { note: note || null }); loadIgnored(true); refresh(); }
+  catch (e) { alert(e.message); }
+}
+async function openIgnored(id) {
+  const d = await api("/v1/ignored/" + id);
+  const field = (k, v) => [h("dt", {}, k), h("dd", {}, v === null || v === undefined || v === "" ? "—" : v)];
+  const drawer = $("drawer");
+  drawer.replaceChildren(
+    h("div", { class: "row" }, h("h2", { style: "margin:0;flex:1" }, "Ignorado #" + d.id), h("button", { onclick: () => drawer.classList.remove("open") }, "Fechar")),
+    h("div", { class: "row", style: "margin:12px 0" }, h("button", { onclick: () => { drawer.classList.remove("open"); openDetail(d.key); } }, "Ver a chave atual")),
+    h("dl", {}, field("chave", d.key), field("user_id", d.user_id), field("motivo", REASON[d.reason] || d.reason), field("detalhe", d.detail),
+      field("estado", d.status), field("revisão da chave quando ignorado", d.current_revision), field("source_version", d.source_version),
+      field("terminal", d.terminal ? "sim" : "não"), field("destino", d.url), field("evento", d.event), field("repetições", d.repeat_count),
+      field("recebido", dt(d.received_at)), field("visto por último", dt(d.last_seen_at)), field("resolvido", d.resolved_at ? dt(d.resolved_at) + " por " + d.resolved_by : null)),
+    h("h3", {}, "Payload"), h("pre", {}, JSON.stringify(d.payload, null, 2)));
+  drawer.classList.add("open");
+}
+// ------------------------------------------------------------------ auditoria
+let upages = [null];
+async function loadAudit(reset) {
+  if (reset) upages = [null];
+  const q = new URLSearchParams({ limit: 25 }); const cur = upages[upages.length - 1]; if (cur) q.set("cursor", cur);
+  const r = await api("/v1/audit?" + q);
+  const rows = r.items.map((x) => h("tr", {}, h("td", {}, dt(x.at)), h("td", {}, x.actor), h("td", {}, x.action),
+    h("td", { class: "err", title: x.target || "" }, x.target || ""), h("td", { class: "num" }, x.count), h("td", {}, x.note || "")));
+  $("audit").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 6, class: "empty" }, "Nenhuma ação administrativa registrada."))]));
+  $("u-page").textContent = "página " + upages.length;
+  $("u-prev").disabled = upages.length === 1; $("u-next").disabled = !r.next_cursor;
+  $("u-next").onclick = () => { upages.push(r.next_cursor); loadAudit(false); };
+}
+$("u-prev").onclick = () => { if (upages.length > 1) { upages.pop(); loadAudit(false); } };
+// ------------------------------------------------------------------ abas e ciclo
+function showTab(name) {
+  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  ["webhooks", "ignored", "audit"].forEach((t) => $("tab-" + t).hidden = t !== name);
+  if (name === "ignored") loadIgnored(true).catch(() => {});
+  if (name === "audit") loadAudit(true).catch(() => {});
+  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+}
+document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => showTab(b.dataset.tab));
 async function refresh() {
   try { await Promise.all([loadSummary(), loadGroups()]); } catch (e) { if (e.message !== "401") $("meta").textContent = "erro: " + e.message; }
 }
-
 async function start() {
   $("login").hidden = true; $("app").hidden = false;
   await refresh(); await loadList(true).catch(() => {});
+  const tab = location.hash.slice(1);
+  if (tab === "ignored" || tab === "audit") showTab(tab);
   if (timer) clearInterval(timer);
   timer = setInterval(() => { if ($("auto").checked) refresh(); }, 10000);
 }
-
 $("enter").onclick = () => { token = $("token").value.trim(); store.setItem("mensageiro.token", token); start(); };
 $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("enter").click(); });
 $("logout").onclick = () => { store.removeItem("mensageiro.token"); token = ""; showLogin(); };
 $("refresh").onclick = () => { refresh(); loadList(true); };
-$("f-apply").onclick = () => loadList(true);
-$("f-clear").onclick = () => { ["f-key", "f-event", "f-host", "f-label", "f-min"].forEach((id) => $(id).value = ""); $("f-status").value = ""; loadList(true); };
-$("more").onclick = () => loadList(false);
+$("f-apply").onclick = () => { loadList(true); loadGroups(); };
+$("f-clear").onclick = () => setList({});
+$("i-apply").onclick = () => loadIgnored(true);
+Object.values(FIELDS).forEach((id) => $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("f-apply").click(); }));
 ["g-by", "g-sort", "g-problems"].forEach((id) => $(id).addEventListener("change", loadGroups));
 $("g-label").addEventListener("change", loadGroups);
 if (token) start(); else showLogin();
 </script>
 </body>
+
 </html>

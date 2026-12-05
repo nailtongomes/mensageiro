@@ -13,6 +13,22 @@ A mesma imagem roda em três modos:
 Outros comandos: `migrate`, `maintenance` (uma rodada de prune agora), `gen-token`, `gen-key` e
 `reencrypt-secrets` (recifra os secrets após trocar a chave mestra).
 
+## Experimentar localmente (compose de exemplo)
+
+O [`compose.yaml`](../compose.yaml) da raiz sobe o mensageiro e um receptor de demonstração que
+imprime cada entrega:
+
+```bash
+docker compose up -d
+docker compose --profile demo run --rm seed     # opcional: dados de exemplo
+docker compose logs -f receiver                 # ver as entregas chegando
+```
+
+Painel em `http://localhost:8080/dashboard`, token `troque-este-token` (ou o valor de
+`MENSAGEIRO_TOKEN`). Com `docker compose up --build` ele usa o código local em vez da imagem
+publicada. Não use esse arquivo em produção: ele não define chave de criptografia nem token
+forte, e expõe a porta só em `127.0.0.1`.
+
 ## Instalação simples (SQLite) com Caddy e cloudflared
 
 ```bash
@@ -120,18 +136,36 @@ de ser reenviado.
 A limpeza é automática, incremental (lotes de `PRUNE_BATCH`, a cada `MAINTENANCE_INTERVAL`
 segundos) e configurável:
 
+Retenção para prestação de contas: por quanto tempo o detalhe de cada desfecho fica no painel
+e na API ([D-19](decisoes.md)).
+
+| Desfecho | Detalhe disponível por | Variável |
+|---|---|---|
+| Entregue | 7 dias após a entrega | `RETENTION_DELIVERED_SECONDS` |
+| Expirado, cancelado, abortado, exportado | 15 dias após finalizar | `RETENTION_FAILED_SECONDS` |
+| Pedido ignorado | 15 dias após a última repetição | `RETENTION_IGNORED_SECONDS` |
+| Ação administrativa (auditoria) | 90 dias | `AUDIT_RETENTION_SECONDS` |
+
+"Detalhe" é payload, labels, tentativas e histórico de revisões. Depois disso a chave é
+compactada (fica o registro mínimo abaixo, com `user_id` e status). A janela de deduplicação
+precisa ser maior ou igual às retenções; o serviço recusa a partida se não for.
+
+Limites que valem o tempo todo:
+
 | O quê | Quando sai | Variável |
 |---|---|---|
-| Tentativas de entrega | Após 3 dias, e no máximo 20 por chave | `ATTEMPT_RETENTION_SECONDS`, `MAX_ATTEMPTS_KEPT_PER_KEY` |
+| Tentativas de entrega | Após 15 dias, e no máximo 20 por chave | `ATTEMPT_RETENTION_SECONDS`, `MAX_ATTEMPTS_KEPT_PER_KEY` |
 | Trecho da resposta do destino | Só de falhas, até 1 KiB | `RESPONSE_EXCERPT_BYTES` |
 | Payloads de revisões substituídas | Imediatamente: só a revisão atual tem payload | — |
 | Histórico resumido de revisões | No máximo 20 por chave | `MAX_REVISIONS_KEPT_PER_KEY` |
-| Payload, labels, tentativas e histórico de chaves finalizadas (`delivered`, `cancelled`, `expired`) | 7 dias após finalizar | `TERMINAL_RETENTION_SECONDS` |
-| Registro mínimo (chave, status, revisão, `source_version`, hash, secret cifrado) | 30 dias após finalizar | `DEDUP_WINDOW_SECONDS` |
+| Registro mínimo (chave, `user_id`, status, revisão, `source_version`, hash, flag terminal, secret cifrado) | 30 dias após finalizar | `DEDUP_WINDOW_SECONDS` |
 
 **Uma revisão atual pendente nunca é apagada por idade.** Ela fica em `pending` até ser
-entregue, cancelada ou expirar pelo prazo. Expirada, mantém o payload pelos 7 dias de retenção,
-e `/retry` pode reabri-la nesse período.
+entregue, cancelada ou expirar pelo prazo. Expirada ou cancelada, mantém o payload pelos 15 dias
+de retenção, e `/retry` pode reativá-la nesse período; entregue, `/replay` reenvia por 7 dias.
+
+O fechamento por estado terminal também dura enquanto existir o registro mínimo (30 dias):
+depois da janela de deduplicação a chave some, e um PUT para ela começa do zero.
 
 ### A janela de deduplicação
 
@@ -190,5 +224,9 @@ A lista de alertas e os limiares estão em [observabilidade.md](observabilidade.
    `POST /v1/bulk/retry?host=<host>` para não esperar o backoff.
 3. `expired_recently` significa notificações que não chegaram em 7 dias. Avalie e use `/retry`
    se ainda fizer sentido.
-4. Atualizações: o Dependabot abre PRs semanais. Se o CI passar, faça merge e crie uma tag
+4. Aba **Ignorados** com itens "aguardando": reenvios que chegaram depois de um estado
+   terminal (ou conflitos do spool). Libere os falsos positivos e descarte o resto.
+5. Um cliente desativou a integração ou trocou de URL: filtre por `user_id` ou prefixo de URL e
+   use **Abortar pendentes** (ou **Exportar e assumir envio** para mandar por outro meio).
+6. Atualizações: o Dependabot abre PRs semanais. Se o CI passar, faça merge e crie uma tag
    `vX.Y.Z`; o release publica a imagem.

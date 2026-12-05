@@ -29,6 +29,8 @@ webhooks = Table(
     metadata,
     Column("id", PK, primary_key=True, autoincrement=True),
     Column("key", String(255), nullable=False, unique=True),
+    # Dono do pedido no sistema de origem (ex.: o cliente que recebe o webhook).
+    Column("user_id", String(255), nullable=True),
     Column("status", String(16), nullable=False),  # pending|delivered|expired|cancelled
     Column("revision", Integer, nullable=False),
     Column("source_version", BigInteger, nullable=True),
@@ -57,12 +59,15 @@ webhooks = Table(
     Column("finished_at", BigInteger, nullable=True),  # entregue/expirado/cancelado
     Column("finish_reason", String(32), nullable=True),
     Column("compacted", Integer, nullable=False, default=0),
+    # 1 = a revisão atual é um estado terminal da origem: a chave fica fechada para novos PUTs.
+    Column("terminal", Integer, nullable=False, default=0),
 )
 Index("ix_webhooks_due", webhooks.c.status, webhooks.c.next_attempt_at)
 Index("ix_webhooks_finished", webhooks.c.status, webhooks.c.finished_at)
 Index("ix_webhooks_host", webhooks.c.url_host, webhooks.c.status)
 Index("ix_webhooks_event", webhooks.c.event, webhooks.c.status)
 Index("ix_webhooks_updated", webhooks.c.updated_at)
+Index("ix_webhooks_user", webhooks.c.user_id, webhooks.c.status)
 
 # Rótulos livres (ex.: user_id=42) para filtros e agrupamentos.
 labels = Table(
@@ -87,6 +92,7 @@ revisions = Table(
     Column("kind", String(16), nullable=False),  # revision | replay
     Column("created_at", BigInteger, nullable=False),
     Column("outcome", String(16), nullable=True),  # delivered|superseded|expired|cancelled
+    Column("terminal", Integer, nullable=False, default=0),
     UniqueConstraint("webhook_id", "message_id", name="uq_revisions_message"),
 )
 Index("ix_revisions_webhook", revisions.c.webhook_id, revisions.c.id)
@@ -111,6 +117,53 @@ attempts = Table(
 )
 Index("ix_attempts_webhook", attempts.c.webhook_id, attempts.c.id)
 Index("ix_attempts_started", attempts.c.started_at)
+
+# Pedidos recebidos e não aplicados (ex.: chave fechada por estado terminal), com o motivo.
+# Guardam o pedido completo para que um falso positivo possa ser liberado depois.
+ignored = Table(
+    "ignored_requests",
+    metadata,
+    Column("id", PK, primary_key=True, autoincrement=True),
+    Column("key", String(255), nullable=False),
+    Column("user_id", String(255), nullable=True),
+    Column("reason", String(32), nullable=False),  # terminal | spool_conflict | spool_stale
+    Column("detail", Text, nullable=True),
+    Column("status", String(16), nullable=False),  # ignored | released | dismissed
+    Column("content_hash", String(64), nullable=False),
+    Column("url", Text, nullable=False),
+    Column("url_host", String(255), nullable=False),
+    Column("payload", Text, nullable=False),
+    Column("source_version", BigInteger, nullable=True),
+    Column("terminal", Integer, nullable=False, default=0),
+    Column("event", String(255), nullable=True),
+    Column("labels", Text, nullable=True),  # JSON
+    Column("policy", Text, nullable=True),  # JSON
+    Column("secret_enc", Text, nullable=True),
+    Column("current_revision", Integer, nullable=True),  # revisão da chave quando foi ignorado
+    Column("repeat_count", Integer, nullable=False, default=1),
+    Column("received_at", BigInteger, nullable=False),
+    Column("last_seen_at", BigInteger, nullable=False),
+    Column("resolved_at", BigInteger, nullable=True),
+    Column("resolved_by", String(64), nullable=True),
+    Column("release_revision", Integer, nullable=True),
+)
+Index("ix_ignored_key", ignored.c.key, ignored.c.status)
+Index("ix_ignored_seen", ignored.c.last_seen_at)
+Index("ix_ignored_user", ignored.c.user_id, ignored.c.last_seen_at)
+
+# Ações administrativas (abortar em lote, exportar, liberar, reenviar...): quem, quando, o quê.
+audit_log = Table(
+    "audit_log",
+    metadata,
+    Column("id", PK, primary_key=True, autoincrement=True),
+    Column("at", BigInteger, nullable=False),
+    Column("actor", String(64), nullable=False),  # impressão digital do token
+    Column("action", String(32), nullable=False),
+    Column("target", Text, nullable=True),  # chave, id ou filtros (JSON)
+    Column("count", Integer, nullable=False, default=0),
+    Column("note", Text, nullable=True),
+)
+Index("ix_audit_at", audit_log.c.at)
 
 workers = Table(
     "workers",

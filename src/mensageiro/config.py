@@ -99,10 +99,15 @@ class Settings(BaseSettings):
     # --- Retenção / prune ------------------------------------------------
     maintenance_interval: float = 30.0
     prune_batch: int = 500
-    attempt_retention_seconds: int = 3 * DAY
+    # Prestação de contas: por quanto tempo o detalhe (payload, tentativas, labels, histórico)
+    # fica disponível no painel e na API depois que a chave sai de pending.
+    retention_delivered_seconds: int = 7 * DAY  # entregues
+    retention_failed_seconds: int = 15 * DAY  # expiradas, canceladas, abortadas, exportadas
+    retention_ignored_seconds: int = 15 * DAY  # pedidos ignorados (contado da última repetição)
+    audit_retention_seconds: int = 90 * DAY  # ações administrativas
+    attempt_retention_seconds: int = 15 * DAY
     max_attempts_kept_per_key: int = 20
     max_revisions_kept_per_key: int = 20
-    terminal_retention_seconds: int = 7 * DAY
     dedup_window_seconds: int = 30 * DAY
     sqlite_checkpoint_interval: float = 300.0
     sqlite_incremental_vacuum_pages: int = 2_000
@@ -148,6 +153,11 @@ class Settings(BaseSettings):
             raise ValueError("retry_schedule não pode ser vazio")
         if not self.success_status_codes:
             raise ValueError("success_status_codes não pode ser vazio")
+        longest = max(self.retention_delivered_seconds, self.retention_failed_seconds)
+        if self.dedup_window_seconds < longest:
+            raise ValueError(
+                "dedup_window_seconds deve ser maior ou igual às retenções de entregues e falhas"
+            )
         return self
 
     @property

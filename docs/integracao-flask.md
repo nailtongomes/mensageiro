@@ -12,7 +12,7 @@ tabela de tentativas.
 ```text
 Mudou task_status
 → commit da Order no MySQL (com status_version + 1 e a marca de sincronização)
-→ PUT /v1/webhooks/order:{id} com payload atual e source_version = status_version
+→ PUT /v1/webhooks/{user_id}:{id} com payload atual, user_id, terminal e source_version = status_version
 → mensageiro confirma persistência → remove a marca (se a versão ainda for a atual)
 ```
 
@@ -57,7 +57,11 @@ Ou com APScheduler ou Celery beat chamando `sync_pending()`.
 
 ## Detalhes que importam
 
-- **Chave estável:** `order:{id}`. Uma chave por pedido; a última versão prevalece.
+- **Chave estável:** `{user_id}:{id}`, com `user_id` também no campo próprio. Uma chave por
+  pedido; a última versão prevalece.
+- **`terminal: true`** nos estados finais (`entregue`, `cancelado`). Se um reenvio atrasado de um
+  estado anterior chegar depois, o mensageiro responde `200` com `"ignored": true`, guarda o
+  pedido com o motivo e não o envia. Falso positivo se resolve no painel (aba Ignorados).
 - **`source_version` = `status_version`**, incrementado na mesma transação da mudança. Assim um
   PUT atrasado (de um processo lento ou de uma retentativa) nunca sobrescreve um estado mais novo:
   ele recebe `409`.
@@ -65,8 +69,9 @@ Ou com APScheduler ou Celery beat chamando `sync_pending()`.
   estado mais novo: a marca pode sair.
 - **`409` com a mesma versão** significa conteúdo diferente na mesma versão, ou seja, o pedido
   mudou sem incrementar `status_version`. É bug no app; o exemplo mantém a marca e registra o erro.
-- **`labels: {"user_id": ...}`** e **`event`** habilitam os filtros do painel ("quantos webhooks
-  o usuário X tem para receber", "que evento não está sendo entregue").
+- **`user_id`** e **`event`** habilitam os filtros, grupos e ações em lote do painel ("quantos
+  webhooks o usuário X tem para receber", "abortar tudo do usuário X", "que evento não está
+  sendo entregue").
 - **URL por pedido:** cada PUT carrega a `url` do pedido; trocar a URL também é conteúdo novo.
 - **Política por pedido**, se precisar: `"delivery": {"success_status_codes": [200, 202],
   "ttl_seconds": 259200}`.

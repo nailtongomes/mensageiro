@@ -2,7 +2,9 @@
 
 import asyncio
 import contextlib
+import hashlib
 import hmac
+import json
 import logging
 import re
 import sqlite3
@@ -24,14 +26,39 @@ from ..crypto import is_valid_secret
 from ..db import current_revision, head_revision
 from ..hashing import encode_payload
 from ..policy import DeliveryOverrides, validate_overrides
-from ..repository import STATUSES, Filters, PutRequest, ServiceError, Unavailable
+from ..repository import (
+    IGNORED_REASONS,
+    IGNORED_STATUSES,
+    SITUATIONS,
+    STATUSES,
+    Filters,
+    PutRequest,
+    ServiceError,
+    Unavailable,
+)
 from ..services import Services
 from ..spool import DB_ERRORS, DatabaseUnavailable, SpoolFull
+from ..stats import REPORT_KINDS
 
 log = logging.getLogger(__name__)
 
 KEY_PATTERN = r"^[A-Za-z0-9._:\-]+$"
 LABEL_NAME = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
+
+
+def _csv_values(items: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for item in items or []:
+        out.extend(x.strip() for x in item.split(",") if x.strip())
+    return out
+
+
+def _cursor(value: str | None) -> int | None:
+    if not value:
+        return None
+    if not value.isdigit():
+        raise ServiceError("cursor inválido")
+    return int(value)
 
 
 class PutBody(BaseModel):
@@ -44,6 +71,8 @@ class PutBody(BaseModel):
     labels: dict[str, str] | None = None
     delivery: DeliveryOverrides | None = None
     secret: str | None = None
+    user_id: str | None = Field(default=None, min_length=1, max_length=255)
+    terminal: bool = False
 
     @field_validator("labels")
     @classmethod
@@ -74,6 +103,15 @@ class PutResponse(BaseModel):
     source_version: int | None
     message_id: str | None
     spooled: bool = False
+    # Pedido não aplicado (ex.: chave já fechada por um estado terminal), com o motivo.
+    ignored: bool = False
+    reason: str | None = None
+    ignored_id: int | None = None
+
+
+class NoteBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str | None = Field(default=None, max_length=1000)
 
 
 class RotateBody(BaseModel):
@@ -215,16 +253,18 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 continue
             if scan:
                 last_scan = time.monotonic()
-            for name in ("applied", "unchanged", "stale", "rejected"):
+            for name in ("applied", "unchanged", "stale", "rejected", "ignored"):
                 if value := getattr(report, name):
                     services.metrics.spool_consolidated.labels(result=name).inc(value)
             if report.total:
                 log.info(
-                    "spool: %d aplicados, %d repetidos, %d obsoletos, %d rejeitados",
+                    "spool: %d aplicados, %d repetidos, %d obsoletos, %d em conflito, "
+                    "%d ignorados (terminal)",
                     report.applied,
                     report.unchanged,
                     report.stale,
                     report.rejected,
+                    report.ignored,
                 )
             if report.applied:
                 notify_worker()
@@ -271,6 +311,13 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             raise HTTPException(401, "token inválido", headers={"WWW-Authenticate": "Bearer"})
 
     auth = [Depends(require_token)]
+
+    def actor(authorization: Annotated[str | None, Header()] = None) -> str:
+        """Quem fez a ação: impressão digital do token (nunca o token)."""
+        given = (authorization or "")[7:].strip().encode()
+        return "token:" + hashlib.sha256(given).hexdigest()[:10]
+
+    Actor = Annotated[str, Depends(actor)]
     KeyParam = Annotated[
         str, Path(min_length=1, max_length=settings.max_key_length, pattern=KEY_PATTERN)
     ]
@@ -316,6 +363,8 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             labels=body.labels,
             delivery=body.delivery,
             secret=body.secret,
+            user_id=body.user_id,
+            terminal=body.terminal,
         )
         spool = services.spool
         if spool is not None and spool.pending:
@@ -332,7 +381,12 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 raise
             log.warning("PUT %s: banco indisponível (%s); gravando no spool", key, exc)
             return spool_put(req, received_at, response)
-        kind = "created" if result.created else ("changed" if result.changed else "unchanged")
+        if result.ignored:
+            kind = f"ignored_{result.reason}"
+        elif result.created:
+            kind = "created"
+        else:
+            kind = "changed" if result.changed else "unchanged"
         services.metrics.puts.labels(result=kind).inc()
         if result.changed:
             notify_worker()
@@ -344,6 +398,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             changed=result.changed,
             source_version=result.source_version,
             message_id=result.message_id,
+            ignored=result.ignored,
+            reason=result.reason,
+            ignored_id=result.ignored_id,
         )
 
     def spool_put(req: PutRequest, received_at: int, response: Response) -> PutResponse:
@@ -390,13 +447,26 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         created_before: int | None = None,
         updated_after: int | None = None,
         updated_before: int | None = None,
+        user_id: str | None = None,
+        url_prefix: Annotated[
+            str | None, Query(description="prefixo da URL de destino (ex.: https://x.com/hooks)")
+        ] = None,
+        situation: Annotated[
+            list[str] | None,
+            Query(description=f"repetível ou por vírgula: {', '.join(SITUATIONS)}"),
+        ] = None,
+        terminal: bool | None = None,
+        finished_after: int | None = None,
+        finished_before: int | None = None,
     ) -> Filters:
-        statuses: list[str] = []
-        for item in status or []:
-            statuses.extend(s.strip() for s in item.split(",") if s.strip())
+        statuses = _csv_values(status)
         bad = [s for s in statuses if s not in STATUSES]
         if bad:
             raise ServiceError(f"status inválido: {', '.join(bad)}")
+        situations = _csv_values(situation)
+        bad = [s for s in situations if s not in SITUATIONS]
+        if bad:
+            raise ServiceError(f"situation inválida: {', '.join(bad)}")
         label_map: dict[str, str] = {}
         for item in label or []:
             name, sep, value = item.partition(":")
@@ -417,6 +487,12 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             created_before=created_before,
             updated_after=updated_after,
             updated_before=updated_before,
+            user_id=user_id,
+            url_prefix=url_prefix,
+            situation=situations,
+            terminal=terminal,
+            finished_after=finished_after,
+            finished_before=finished_before,
         )
 
     @app.get("/v1/webhooks", dependencies=auth, tags=["webhooks"])
@@ -426,41 +502,197 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         cursor: str | None = None,
         include_total: bool = False,
     ) -> dict[str, Any]:
-        cur = None
-        if cursor:
-            if not cursor.isdigit():
-                raise ServiceError("cursor inválido")
-            cur = int(cursor)
-        return repo.list(f, limit=limit, cursor=cur, include_total=include_total)
+        return repo.list(f, limit=limit, cursor=_cursor(cursor), include_total=include_total)
 
     @app.post("/v1/webhooks/{key}/retry", dependencies=auth, tags=["webhooks"])
-    def retry_webhook(key: KeyParam) -> dict[str, Any]:
-        data = repo.retry(key)
+    def retry_webhook(key: KeyParam, who: Actor) -> dict[str, Any]:
+        data = repo.retry(key, actor=who)
         notify_worker()
         return data
 
     @app.post("/v1/webhooks/{key}/replay", dependencies=auth, tags=["webhooks"])
-    def replay_webhook(key: KeyParam) -> dict[str, Any]:
-        data = repo.replay(key)
+    def replay_webhook(key: KeyParam, who: Actor) -> dict[str, Any]:
+        data = repo.replay(key, actor=who)
         notify_worker()
         return data
 
     @app.post("/v1/bulk/retry", dependencies=auth, tags=["webhooks"])
     def bulk_retry(
         f: Annotated[Filters, Depends(filters_dep)],
+        who: Actor,
         limit: Annotated[int, Query(ge=1, le=100_000)] = 10_000,
     ) -> dict[str, int]:
         """Antecipa as pendentes filtradas (ex.: ``?host=api.cliente.com`` após uma queda)."""
         if f.status and f.status != ["pending"]:
             raise ServiceError("bulk retry só se aplica a status pending")
-        updated = repo.retry_bulk(f, limit)
+        updated = repo.retry_bulk(f, limit, actor=who)
         if updated:
             notify_worker()
         return {"updated": updated}
 
     @app.delete("/v1/webhooks/{key}", dependencies=auth, tags=["webhooks"])
-    def cancel_webhook(key: KeyParam) -> dict[str, Any]:
-        return repo.cancel(key)
+    def cancel_webhook(key: KeyParam, who: Actor) -> dict[str, Any]:
+        return repo.cancel(key, actor=who)
+
+    def require_scope(f: Filters, all_: bool) -> None:
+        if f.is_empty() and not all_:
+            raise ServiceError(
+                "informe ao menos um filtro (ex.: user_id, url_prefix, host) ou all=true"
+            )
+
+    @app.post("/v1/bulk/abort", dependencies=auth, tags=["administração"])
+    def bulk_abort(
+        f: Annotated[Filters, Depends(filters_dep)],
+        who: Actor,
+        body: NoteBody | None = None,
+        dry_run: bool = False,
+        all: bool = False,
+        limit: Annotated[int, Query(ge=1, le=100_000)] = 10_000,
+    ) -> dict[str, Any]:
+        """Aborta as pendentes filtradas (ex.: ``?user_id=42`` ou ``?url_prefix=https://x.com/``).
+
+        ``dry_run=true`` só conta. Viram ``cancelled`` com ``finish_reason=aborted``; ``/retry``
+        reabre uma delas enquanto o payload existir.
+        """
+        require_scope(f, all)
+        if f.status and f.status != ["pending"]:
+            raise ServiceError("abort só se aplica a status pending")
+        n = repo.abort_bulk(f, limit, actor=who, note=body.note if body else None, dry_run=dry_run)
+        return {"dry_run": dry_run, "matched" if dry_run else "aborted": n}
+
+    def export_response(data: dict[str, Any], fmt: str) -> Response:
+        if fmt == "json":
+            return JSONResponse(data, headers={"cache-control": "no-store"})
+        lines = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in data["items"])
+        headers = {"cache-control": "no-store"}
+        if data["next_cursor"]:
+            headers["x-next-cursor"] = data["next_cursor"]
+        return Response(lines, media_type="application/x-ndjson", headers=headers)
+
+    @app.get("/v1/export", dependencies=auth, tags=["administração"])
+    def export(
+        f: Annotated[Filters, Depends(filters_dep)],
+        who: Actor,
+        format: Annotated[str, Query(pattern="^(ndjson|json)$")] = "ndjson",
+        include_secret: bool = False,
+        limit: Annotated[int, Query(ge=1, le=5_000)] = 1_000,
+        cursor: str | None = None,
+    ) -> Response:
+        """Exporta requisições prontas para envio externo, sem mudar nada no serviço.
+
+        NDJSON (uma requisição por linha; próxima página no cabeçalho ``x-next-cursor``) ou
+        JSON. Cabeçalhos já assinados agora; ``include_secret=true`` inclui o secret.
+        """
+        data = repo.export(
+            f, limit, cursor=_cursor(cursor), include_secret=include_secret, actor=who
+        )
+        return export_response(data, format)
+
+    @app.post("/v1/export/handoff", dependencies=auth, tags=["administração"])
+    def export_handoff(
+        f: Annotated[Filters, Depends(filters_dep)],
+        who: Actor,
+        body: NoteBody | None = None,
+        format: Annotated[str, Query(pattern="^(ndjson|json)$")] = "ndjson",
+        include_secret: bool = False,
+        all: bool = False,
+        limit: Annotated[int, Query(ge=1, le=5_000)] = 1_000,
+    ) -> Response:
+        """Exporta e transfere o envio para o processo externo: as pendentes e expiradas
+        exportadas viram ``cancelled`` (``finish_reason=exported``) na mesma transação."""
+        require_scope(f, all)
+        data = repo.export(
+            f,
+            limit,
+            include_secret=include_secret,
+            handoff=True,
+            actor=who,
+            note=body.note if body else None,
+        )
+        return export_response(data, format)
+
+    # ------------------------------------------------------------ ignorados
+    def ignored_conds(
+        status: Annotated[list[str] | None, Query()] = None,
+        reason: Annotated[list[str] | None, Query()] = None,
+        user_id: str | None = None,
+        key_prefix: str | None = None,
+        since: int | None = None,
+        until: int | None = None,
+    ) -> list[Any]:
+        statuses = _csv_values(status)
+        reasons = _csv_values(reason)
+        if bad := [x for x in statuses if x not in IGNORED_STATUSES]:
+            raise ServiceError(f"status inválido: {', '.join(bad)}")
+        if bad := [x for x in reasons if x not in IGNORED_REASONS]:
+            raise ServiceError(f"reason inválido: {', '.join(bad)}")
+        return repo.ignored_conditions(statuses, reasons, user_id, key_prefix, since, until)
+
+    @app.get("/v1/ignored", dependencies=auth, tags=["ignorados"])
+    def list_ignored(
+        conds: Annotated[list[Any], Depends(ignored_conds)],
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+        cursor: str | None = None,
+        include_total: bool = False,
+    ) -> dict[str, Any]:
+        return repo.list_ignored(
+            conds, limit=limit, cursor=_cursor(cursor), include_total=include_total
+        )
+
+    @app.get("/v1/ignored/{ignored_id}", dependencies=auth, tags=["ignorados"])
+    def get_ignored(ignored_id: int) -> dict[str, Any]:
+        return repo.get_ignored(ignored_id)
+
+    @app.post("/v1/ignored/{ignored_id}/release", dependencies=auth, tags=["ignorados"])
+    def release_ignored(
+        ignored_id: int, who: Actor, body: NoteBody | None = None
+    ) -> dict[str, Any]:
+        """Falso positivo: aplica o pedido como nova revisão (passa por cima do terminal)."""
+        data = repo.release_ignored(ignored_id, actor=who, note=body.note if body else None)
+        if data["changed"]:
+            notify_worker()
+        return data
+
+    @app.post("/v1/ignored/{ignored_id}/dismiss", dependencies=auth, tags=["ignorados"])
+    def dismiss_ignored(
+        ignored_id: int, who: Actor, body: NoteBody | None = None
+    ) -> dict[str, Any]:
+        """Revisado: ignorar estava certo."""
+        return repo.dismiss_ignored(ignored_id, actor=who, note=body.note if body else None)
+
+    # ------------------------------------------------------------ relatórios e auditoria
+    @app.get("/v1/reports/failures", dependencies=auth, tags=["relatórios"])
+    def failures_report(
+        since: Annotated[int, Query(description="início, em ms")],
+        until: int | None = None,
+        user_id: str | None = None,
+        kinds: Annotated[
+            list[str] | None, Query(description="expired, aborted, exported, ignored")
+        ] = None,
+        limit: Annotated[int, Query(ge=1, le=10_000)] = 1_000,
+        include_payload: bool = False,
+    ) -> dict[str, Any]:
+        """Falhas do período agrupadas por ``user_id``, para avisar cada cliente (ex.: n8n
+        toda segunda-feira)."""
+        chosen = _csv_values(kinds) or ["expired", "ignored"]
+        if bad := [k for k in chosen if k not in REPORT_KINDS]:
+            raise ServiceError(f"kinds inválido: {', '.join(bad)}")
+        return services.stats.failures_report(
+            since,
+            until,
+            user_id=user_id,
+            kinds=chosen,
+            limit=limit,
+            include_payload=include_payload,
+        )
+
+    @app.get("/v1/audit", dependencies=auth, tags=["relatórios"])
+    def audit(
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+        cursor: str | None = None,
+        action: str | None = None,
+    ) -> dict[str, Any]:
+        return repo.list_audit(limit=limit, cursor=_cursor(cursor), action=action)
 
     @app.get("/v1/webhooks/{key}/secret", dependencies=auth, tags=["secrets"])
     def get_secret(key: KeyParam, response: Response) -> dict[str, Any]:
@@ -491,7 +723,13 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     @app.get("/v1/stats/groups", dependencies=auth, tags=["observabilidade"])
     def stats_groups(
         f: Annotated[Filters, Depends(filters_dep)],
-        by: Annotated[str, Query(description="host | event | status | label:<nome>")] = "host",
+        by: Annotated[
+            str,
+            Query(
+                description="host | event | status | situation | user_id | status_code | "
+                "finish_reason | label:<nome>"
+            ),
+        ] = "host",
         sort: str = "pending",
         only_problems: bool = False,
         limit: Annotated[int, Query(ge=1, le=500)] = 50,

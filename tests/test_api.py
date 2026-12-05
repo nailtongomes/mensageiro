@@ -120,7 +120,9 @@ def test_retry_replay_cancel(client, repo, clock):
     r = client.post("/v1/webhooks/order:1/replay").json()
     assert (r["status"], r["replay_of_revision"]) == ("pending", 1)
     assert client.delete("/v1/webhooks/order:1").json()["status"] == "cancelled"
-    assert client.post("/v1/webhooks/order:1/retry").status_code == 409
+    # reativar um cancelado: mesma revisão e mesmo message_id
+    r = client.post("/v1/webhooks/order:1/retry").json()
+    assert (r["status"], r["revision"]) == ("pending", 1)
 
 
 def seed(client, repo, clock):

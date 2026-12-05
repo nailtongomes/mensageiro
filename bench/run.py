@@ -735,7 +735,9 @@ class Bench:
 
     async def s_prune(self) -> dict[str, Any]:
         self.fresh(
-            terminal_retention_seconds=2,
+            terminal_retention_seconds=2,  # nome antigo (base anterior a 0002)
+            retention_delivered_seconds=2,
+            retention_failed_seconds=2,
             attempt_retention_seconds=2,
             dedup_window_seconds=5,
             maintenance_interval=1,

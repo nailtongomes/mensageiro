@@ -13,7 +13,7 @@ from collections.abc import Callable
 import httpx
 
 from . import __version__
-from .crypto import signature_header
+from .headers import delivery_headers
 from .maintenance import Maintenance
 from .metrics import Metrics
 from .repository import AttemptResult, Claim, Repository
@@ -271,24 +271,18 @@ class Worker:
                 await asyncio.sleep(delay)
 
     async def send(self, client: httpx.AsyncClient, claim: Claim) -> AttemptResult:
-        timestamp = int(time.time())
-        headers = {
-            "content-type": "application/json",
-            "webhook-id": claim.message_id,
-            "webhook-timestamp": str(timestamp),
-            "webhook-signature": signature_header(
-                claim.secrets, claim.message_id, timestamp, claim.body
-            ),
-            "x-mensageiro-key": claim.key,
-            "x-mensageiro-revision": str(claim.revision),
-            "x-mensageiro-attempt": str(claim.attempts + 1),
-        }
-        if claim.source_version is not None:
-            headers["x-mensageiro-source-version"] = str(claim.source_version)
-        if claim.replay_of_revision is not None:
-            headers["x-mensageiro-replay-of-revision"] = str(claim.replay_of_revision)
-        if claim.event:
-            headers["x-mensageiro-event"] = claim.event
+        headers = delivery_headers(
+            secrets=claim.secrets,
+            message_id=claim.message_id,
+            timestamp=int(time.time()),
+            body=claim.body,
+            key=claim.key,
+            revision=claim.revision,
+            attempt=claim.attempts + 1,
+            source_version=claim.source_version,
+            replay_of_revision=claim.replay_of_revision,
+            event=claim.event,
+        )
 
         started_at = self.repo.clock.now_ms()
         t0 = time.perf_counter()

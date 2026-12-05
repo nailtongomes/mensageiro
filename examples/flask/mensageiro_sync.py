@@ -73,6 +73,11 @@ def mark_pending(order: Order) -> None:
         mark.updated_at = datetime.now(UTC)
 
 
+# Estados finais do pedido: depois deles, reenvios atrasados de estados anteriores são
+# ignorados pelo mensageiro (e ficam registrados, com opção de liberar).
+TERMINAL_STATUSES = {"entregue", "cancelado"}
+
+
 def build_payload(order: Order) -> dict[str, Any]:
     """Sempre a partir do estado atual: estados intermediários não importam."""
     return {
@@ -96,11 +101,12 @@ def publish(order_id: int) -> bool:
         "payload": build_payload(order),
         "source_version": version,
         "event": f"order.{order.task_status}",
-        "labels": {"user_id": str(order.user_id)},
+        "user_id": str(order.user_id),
+        "terminal": order.task_status in TERMINAL_STATUSES,
     }
     try:
         resp = httpx.put(
-            f"{MENSAGEIRO_URL}/v1/webhooks/order:{order.id}",
+            f"{MENSAGEIRO_URL}/v1/webhooks/{order.user_id}:{order.id}",
             json=body,
             headers={"authorization": f"Bearer {MENSAGEIRO_TOKEN}"},
             timeout=TIMEOUT,
@@ -111,6 +117,8 @@ def publish(order_id: int) -> bool:
 
     if resp.status_code in (200, 201, 202):
         # 202 = aceito no spool local do mensageiro (banco dele indisponível): já é durável.
+        # 200 com "ignored": a chave já está em estado terminal; o mensageiro guardou o pedido
+        # com o motivo (painel › Ignorados). Não há o que reenviar daqui.
         confirmed = version
     elif resp.status_code == 409:
         # O mensageiro já tem versão igual ou maior: nada a reenviar daqui.

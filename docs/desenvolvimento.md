@@ -27,6 +27,7 @@ MENSAGEIRO_API_TOKENS=dev uv run mensageiro serve
 | `test_maintenance.py` | Pendente nunca podada por idade, expiração (inclusive pulando quem está em trânsito), limites por chave, compactação, janela de deduplicação, prune incremental, checkpoint SQLite |
 | `test_api.py` | Contrato HTTP, validação, limites de tamanho, autenticação, filtros, paginação, agrupamentos, resumo, alertas e notificações, métricas, `bulk/retry`, hosts permitidos |
 | `test_migrations.py` | Migrations correspondem ao esquema declarado e são idempotentes |
+| `test_terminal_and_admin.py` | Estado terminal e ignorados (resposta, repetições, precedência sobre `source_version`, liberar e descartar), filtros por `user_id`, prefixo de URL e situação, grupos novos, abort em lote com escopo obrigatório e `dry_run`, exportação assinada (verificada com a biblioteca oficial) e com transferência, retenção por desfecho, relatório de falhas, auditoria |
 | `test_spool.py` | PUT aceito com o banco fora (falha injetada e lock real em SQLite e PostgreSQL), ordem preservada, entrada obsoleta descartada, conflito rejeitado e reportado, órfãos drenados, reaplicação idempotente, secret cifrado, spool cheio, `/ready` degradado, consolidador com backoff |
 
 ## CI em cada PR (`.github/workflows/ci.yml`)
@@ -75,6 +76,23 @@ uv run python -m bench.pr_report render --head-bench head.json --head-sec sec.js
 
 Para tornar os checks obrigatórios: Settings › Branches › regra para `main` › "Require status
 checks to pass", marcando os jobs do `ci`.
+
+## Prints do painel e GitHub Pages (`.github/workflows/pages.yml`)
+
+`scripts/screenshots.py` sobe o receptor de demonstração e um `mensageiro serve` temporário,
+popula com `scripts/demo_seed.py` e tira os prints com Playwright (`scripts/screenshots.mjs`).
+Falha se o navegador registrar qualquer erro de JavaScript.
+
+- Em PR que mexe no painel, na API, nos scripts ou na documentação: os prints ficam como
+  artefato `prints-do-painel` na execução do workflow.
+- Na `main`: o site (`site/` + `docs/`) é montado com Jekyll e publicado no GitHub Pages.
+  Requer Settings › Pages › Source: **GitHub Actions** (uma vez).
+
+Localmente (com Node e Playwright instalados):
+
+```bash
+uv run python scripts/screenshots.py /tmp/prints
+```
 
 ## Release (`.github/workflows/release.yml`)
 

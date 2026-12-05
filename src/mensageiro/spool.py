@@ -14,9 +14,10 @@ Garantias e regras:
   processo também vão para o spool, para que uma versão nova nunca seja aplicada antes de uma
   antiga que ainda está no spool.
 - **Versão antiga não sobrescreve nova:** com ``source_version``, as regras normais decidem
-  (uma entrada mais antiga recebe 409 e vai para ``rejected``). Sem ``source_version``, uma
-  entrada cujo conteúdo é diferente e que chegou antes da revisão atual do banco é descartada
-  como obsoleta.
+  (uma entrada mais antiga é registrada como ignorada, motivo ``spool_conflict``). Sem
+  ``source_version``, uma entrada cujo conteúdo é diferente e que chegou antes da revisão atual
+  do banco é registrada como ignorada (``spool_stale``). Ambas ficam em ``ignored_requests`` no
+  banco principal e podem ser liberadas.
 - **Um arquivo por processo**, com ``flock``. Arquivos de processos que morreram (órfãos) são
   drenados por qualquer processo vivo que compartilhe o diretório.
 - **Reaplicar é seguro:** se o processo cair entre o commit no banco principal e a remoção da
@@ -86,12 +87,13 @@ class ConsolidationReport:
     unchanged: int = 0
     stale: int = 0
     rejected: int = 0
+    ignored: int = 0
     orphans_removed: int = 0
     changed_keys: list[str] = field(default_factory=list)
 
     @property
     def total(self) -> int:
-        return self.applied + self.unchanged + self.stale + self.rejected
+        return self.applied + self.unchanged + self.stale + self.rejected + self.ignored
 
 
 def encode_request(req: PutRequest, box: SecretBox) -> str:
@@ -102,6 +104,8 @@ def encode_request(req: PutRequest, box: SecretBox) -> str:
             "source_version": req.source_version,
             "event": req.event,
             "labels": req.labels,
+            "user_id": req.user_id,
+            "terminal": req.terminal,
             "delivery": req.delivery.model_dump(exclude_none=True) if req.delivery else None,
             # O secret opcional do cliente nunca fica em texto puro no disco.
             "secret_enc": box.encrypt(req.secret) if req.secret else None,
@@ -124,6 +128,8 @@ def decode_request(key: str, body: str, received_at: int, box: SecretBox) -> Put
         if data.get("delivery")
         else None,
         secret=box.decrypt(data["secret_enc"]) if data.get("secret_enc") else None,
+        user_id=data.get("user_id"),
+        terminal=bool(data.get("terminal")),
         received_at=received_at,
     )
 
@@ -278,8 +284,15 @@ class Spool:
                     rejected.append((entry_id, key, body, received_at, now, reason))
                     report.rejected += 1
                     log.warning("spool: entrada %s (%s) rejeitada: %s", entry_id, key, reason)
-                elif result.stale:
-                    report.stale += 1
+                elif result.ignored:
+                    # Registrado no banco principal (ignored_requests), com motivo e opção de
+                    # liberar: quem enviou já recebeu 202 e não pode ficar sem resposta.
+                    if result.reason == "spool_stale":
+                        report.stale += 1
+                    elif result.reason == "spool_conflict":
+                        report.rejected += 1
+                    else:
+                        report.ignored += 1
                 elif result.changed:
                     report.applied += 1
                     report.changed_keys.append(key)

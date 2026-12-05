@@ -13,12 +13,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from sqlalchemy import delete, insert, select, text, update
+from sqlalchemy import and_, delete, insert, or_, select, text, update
 
 from . import __version__
 from .db import MAINTENANCE_LOCK_ID
 from .repository import CANCELLED, DELIVERED, EXPIRED, PENDING, Repository
-from .schema import attempts, labels, revisions, webhooks, workers
+from .schema import attempts, audit_log, ignored, labels, revisions, webhooks, workers
 
 log = logging.getLogger(__name__)
 
@@ -165,18 +165,24 @@ class Maintenance:
             if len(ids) < batch:
                 break
 
-        # 2) Compacta finalizadas após a retenção: fica só chave, versão, hash e status.
-        cutoff = now - s.terminal_retention_seconds * 1000
+        # 2) Compacta finalizadas após a retenção de prestação de contas: fica só chave, dono,
+        #    versão, hash e status. Entregues têm retenção própria (padrão 7 dias); expiradas,
+        #    canceladas, abortadas e exportadas, outra (padrão 15 dias).
+        delivered_cutoff = now - s.retention_delivered_seconds * 1000
+        failed_cutoff = now - s.retention_failed_seconds * 1000
+        due_for_compaction = or_(
+            and_(webhooks.c.status == DELIVERED, webhooks.c.finished_at < delivered_cutoff),
+            and_(
+                webhooks.c.status.in_((EXPIRED, CANCELLED)),
+                webhooks.c.finished_at < failed_cutoff,
+            ),
+        )
         for _ in range(self._max_batches()):
             with self.db.write() as conn:
                 ids = (
                     conn.execute(
                         select(webhooks.c.id)
-                        .where(
-                            webhooks.c.status.in_(TERMINAL),
-                            webhooks.c.finished_at < cutoff,
-                            webhooks.c.compacted == 0,
-                        )
+                        .where(due_for_compaction, webhooks.c.compacted == 0)
                         .limit(batch)
                         .with_for_update(skip_locked=True)
                     )
@@ -224,12 +230,37 @@ class Maintenance:
             if len(ids) < batch:
                 break
 
-        # 4) Workers que sumiram há mais de um dia.
+        # 4) Pedidos ignorados (contados da última repetição) e trilha de auditoria.
+        counts["ignored_deleted"] = self._delete_older(
+            ignored, ignored.c.id, ignored.c.last_seen_at, now - s.retention_ignored_seconds * 1000
+        )
+        counts["audit_deleted"] = self._delete_older(
+            audit_log, audit_log.c.id, audit_log.c.at, now - s.audit_retention_seconds * 1000
+        )
+
+        # 5) Workers que sumiram há mais de um dia.
         with self.db.write() as conn:
             counts["workers_deleted"] = conn.execute(
                 delete(workers).where(workers.c.heartbeat_at < now - 86_400_000)
             ).rowcount
         return counts
+
+    def _delete_older(self, table: Any, id_col: Any, time_col: Any, cutoff: int) -> int:
+        total = 0
+        batch = self.settings.prune_batch
+        for _ in range(self._max_batches()):
+            with self.db.write() as conn:
+                ids = (
+                    conn.execute(select(id_col).where(time_col < cutoff).limit(batch))
+                    .scalars()
+                    .all()
+                )
+                if ids:
+                    conn.execute(delete(table).where(id_col.in_(ids)))
+            total += len(ids)
+            if len(ids) < batch:
+                break
+        return total
 
     def sqlite_maintenance(self, force: bool = False) -> dict[str, Any] | None:
         """Checkpoint do WAL e devolução incremental de páginas livres ao sistema de arquivos."""

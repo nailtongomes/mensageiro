@@ -186,6 +186,22 @@ class Alerts:
                 )
             )
 
+        spool_ignored = summary.get("ignored", {}).get("spool_last_24h", 0)
+        if spool_ignored:
+            alerts.append(
+                Alert(
+                    "spool_ignored",
+                    "warning",
+                    "Pedidos do spool ignorados na consolidação",
+                    f"{spool_ignored} pedidos aceitos pelo spool (202) não foram aplicados nas "
+                    "últimas 24h: source_version antiga ou mais antigos que a revisão atual. "
+                    "Revise em GET /v1/ignored?reason=spool_conflict,spool_stale e libere os "
+                    "falsos positivos.",
+                    value=spool_ignored,
+                    threshold=0,
+                )
+            )
+
         alerts += self.spool_alerts()
         self._attach_since(alerts)
         alerts.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.id))

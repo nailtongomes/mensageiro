@@ -10,7 +10,7 @@ fica em `/docs` (OpenAPI).
 ## Cadastrar ou sobrescrever
 
 ```http
-PUT /v1/webhooks/{key}
+PUT /v1/webhooks/42:123
 Content-Type: application/json
 ```
 
@@ -18,9 +18,11 @@ Content-Type: application/json
 {
   "url": "https://example.com/callback",
   "payload": {"order_id": "123", "task_status": "entregue"},
+  "user_id": "42",
   "source_version": 5,
+  "terminal": true,
   "event": "order.entregue",
-  "labels": {"user_id": "42"},
+  "labels": {"canal": "app"},
   "delivery": {"success_status_codes": [200, 204], "ttl_seconds": 259200},
   "secret": "whsec_..."
 }
@@ -28,10 +30,12 @@ Content-Type: application/json
 
 | Campo | Obrigatório | Regra |
 |---|---|---|
-| `key` (caminho) | sim | `[A-Za-z0-9._:-]`, até 255 caracteres. Identidade da solicitação. |
+| `key` (caminho) | sim | `[A-Za-z0-9._:-]`, até 255 caracteres. Identidade da solicitação. Recomendado: `{user_id}:{order_id}` ([D-02](decisoes.md)). |
 | `url` | sim | `http` ou `https` (configurável), até 2048 caracteres. Destino da versão atual. |
 | `payload` | sim | Objeto JSON livre, até `MENSAGEIRO_MAX_PAYLOAD_BYTES` (1 MiB por padrão). |
+| `user_id` | não | Dono do pedido na origem (o cliente que recebe). Indexado: filtros, grupos, abort em lote, exportação e relatório de falhas. Omitido: mantém o anterior. |
 | `source_version` | não | Inteiro crescente da origem (≥ 0), para impedir sobrescrita por atualização atrasada. |
+| `terminal` | não | `true` quando este é um estado final do pedido (ex.: pago, entregue, cancelado). Fecha a chave: PUTs seguintes com conteúdo diferente são ignorados (ver abaixo). |
 | `event` | não | Tipo do evento, para filtros e para o cabeçalho `x-mensageiro-event`. |
 | `labels` | não | Até 16 pares `nome → valor` livres (ex.: `user_id`), para filtros e agrupamentos. |
 | `delivery` | não | Sobrescreve a política de entrega desta chave (ver abaixo). |
@@ -45,6 +49,27 @@ Resposta `201` (criado) ou `200`:
 ```
 
 A resposta confirma **persistência**, não entrega: o serviço só responde depois do commit.
+
+### Estado terminal e pedidos ignorados
+
+Se a origem falha e repete um pedido antigo depois que o pedido já chegou a um estado final,
+esse reenvio não tem mais valor (ex.: "falha no pagamento" depois de "pago" entregue). Marque o
+estado final com `"terminal": true`. A partir daí, um PUT com **conteúdo diferente** para a
+mesma chave não é aplicado e responde `200`:
+
+```json
+{"key": "42:123", "revision": 3, "status": "ignored", "changed": false,
+ "source_version": 5, "message_id": "msg_...", "spooled": false,
+ "ignored": true, "reason": "terminal", "ignored_id": 17}
+```
+
+- Vale com a revisão terminal ainda pendente ou já entregue, e com qualquer `source_version`
+  (até maior): o fechamento tem precedência sobre o `409`.
+- Repetir o próprio estado terminal é repetição sem efeito. Repetir o mesmo conteúdo com
+  `terminal: true` marca a chave como terminal, sem nova revisão.
+- O pedido ignorado fica guardado com o motivo; a mesma repetição só incrementa
+  `repeat_count`. Se foi falso positivo, **libere-o** (`POST /v1/ignored/{id}/release`): ele
+  vira nova revisão e é enviado. Ver [Pedidos ignorados](#pedidos-ignorados).
 
 ### `202`: aceito pelo spool local
 
@@ -60,10 +85,11 @@ Trate `202` como confirmação: o pedido não se perde e será aplicado automati
 banco voltar, com as mesmas regras de sobrescrita. Diferenças em relação ao `200`/`201`:
 
 - a revisão e o `message_id` só existem depois da consolidação;
-- um conflito de `source_version` só é detectado na consolidação: a entrada vai para a lista de
-  rejeitadas (`GET /v1/spool`) e dispara o alerta `spool_rejected`;
+- um conflito de `source_version` só é detectado na consolidação: o pedido vira **ignorado**
+  com motivo `spool_conflict` (`GET /v1/ignored`) e dispara o alerta `spool_ignored`;
 - sem `source_version`, um pedido que ficou no spool e é mais antigo que a revisão atual da
-  chave é descartado como obsoleto (a versão mais nova prevalece).
+  chave vira ignorado com motivo `spool_stale` (a versão mais nova prevalece);
+- em ambos os casos o pedido pode ser liberado se a decisão estiver errada.
 
 Enquanto houver pedidos do processo no spool, os PUTs seguintes também vão para lá, para que a
 ordem de chegada seja respeitada.
@@ -99,6 +125,7 @@ ordenadas>}`. A normalização da URL coloca esquema e host em minúsculas e rem
 | Chave cancelada, conteúdo idêntico | `changed: false`, continua `cancelled` |
 | Chave cancelada, conteúdo novo ou versão maior | Nova revisão, volta para `pending` |
 | Chave `expired`, conteúdo idêntico | `changed: false`. Use `/retry` para reabrir. |
+| Chave terminal, conteúdo diferente | `200` com `status: "ignored"` (qualquer `source_version`) |
 
 O `409` traz a versão atual:
 
@@ -107,8 +134,9 @@ O `409` traz a versão atual:
 ```
 
 `source_version` é a versão do pedido na origem; `revision` é controlada pelo serviço e conta as
-mudanças de conteúdo aceitas. `event`, `labels`, `delivery` e `secret` são atualizados quando
-uma nova revisão é aceita; se omitidos, os valores anteriores são mantidos.
+mudanças de conteúdo aceitas. `event`, `user_id`, `labels`, `delivery` e `secret` são atualizados
+quando uma nova revisão é aceita; se omitidos, os valores anteriores são mantidos. `terminal`
+vale para cada revisão (omitido = `false`).
 
 ### Política de entrega (`delivery`)
 
@@ -131,7 +159,12 @@ valem.
 últimas tentativas e o histórico resumido de revisões. Secrets nunca aparecem aqui.
 
 Estados: `pending`, `delivered`, `expired` (`finish_reason`: `ttl` ou `max_attempts`) e
-`cancelled`. `in_flight: true` indica um envio em andamento.
+`cancelled` (`finish_reason`: `cancelled`, `aborted` ou `exported`). `in_flight: true` indica um
+envio em andamento.
+
+`situation` resume status e motivo para filtrar e agrupar: `pending` (aguardando o primeiro
+envio), `retrying` (pendente com falha), `delivered`, `expired:ttl`, `expired:max_attempts`,
+`cancelled`, `aborted` e `exported`.
 
 ## Listar com filtros
 
@@ -141,6 +174,11 @@ página anterior, `include_total=true` para contar).
 | Filtro | Exemplo |
 |---|---|
 | `status` (repetível ou separado por vírgula) | `status=pending,expired` |
+| `situation` (repetível ou por vírgula; `expired` casa os dois motivos) | `situation=retrying,expired` |
+| `user_id` | `user_id=42` |
+| `url_prefix` (com esquema e host, também filtra pelo host indexado) | `url_prefix=https://api.cliente.com/hooks` |
+| `terminal` | `terminal=true` |
+| `finished_after/before` | em milissegundos (entregues, expirados e cancelados no período) |
 | `label` (repetível, `nome:valor`) | `label=user_id:42` |
 | `event`, `host`, `key_prefix` | `host=api.cliente.com`, `key_prefix=order:` |
 | `min_attempts` | `min_attempts=3` |
@@ -151,17 +189,101 @@ página anterior, `include_total=true` para contar).
 Exemplo: quantos webhooks o usuário 42 ainda tem para receber?
 
 ```http
-GET /v1/webhooks?label=user_id:42&status=pending&include_total=true&limit=1
+GET /v1/webhooks?user_id=42&status=pending&include_total=true&limit=1
 ```
 
-## Antecipar, reenviar, cancelar
+## Antecipar, reativar, reenviar, cancelar
 
 | Rota | Efeito |
 |---|---|
-| `POST /v1/webhooks/{key}/retry` | `pending`: tenta agora (sem nova revisão). `expired`: reabre a mesma revisão com o mesmo `message_id` e prazo novo. `delivered`/`cancelled`: `409`. |
+| `POST /v1/webhooks/{key}/retry` | `pending`: tenta agora (sem nova revisão). `expired` ou `cancelled` (inclusive abortado e exportado): **reativa** a mesma revisão com o mesmo `message_id` e prazo novo, enquanto o payload existir. `delivered`: `409` (use `/replay`). |
 | `POST /v1/bulk/retry?<filtros>&limit=10000` | Antecipa para agora todas as pendentes filtradas (ex.: `host=...` depois que um destino voltou). Devolve `{"updated": n}`. |
 | `POST /v1/webhooks/{key}/replay` | Só para `delivered`. Reenvia a revisão entregue com **novo** `message_id` e `x-mensageiro-replay-of-revision`, para o receptor não descartar como duplicata. Uma nova revisão que chegue antes descarta o replay. |
 | `DELETE /v1/webhooks/{key}` | `pending` vira `cancelled`. Um envio já em trânsito não é desfeito, mas seu resultado é ignorado. |
+
+Todas as ações desta seção e das seguintes são registradas na [auditoria](#auditoria).
+
+## Abortar em lote
+
+```http
+POST /v1/bulk/abort?user_id=42&dry_run=true      → {"dry_run": true, "matched": 12}
+POST /v1/bulk/abort?url_prefix=https://api.cliente.com/hooks
+Content-Type: application/json
+
+{"note": "cliente desativou a integração"}       → {"dry_run": false, "aborted": 12}
+```
+
+Aceita os filtros da listagem (`user_id`, `url_prefix`, `host`, `key_prefix`, `event`,
+`label`...) e só age sobre `pending`. **Sem nenhum filtro a chamada é recusada**, a menos que
+venha `all=true`. As abortadas viram `cancelled` com `finish_reason=aborted`; um envio já em
+trânsito não é desfeito, mas o resultado é ignorado. `/retry` reativa uma delas; um PUT novo
+para a chave também a reabre. `limit` padrão 10.000.
+
+## Exportar para envio externo
+
+`GET /v1/export?<filtros>` devolve as requisições prontas para outro processo enviar, sem mudar
+nada no serviço. NDJSON (uma por linha; a próxima página vem no cabeçalho `x-next-cursor`) ou
+`format=json`. `limit` até 5.000.
+
+```json
+{"key": "42:123", "user_id": "42", "status": "pending", "revision": 3, "source_version": 5,
+ "message_id": "msg_...", "terminal": false, "method": "POST",
+ "url": "https://api.cliente.com/hooks/pedidos",
+ "headers": {"content-type": "application/json", "webhook-id": "msg_...",
+             "webhook-timestamp": "1764900000", "webhook-signature": "v1,...",
+             "x-mensageiro-key": "42:123", "x-mensageiro-revision": "3",
+             "x-mensageiro-source-version": "5"},
+ "body": "{\"order_id\":\"123\",\"task_status\":\"entregue\"}",
+ "success_status_codes": [200]}
+```
+
+- Envie `body` exatamente como está (a assinatura cobre esses bytes).
+- Os cabeçalhos foram assinados no momento da exportação; receptores costumam aceitar alguns
+  minutos de diferença no `webhook-timestamp`. Para enviar mais tarde, peça
+  `include_secret=true` (fica na auditoria) e reassine com qualquer biblioteca Standard Webhooks.
+- O `webhook-id` é o mesmo do serviço: se o serviço também enviar, o receptor deduplica.
+
+`POST /v1/export/handoff?<filtros>` faz o mesmo e **transfere a responsabilidade**: na mesma
+transação, as pendentes e expiradas exportadas viram `cancelled` com `finish_reason=exported`, e
+o worker não as envia mais. Exige filtro (ou `all=true`), aceita `{"note": "..."}` no corpo. Para
+devolver uma ao serviço, `/retry` (mesmo `webhook-id`).
+
+## Pedidos ignorados
+
+| Rota | Efeito |
+|---|---|
+| `GET /v1/ignored` | Lista paginada (`cursor`, `limit`, `include_total`). Filtros: `status` (`ignored`, `released`, `dismissed`), `reason` (`terminal`, `spool_conflict`, `spool_stale`), `user_id`, `key_prefix`, `since`/`until` (última repetição, ms). |
+| `GET /v1/ignored/{id}` | Detalhe com o payload, labels e política do pedido. |
+| `POST /v1/ignored/{id}/release` | Falso positivo: aplica o pedido como nova revisão e agenda o envio. Passa por cima do fechamento terminal e do `source_version`, sem regredir a versão da chave. Corpo opcional `{"note": "..."}`. |
+| `POST /v1/ignored/{id}/dismiss` | Revisado: ignorar estava certo. |
+
+Cada item traz `reason`, `detail` (ex.: "chave fechada pela revisão terminal 3 (delivered)"),
+`current_revision` (revisão da chave quando foi ignorado), `repeat_count`, `received_at`,
+`last_seen_at` e, depois de resolvido, `resolved_at`, `resolved_by` e `release_revision`.
+
+## Relatório de falhas por cliente
+
+`GET /v1/reports/failures?since=<ms>[&until=<ms>][&user_id=42][&kinds=expired,ignored][&include_payload=true]`
+
+Agrupa por `user_id` o que falhou no período, para um processo externo avisar cada cliente
+(exemplo com n8n em [integracao-n8n.md](integracao-n8n.md)). `kinds`: `expired` (padrão),
+`ignored` (padrão; exceto os já liberados), `aborted`, `exported`.
+
+```json
+{"since": 1764500000000, "until": 1765100000000, "kinds": ["expired", "ignored"],
+ "total": 3, "truncated": false,
+ "users": [{"user_id": "42", "total": 2, "counts": {"expired": 1, "ignored": 1},
+            "items": [{"kind": "expired", "key": "42:123", "url": "https://...",
+                       "attempts": 31, "last_status_code": 500, "detail": "HTTP 500",
+                       "at": 1765000000000}, ...]}]}
+```
+
+## Auditoria
+
+`GET /v1/audit?limit=50&cursor=&action=` lista as ações administrativas feitas pela API ou pelo
+painel: `retry`, `replay`, `cancel`, `bulk_retry`, `bulk_abort`, `export_with_secret`,
+`export_handoff`, `release_ignored` e `dismiss_ignored`. Cada item traz `at`, `actor` (impressão
+digital do token, nunca o token), `target` (chave, id ou filtros em JSON), `count` e `note`.
 
 ## Secrets
 
@@ -208,3 +330,10 @@ Exemplo: [`examples/receiver_flask.py`](../examples/receiver_flask.py).
 
 Ver [observabilidade.md](observabilidade.md): `GET /v1/stats/summary`, `GET /v1/stats/groups`,
 `GET /v1/alerts`, `GET /v1/spool`, `GET /metrics`, `GET /health` e `GET /ready`.
+
+## Retenção
+
+Por quanto tempo o detalhe (payload, tentativas, histórico) continua disponível na API e no
+painel depois do desfecho: entregues 7 dias, expirados/cancelados/abortados/exportados 15 dias,
+ignorados 15 dias da última repetição, auditoria 90 dias. Tudo configurável; ver
+[operacao.md](operacao.md#retenção-auto-prune-e-janela-de-deduplicação).
