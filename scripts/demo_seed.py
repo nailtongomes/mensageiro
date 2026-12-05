@@ -109,6 +109,8 @@ def main() -> None:
     call("POST", "/v1/bulk/abort?user_id=105", {"note": "demo: cliente desativou a integração"})
     call("POST", "/v1/export/handoff?user_id=106&format=json", {"note": "demo: envio manual"})
     call("POST", "/v1/webhooks/102:5101/retry")
+    # Testes em produção (D-45): cenários test:// sob o user_id de teste.
+    call("POST", "/v1/test-run")
     print("dados de demonstração criados", file=sys.stderr)
 
 

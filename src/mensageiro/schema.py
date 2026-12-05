@@ -170,6 +170,17 @@ audit_log = Table(
 )
 Index("ix_audit_at", audit_log.c.at)
 
+# Link de painel compartilhado por cliente (D-44): um ativo por user_id; só o hash do token.
+share_links = Table(
+    "share_links",
+    metadata,
+    Column("user_id", String(255), primary_key=True),
+    Column("token_hash", String(64), nullable=False, unique=True),
+    Column("created_at", BigInteger, nullable=False),
+    Column("created_by", String(64), nullable=False),
+    Column("last_used_at", BigInteger, nullable=True),
+)
+
 workers = Table(
     "workers",
     metadata,

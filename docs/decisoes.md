@@ -254,3 +254,28 @@ com invariante quebrada (pedido recusado, duplicidade, cenário com erro) ou com
 segurança novo. Abaixo da meta, aviso. Motivo: o gate relativo (>50%) travava PRs por latência
 de fila sob saturação artificial, num runner com muito ruído, enquanto a vazão real ficava várias
 vezes acima do necessário (FlaskHub: 1 a 3 req/s). Substitui a parte de desempenho de D-24.
+
+## Painel compartilhado e testes em produção
+
+**D-44. Painel compartilhado: um link por `user_id`, com o token na URL.** Para o cliente
+acompanhar as entregas (ou incorporar num iframe do painel interno), `POST /v1/shares/{user_id}`
+gera um link `/share/<token>`. Um só ativo por `user_id`: gerar de novo **substitui** (o anterior
+para na hora) e `DELETE` revoga; as três ações são auditadas. Diferente de D-31, aqui o token vai
+no caminho da URL, porque um iframe não manda `Authorization`. Para compensar: o token só dá
+acesso a uma visão só leitura daquele `user_id`, sem payload, URL completa, secrets nem ações; o
+banco guarda só o SHA-256; o log de acesso grava `/share/***`; a página manda
+`Referrer-Policy: no-referrer`, `Cache-Control: no-store` e `noindex`. Quem pode incorporar é
+configurável (`SHARE_FRAME_ANCESTORS`, padrão `*`: a página não tem nada para clicar, então o
+risco de clickjacking é nenhum). Sem expiração automática: o link vale até ser substituído ou
+revogado. Complementa D-27 (continua sem modelo de usuários) e D-28.
+
+**D-45. Testes em produção com destinos `test://`, sem rede.** O worker resolve `test://ok`,
+`test://status/<código>`, `test://flaky/<n>` e `test://timeout` pelo mesmo caminho de uma entrega
+real (reserva, tentativa, backoff, prazo, registro), mas sem abrir conexão. `POST /v1/test-run`
+(e `mensageiro test-run`) cria uma execução de cenários sob um `user_id` de teste para conferir,
+num serviço em produção, como aparecem entrega, retentativa, expiração e ignorado no painel e no
+link compartilhado. É ligado por padrão (`TEST_DESTINATIONS`): não alcança nada fora do processo.
+Os cenários seguem a retenção normal e contam nas métricas como qualquer entrega: `erro` e
+`timeout` expiram e podem acender os alertas de expiração e de taxa de falha, como um cliente
+real (o que também testa os alertas).
+

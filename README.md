@@ -31,6 +31,10 @@ estava pendente quando chegou `entregue`, só `entregue` é entregue.
   (`POST /v1/webhooks:batch`) para transições em massa, com resultado por item.
 - **Campos protegidos:** `sensitive_paths` guarda valores como códigos de verificação e CPF
   cifrados e mascarados em toda leitura; o destino recebe o valor real.
+- **Painel compartilhado por cliente:** um link único por `user_id`, substituível e revogável,
+  só leitura e sem payload, para o cliente acompanhar as entregas ou incorporar num iframe.
+- **Testes em produção:** destinos `test://` resolvidos sem rede e `POST /v1/test-run` (ou
+  `mensageiro test-run`) para ver entregas, retentativas, expirações e ignorados no painel.
 - Cada PR recebe um relatório de desempenho (base × PR) e segurança; a `main` guarda o
   histórico no branch `metrics`.
 
