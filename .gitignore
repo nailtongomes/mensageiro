@@ -14,3 +14,6 @@ data/
 encryption.key
 .env
 bench/results/raw/
+site/prints/
+site/docs/
+_site/

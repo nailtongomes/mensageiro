@@ -1,0 +1,141 @@
+# Decisões
+
+Registro curto do que já foi decidido e por quê. Antes de mudar um comportamento listado
+aqui, leia o item: se a mudança contraria uma decisão, ela precisa de um item novo que a
+substitua (não edite o antigo em silêncio). Cada item tem um número estável para ser citado em
+PRs e issues.
+
+Formato: **decisão**, motivo, e o que ela implica.
+
+## Contrato e semântica
+
+**D-01. A chave é a identidade do pedido; a versão mais recente vence.**
+Uma linha por chave. Conteúdo novo substitui o pendente; estados intermediários ainda não
+enviados são descartados de propósito. Motivo: o cliente quer o estado atual, não o histórico.
+Implica: não existe fila de eventos por chave; quem precisa de todos os eventos deve usar chaves
+diferentes.
+
+**D-02. Chave recomendada: `{user_id}:{order_id}`, com `user_id` também no campo próprio.**
+A API de origem conhece os dois. O campo `user_id` é indexado e é o eixo de filtros, grupos,
+ações em lote e relatórios; a chave continua sendo um texto livre (`[A-Za-z0-9._:-]`). Se um
+pedido tiver mais de um tipo de webhook independente, acrescente um sufixo (`42:123:pagamento`).
+
+**D-03. A resposta 2xx confirma persistência, não entrega.**
+`200`/`201` depois do commit no banco; `202` depois do `fsync` no spool local. Implica: a origem
+pode esquecer o pedido assim que receber 2xx.
+
+**D-04. Nunca recusar um pedido válido por causa do banco.**
+Lock ou banco fora do ar: o PUT vai para um SQLite auxiliar local e é consolidado depois, em
+ordem. `503` só quando banco e spool falham juntos (ex.: disco cheio). Validação (`400`/`422`)
+e regra de versão (`409`) nunca vão para o spool.
+
+**D-05. `source_version` impede regressão.**
+Maior: aceita. Igual com mesmo conteúdo: repetição. Igual com conteúdo diferente ou menor:
+`409` síncrono. No spool o conflito só aparece na consolidação e vira pedido ignorado (D-12).
+
+**D-06. Pelo menos uma vez, deduplicado pelo receptor.**
+Uma chamada HTTP iniciada não pode ser desfeita, e uma queda do worker pode repetir uma entrega
+com o mesmo `webhook-id`. O receptor deduplica por `webhook-id` e ignora `source_version` menor.
+
+**D-07. Sucesso só com os códigos configurados (padrão: só `200`). Redirecionamento não é
+seguido.**
+
+**D-08. Depois da confirmação do destino, a responsabilidade acabou.**
+Entrega confirmada não é reenviada automaticamente. Reenviar é sempre explícito (`/replay`,
+D-15).
+
+**D-09. Prazo de entrega por revisão (padrão 7 dias), sem pausa automática por falhas.**
+Uma pendente só sai de `pending` por entrega, cancelamento/abort/exportação ou prazo. Nunca é
+apagada por idade enquanto pendente.
+
+## Estado terminal e pedidos ignorados
+
+**D-10. `"terminal": true` fecha a chave.**
+Depois que um PUT terminal é aceito (pendente ou já entregue), PUTs com conteúdo diferente para
+a mesma chave são **ignorados**, mesmo com `source_version` maior ou menor. Motivo: a origem
+pode reenviar um estado antigo que falhou do lado dela (ex.: "falha no pagamento" depois de
+"pago"), e isso não tem mais valor. Repetir o próprio estado terminal é repetição sem efeito;
+repetir o mesmo conteúdo com `terminal: true` marca a chave como terminal sem nova revisão.
+
+**D-11. Ignorar nunca é silencioso.**
+A resposta é `200` com `status: "ignored"`, `ignored: true`, `reason` e `ignored_id` (a origem
+não deve tentar de novo). O pedido completo fica em `ignored_requests` com o motivo; a mesma
+repetição só incrementa `repeat_count`. Aparece no painel (aba Ignorados), em
+`GET /v1/ignored`, no resumo e no relatório de falhas.
+
+**D-12. Conflitos e obsoletos do spool também viram ignorados, no banco principal.**
+Motivos `spool_conflict` (versão antiga) e `spool_stale` (sem versão e mais antigo que a revisão
+atual). Ficam visíveis para todas as réplicas e disparam o alerta `spool_ignored`. Substitui o
+registro local de rejeitados por contêiner (a tabela local continua só como rede de segurança).
+
+**D-13. Falso positivo se resolve liberando.**
+`POST /v1/ignored/{id}/release` aplica o pedido guardado como nova revisão, passando por cima do
+fechamento terminal e da regra de `source_version`, **sem regredir** a versão da chave. A chave
+passa a ter o `terminal` do pedido liberado. `dismiss` marca como revisado. Ambos são auditados.
+
+**D-14. `409` síncrono não é gravado como ignorado.**
+Quem enviou recebeu a resposta e pode corrigir. Só o que a origem não teve como saber (spool,
+terminal) é guardado. É contado na métrica `mensageiro_puts_total{result="conflict"}`.
+
+## Operação administrativa
+
+**D-15. Reativar e reenviar enquanto o payload existir.**
+`/retry` reabre `expired` e `cancelled` (inclusive abortados e exportados) com o mesmo
+`message_id`, para o receptor deduplicar se já tiver recebido. `/replay` reenvia um `delivered`
+com `message_id` novo e `x-mensageiro-replay-of-revision`. Depois da retenção (payload removido)
+é preciso um PUT novo.
+
+**D-16. Ações em lote exigem filtro.**
+`/v1/bulk/abort` e `/v1/export/handoff` recusam a chamada sem nenhum filtro, a menos que venha
+`all=true`. Abortar tem `dry_run=true` para contar antes. Abortado vira `cancelled` com
+`finish_reason=aborted`; um PUT novo reabre a chave como em qualquer cancelamento.
+
+**D-17. Exportar não muda nada; "exportar e assumir" transfere a responsabilidade.**
+`GET /v1/export` devolve requisições prontas (URL, corpo, cabeçalhos Standard Webhooks assinados
+no momento da exportação). `POST /v1/export/handoff` faz o mesmo e, na mesma transação, marca as
+exportadas como `cancelled`/`exported`, para não haver envio duplo. O secret só sai com
+`include_secret=true` (auditado). Cabeçalhos assinados valem pela tolerância do receptor
+(normalmente 5 min); para envio mais tarde, use o secret e reassine.
+
+**D-18. Toda ação administrativa vinda da API é auditada.**
+Retry, replay, cancelamento, retry/abort em lote, exportação com secret ou com transferência,
+liberar/descartar ignorado. Quem = impressão digital do token (`token:` + 10 hex do SHA-256),
+nunca o token. Retenção própria (D-20).
+
+## Retenção e prestação de contas
+
+**D-19. Retenção do detalhe por desfecho, configurável.**
+Entregues: 7 dias (`RETENTION_DELIVERED_SECONDS`). Expirados, cancelados, abortados e
+exportados: 15 dias (`RETENTION_FAILED_SECONDS`). Ignorados: 15 dias contados da última
+repetição (`RETENTION_IGNORED_SECONDS`). Depois disso a chave é compactada: some payload,
+tentativas, labels e histórico; ficam chave, `user_id`, status, versão e hash até a janela de
+deduplicação (30 dias). A janela precisa ser maior ou igual às retenções (validado na partida).
+
+**D-20. Auditoria por 90 dias** (`AUDIT_RETENTION_SECONDS`).
+
+**D-21. API primeiro.**
+Tudo que o painel mostra ou faz existe como endpoint JSON documentado. Monitoramento externo e
+automações (ex.: n8n toda segunda pedindo `/v1/reports/failures` e mandando e-mail a cada
+cliente) não dependem do painel. O serviço não envia e-mail nem guarda contatos de clientes.
+
+## Arquitetura e manutenção
+
+**D-22. Python + FastAPI, SQLite por padrão, PostgreSQL para crescer; sem Redis nem broker.**
+A mesma suíte de testes roda nos dois bancos. SQLite: uma instância, volume local.
+
+**D-23. Mudança de esquema só por migration Alembic nova**, nunca editando uma existente;
+`test_schema_matches_migrations` garante que `schema.py` e migrations batem.
+
+**D-24. Cada PR mede desempenho (base × PR no mesmo runner) e segurança**, e falha em regressão
+grosseira (>50%), invariante quebrada ou achado de segurança novo. A `main` guarda o histórico no
+branch `metrics`.
+
+**D-25. Prints do painel são gerados por automação**, nunca à mão: `scripts/screenshots.py`
+com dados de `scripts/demo_seed.py`; publicados no GitHub Pages a cada merge e anexados como
+artefato em PRs que mexem no painel.
+
+**D-26. O painel é um único HTML sem build nem dependências externas** (CSP `default-src
+'self'`). O token fica no `localStorage` do navegador.
+
+**D-27. Sem modelo de usuários no serviço.** Acesso por tokens de API (vários, para rotação).
+Uma segunda barreira para o painel fica na borda (ex.: Cloudflare Access).

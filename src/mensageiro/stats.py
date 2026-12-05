@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
-from sqlalchemy import case, func, select, text
+from sqlalchemy import case, func, or_, select, text
 
-from .repository import CANCELLED, DELIVERED, EXPIRED, PENDING, Filters, Repository
-from .schema import attempts, labels, webhooks, workers
+from .repository import (
+    CANCELLED,
+    DELIVERED,
+    EXPIRED,
+    PENDING,
+    Filters,
+    Repository,
+    situation_expr,
+)
+from .schema import attempts, ignored, labels, webhooks, workers
 
+REPORT_KINDS = ("expired", "aborted", "exported", "ignored")
 GROUP_SORTS = ("pending", "failing", "expired", "total", "oldest_pending_age", "delivered")
 
 
@@ -124,6 +134,39 @@ class Stats:
             created_window = conn.execute(
                 select(func.count()).where(webhooks.c.revision_created_at >= window_start)
             ).scalar_one()
+            day_ago = now - 86_400_000
+            ign = (
+                conn.execute(
+                    select(
+                        func.sum(case((ignored.c.status == "ignored", 1), else_=0)).label(
+                            "awaiting_review"
+                        ),
+                        func.sum(case((ignored.c.last_seen_at >= window_start, 1), else_=0)).label(
+                            "window"
+                        ),
+                        func.sum(
+                            case(
+                                (
+                                    (ignored.c.status == "ignored")
+                                    & ignored.c.reason.in_(("spool_conflict", "spool_stale"))
+                                    & (ignored.c.last_seen_at >= day_ago),
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ).label("spool_last_24h"),
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            ignored_by_reason: dict[str, int] = dict(
+                conn.execute(
+                    select(ignored.c.reason, func.count())
+                    .where(ignored.c.status == "ignored")
+                    .group_by(ignored.c.reason)
+                ).all()
+            )
             worker_rows = (
                 conn.execute(select(workers).order_by(workers.c.heartbeat_at.desc()))
                 .mappings()
@@ -176,6 +219,18 @@ class Stats:
                     "p99": _percentile(lags, 0.99),
                 },
             },
+            "ignored": {
+                "awaiting_review": int(ign["awaiting_review"] or 0),
+                "in_window": int(ign["window"] or 0),
+                "spool_last_24h": int(ign["spool_last_24h"] or 0),
+                "by_reason": {k: int(v) for k, v in ignored_by_reason.items()},
+            },
+            "retention_seconds": {
+                "delivered": self.settings.retention_delivered_seconds,
+                "failed": self.settings.retention_failed_seconds,
+                "ignored": self.settings.retention_ignored_seconds,
+                "audit": self.settings.audit_retention_seconds,
+            },
             "workers": [
                 {
                     "id": w["id"],
@@ -199,7 +254,8 @@ class Stats:
         sort: str = "pending",
         only_problems: bool = False,
     ) -> dict[str, Any]:
-        """Agrupa por ``host``, ``event``, ``status`` ou ``label:<nome>`` (ex.: label:user_id)."""
+        """Agrupa por ``host``, ``event``, ``status``, ``situation``, ``user_id``,
+        ``status_code`` (último HTTP), ``finish_reason`` ou ``label:<nome>``."""
         now = self.clock.now_ms()
         conds = self.repo.filter_conditions(f)
         source: Any = webhooks
@@ -209,6 +265,14 @@ class Stats:
             dim = webhooks.c.event
         elif by == "status":
             dim = webhooks.c.status
+        elif by == "situation":
+            dim = situation_expr()
+        elif by == "user_id":
+            dim = webhooks.c.user_id
+        elif by == "status_code":
+            dim = webhooks.c.last_status_code
+        elif by == "finish_reason":
+            dim = webhooks.c.finish_reason
         elif by.startswith("label:") and len(by) > 6:
             name = by[6:]
             source = webhooks.join(
@@ -216,25 +280,41 @@ class Stats:
             )
             dim = labels.c.value
         else:
-            raise ValueError("by deve ser host, event, status ou label:<nome>")
+            raise ValueError(
+                "by deve ser host, event, status, situation, user_id, status_code, "
+                "finish_reason ou label:<nome>"
+            )
         if sort not in GROUP_SORTS:
             raise ValueError(f"sort deve ser um de {', '.join(GROUP_SORTS)}")
 
-        pending = webhooks.c.status == PENDING
+        # Subconsulta com a dimensão já calculada: o GROUP BY usa só a coluna resultante (o
+        # PostgreSQL recusa agrupar por uma expressão com parâmetros repetidos).
+        base = (
+            select(
+                webhooks.c.status,
+                webhooks.c.attempts,
+                webhooks.c.revision_created_at,
+                webhooks.c.last_error,
+                dim.label("g"),
+            )
+            .select_from(source)
+            .where(*conds)
+            .subquery()
+        )
+        t = base.c
+        pending = t.status == PENDING
         stuck_ms = now - self.settings.alert_stuck_pending_seconds * 1000
         cols = {
             "total": func.count(),
             "pending": func.sum(case((pending, 1), else_=0)),
-            "delivered": func.sum(case((webhooks.c.status == DELIVERED, 1), else_=0)),
-            "expired": func.sum(case((webhooks.c.status == EXPIRED, 1), else_=0)),
-            "cancelled": func.sum(case((webhooks.c.status == CANCELLED, 1), else_=0)),
-            "failing": func.sum(case((pending & (webhooks.c.attempts > 0), 1), else_=0)),
-            "stuck": func.sum(
-                case((pending & (webhooks.c.revision_created_at <= stuck_ms), 1), else_=0)
-            ),
-            "max_attempts": func.max(case((pending, webhooks.c.attempts), else_=0)),
-            "oldest_pending": func.min(case((pending, webhooks.c.revision_created_at), else_=None)),
-            "last_error": func.max(case((pending, webhooks.c.last_error), else_=None)),
+            "delivered": func.sum(case((t.status == DELIVERED, 1), else_=0)),
+            "expired": func.sum(case((t.status == EXPIRED, 1), else_=0)),
+            "cancelled": func.sum(case((t.status == CANCELLED, 1), else_=0)),
+            "failing": func.sum(case((pending & (t.attempts > 0), 1), else_=0)),
+            "stuck": func.sum(case((pending & (t.revision_created_at <= stuck_ms), 1), else_=0)),
+            "max_attempts": func.max(case((pending, t.attempts), else_=0)),
+            "oldest_pending": func.min(case((pending, t.revision_created_at), else_=None)),
+            "last_error": func.max(case((pending, t.last_error), else_=None)),
         }
         sort_expr = {
             "pending": cols["pending"],
@@ -245,15 +325,10 @@ class Stats:
             "oldest_pending_age": func.coalesce(cols["oldest_pending"], now),
         }[sort]
         order = sort_expr.asc() if sort == "oldest_pending_age" else sort_expr.desc()
-        stmt = (
-            select(dim.label("group"), *[c.label(n) for n, c in cols.items()])
-            .select_from(source)
-            .where(*conds)
-            .group_by(dim)
-        )
+        stmt = select(t.g.label("group"), *[c.label(n) for n, c in cols.items()]).group_by(t.g)
         if only_problems:
             stmt = stmt.having((cols["failing"] > 0) | (cols["expired"] > 0) | (cols["stuck"] > 0))
-        stmt = stmt.order_by(order, dim).limit(limit)
+        stmt = stmt.order_by(order, t.g).limit(limit)
 
         with self.db.read() as conn:
             rows = conn.execute(stmt).mappings().all()
@@ -303,3 +378,132 @@ class Stats:
                 )
             items.append(item)
         return {"by": by, "sort": sort, "items": items}
+
+    # ------------------------------------------------------------ Relatório de falhas
+    def failures_report(
+        self,
+        since: int,
+        until: int | None = None,
+        user_id: str | None = None,
+        kinds: list[str] | None = None,
+        limit: int = 1_000,
+        include_payload: bool = False,
+    ) -> dict[str, Any]:
+        """Falhas do período agrupadas por ``user_id`` (para avisar cada cliente).
+
+        ``expired``: o destino não confirmou dentro do prazo. ``aborted``/``exported``: ações
+        administrativas. ``ignored``: pedidos não aplicados (ex.: chave fechada por estado
+        terminal), exceto os já liberados.
+        """
+        kinds = kinds or ["expired", "ignored"]
+        until = until if until is not None else self.clock.now_ms() + 1
+        items: list[dict[str, Any]] = []
+        with self.db.read() as conn:
+            wh_kinds = [k for k in kinds if k != "ignored"]
+            if wh_kinds:
+                kind_conds = []
+                if "expired" in wh_kinds:
+                    kind_conds.append(webhooks.c.status == EXPIRED)
+                reasons = [k for k in wh_kinds if k in ("aborted", "exported")]
+                if reasons:
+                    kind_conds.append(
+                        (webhooks.c.status == CANCELLED) & webhooks.c.finish_reason.in_(reasons)
+                    )
+                conds = [
+                    or_(*kind_conds),
+                    webhooks.c.finished_at >= since,
+                    webhooks.c.finished_at < until,
+                ]
+                if user_id is not None:
+                    conds.append(webhooks.c.user_id == user_id)
+                cols = [
+                    webhooks.c.key,
+                    webhooks.c.user_id,
+                    webhooks.c.status,
+                    webhooks.c.finish_reason,
+                    webhooks.c.url,
+                    webhooks.c.event,
+                    webhooks.c.revision,
+                    webhooks.c.source_version,
+                    webhooks.c.attempts,
+                    webhooks.c.last_status_code,
+                    webhooks.c.last_error,
+                    webhooks.c.finished_at,
+                ]
+                if include_payload:
+                    cols.append(webhooks.c.payload)
+                for r in conn.execute(
+                    select(*cols)
+                    .where(*conds)
+                    .order_by(webhooks.c.finished_at.desc())
+                    .limit(limit + 1)
+                ).mappings():
+                    item = {
+                        "kind": "expired" if r["status"] == EXPIRED else r["finish_reason"],
+                        "key": r["key"],
+                        "user_id": r["user_id"],
+                        "url": r["url"],
+                        "event": r["event"],
+                        "revision": r["revision"],
+                        "source_version": r["source_version"],
+                        "attempts": r["attempts"],
+                        "last_status_code": r["last_status_code"],
+                        "detail": r["last_error"]
+                        if r["status"] == EXPIRED
+                        else f"{r['finish_reason']} pelo painel/API",
+                        "at": r["finished_at"],
+                    }
+                    if include_payload:
+                        item["payload"] = json.loads(r["payload"]) if r["payload"] else None
+                    items.append(item)
+            if "ignored" in kinds:
+                conds = [
+                    ignored.c.status != "released",
+                    ignored.c.last_seen_at >= since,
+                    ignored.c.last_seen_at < until,
+                ]
+                if user_id is not None:
+                    conds.append(ignored.c.user_id == user_id)
+                for r in conn.execute(
+                    select(ignored)
+                    .where(*conds)
+                    .order_by(ignored.c.last_seen_at.desc())
+                    .limit(limit + 1)
+                ).mappings():
+                    item = {
+                        "kind": "ignored",
+                        "id": r["id"],
+                        "key": r["key"],
+                        "user_id": r["user_id"],
+                        "url": r["url"],
+                        "event": r["event"],
+                        "source_version": r["source_version"],
+                        "reason": r["reason"],
+                        "detail": r["detail"],
+                        "repeat_count": r["repeat_count"],
+                        "review_status": r["status"],
+                        "at": r["last_seen_at"],
+                    }
+                    if include_payload:
+                        item["payload"] = json.loads(r["payload"])
+                    items.append(item)
+        items.sort(key=lambda x: x["at"], reverse=True)
+        truncated = len(items) > limit
+        items = items[:limit]
+        users: dict[str | None, dict[str, Any]] = {}
+        for item in items:
+            group = users.setdefault(
+                item["user_id"],
+                {"user_id": item["user_id"], "total": 0, "counts": {}, "items": []},
+            )
+            group["total"] += 1
+            group["counts"][item["kind"]] = group["counts"].get(item["kind"], 0) + 1
+            group["items"].append(item)
+        return {
+            "since": since,
+            "until": until,
+            "kinds": kinds,
+            "total": len(items),
+            "truncated": truncated,
+            "users": sorted(users.values(), key=lambda g: (-g["total"], str(g["user_id"]))),
+        }

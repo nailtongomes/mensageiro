@@ -10,17 +10,29 @@ externos (Grafana, Metabase, Uptime Kuma, planilhas) sem depender do `/dashboard
   expirar, idade da pendente mais antiga, entregues e expiradas na janela, taxa de falha,
   atraso p95 até a entrega, latência HTTP p95 e tamanho do banco.
 - Alertas ativos, com o horário de início.
-- Agrupamento por destino, evento, status ou qualquer label (ex.: `label:user_id`), ordenável
-  por pendentes, falhas, expiradas ou idade, com a opção "só com problemas". Clicar num grupo
-  filtra a lista.
-- Lista filtrável e um detalhe por chave, com payload, tentativas (código, erro, trecho da
-  resposta), revisões e botões de tentar agora, replay e cancelar.
+- Agrupamento por situação, usuário (`user_id`), destino, último código HTTP, evento, status ou
+  qualquer label, ordenável e com a opção "só com problemas". Os grupos respeitam os filtros da
+  lista; clicar num grupo filtra a lista.
+- Aba **Webhooks**: lista paginada (25 por página, com total) e filtros por período, status,
+  situação, `user_id`, prefixo de URL, chave, evento, host, label e flag terminal. Ações para o
+  filtro atual: tentar pendentes agora, abortar pendentes (conta antes e pede uma nota),
+  exportar NDJSON e exportar assumindo o envio.
+- Detalhe por chave: payload, tentativas (código, erro, trecho da resposta), revisões (com a
+  marca de terminal) e botões de tentar agora, reativar (expirado/cancelado), replay e cancelar.
+- Aba **Ignorados**: pedidos não aplicados, com motivo, detalhe e repetições; liberar (falso
+  positivo) ou descartar.
+- Aba **Auditoria**: quem fez cada ação administrativa, quando, sobre o quê e com qual nota.
+
+Prints atualizados automaticamente: [GitHub Pages do projeto](https://nailtongomes.github.io/mensageiro/).
 
 O token fica no `localStorage` do navegador. O painel atualiza a cada 10 s.
 
 ## Endpoints
 
 ### `GET /v1/stats/summary?window=3600`
+
+Além do abaixo, traz `ignored` (`awaiting_review`, `in_window`, `spool_last_24h`, `by_reason`) e
+`retention_seconds` (retenções configuradas).
 
 ```json
 {
@@ -38,27 +50,32 @@ O token fica no `localStorage` do navegador. O painel atualiza a cada 10 s.
 
 ### `GET /v1/stats/groups`
 
-Parâmetros: `by` (`host`, `event`, `status` ou `label:<nome>`), `sort` (`pending`, `failing`,
-`expired`, `total`, `delivered`, `oldest_pending_age`), `only_problems`, `limit`, e os mesmos
-filtros da listagem (`status`, `label`, `event`, `host`...).
+Parâmetros: `by` (`situation`, `user_id`, `host`, `status_code`, `finish_reason`, `event`,
+`status` ou `label:<nome>`), `sort` (`pending`, `failing`, `expired`, `total`, `delivered`,
+`oldest_pending_age`), `only_problems`, `limit`, e os mesmos filtros da listagem (`status`,
+`situation`, `user_id`, `url_prefix`, `label`, `event`, `host`...).
 
 Perguntas comuns:
 
 | Pergunta | Chamada |
 |---|---|
-| Quantos webhooks o usuário 42 tem para receber? | `/v1/stats/groups?by=label:user_id&status=pending&label=user_id:42` |
-| Quais usuários têm mais pendências? | `/v1/stats/groups?by=label:user_id&status=pending&sort=pending` |
+| Quais são as principais situações agora? | `/v1/stats/groups?by=situation&sort=total` |
+| Quantos webhooks o usuário 42 tem para receber? | `/v1/webhooks?user_id=42&status=pending&include_total=true&limit=1` |
+| Quais usuários têm mais pendências? | `/v1/stats/groups?by=user_id&status=pending&sort=pending` |
+| Que códigos HTTP os destinos estão devolvendo? | `/v1/stats/groups?by=status_code&situation=retrying` |
 | Que tipo de evento não está sendo entregue? | `/v1/stats/groups?by=event&only_problems=true&sort=failing` |
 | Quais clientes (destinos) estão com anomalia? | `/v1/stats/groups?by=host&only_problems=true&sort=failing` |
-| Quem acumulou expirações? | `/v1/stats/groups?by=label:user_id&sort=expired` |
+| Quem acumulou expirações? | `/v1/stats/groups?by=user_id&sort=expired` |
+| O que falhou na última semana, por cliente? | `/v1/reports/failures?since=<ms>` (ver [api.md](api.md#relatório-de-falhas-por-cliente)) |
 
 Cada grupo traz `total`, `pending`, `delivered`, `expired`, `cancelled`, `failing` (pendentes
 com falha), `stuck` (pendentes há mais de `ALERT_STUCK_PENDING_SECONDS`), `max_attempts`,
 `oldest_pending_age_seconds`, `sample_error` e `problem`. Com `by=host`, vem também `recent`:
 tentativas, falhas e último sucesso na janela de alerta.
 
-Contagens por label refletem chaves dentro da retenção: após `TERMINAL_RETENTION_SECONDS` as
-labels de chaves finalizadas são removidas.
+Contagens por label refletem chaves dentro da retenção: depois de `RETENTION_DELIVERED_SECONDS`
+(entregues) ou `RETENTION_FAILED_SECONDS` (demais) as labels de chaves finalizadas são removidas.
+`user_id` é coluna própria e continua no registro mínimo até a janela de deduplicação.
 
 ### `GET /v1/alerts`
 
@@ -87,7 +104,8 @@ Kuma procurando `"status":"ok"`).
 | `db_size` | aviso | Banco acima de 5 GiB | `ALERT_DB_SIZE_BYTES` |
 | `database_unavailable` | crítico | O banco principal não respondeu; pedidos novos vão para o spool | — |
 | `spool_backlog` | aviso/crítico | Pedidos no spool local há mais de 60s (crítico com 600s) | `ALERT_SPOOL_AGE_SECONDS` |
-| `spool_rejected` | aviso | Pedidos do spool rejeitados na consolidação nas últimas 24h | — |
+| `spool_ignored` | aviso | Pedidos aceitos pelo spool (202) que viraram ignorados na consolidação nas últimas 24h (versão antiga ou obsoletos); revise em `GET /v1/ignored` | — |
+| `spool_rejected` | aviso | Rede de segurança: entrada do spool recusada por outro motivo (registro local do contêiner, `GET /v1/spool`) | — |
 
 O worker grava o início de cada alerta (`since`) e, se configurado, notifica por webhook (ver
 [operacao.md](operacao.md#alertas-no-celular)).

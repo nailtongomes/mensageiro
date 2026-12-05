@@ -1,0 +1,81 @@
+name: pages
+
+# Prints automáticos do painel com dados de demonstração e site com a documentação.
+# Em PR: gera os prints e anexa como artefato (para ver o que mudou no painel).
+# Na main: publica no GitHub Pages (Settings › Pages › Source: GitHub Actions).
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "src/mensageiro/dashboard/**"
+      - "src/mensageiro/api/**"
+      - "scripts/screenshots.*"
+      - "scripts/demo_seed.py"
+      - "site/**"
+      - "docs/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: prints e site
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --frozen --no-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Playwright (Chromium)
+        run: |
+          npm install --prefix "$RUNNER_TEMP/pw" --no-save --no-audit --no-fund playwright@1.63.0
+          "$RUNNER_TEMP/pw/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Prints do painel
+        env:
+          NODE_PATH: ${{ runner.temp }}/pw/node_modules
+        run: uv run --no-dev python scripts/screenshots.py site/prints
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prints-do-painel
+          path: site/prints
+          retention-days: 14
+      - name: Montar o site
+        run: |
+          mkdir -p site/docs
+          cp docs/*.md site/docs/
+          # Links para fora de docs/ apontam para o GitHub.
+          sed -i -E 's#\]\(\.\./([^)]+)\)#](https://github.com/${{ github.repository }}/blob/main/\1)#g' site/docs/*.md
+          # As docs têm exemplos com {{ }} (n8n, GitHub Actions): o Liquid não deve interpretá-los.
+          for f in site/docs/*.md; do
+            { echo '{% raw %}'; cat "$f"; echo '{% endraw %}'; } > "$f.tmp" && mv "$f.tmp" "$f"
+          done
+      - uses: actions/jekyll-build-pages@v1
+        with:
+          source: ./site
+          destination: ./_site
+      - uses: actions/upload-pages-artifact@v3
+
+  deploy:
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

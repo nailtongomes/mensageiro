@@ -1,0 +1,55 @@
+# Exemplo para rodar localmente em um comando:
+#
+#   docker compose up -d                      # mensageiro + receptor de demonstração
+#   docker compose --profile demo run --rm seed   # (opcional) popula com dados de exemplo
+#   abra http://localhost:8080/dashboard  (token: o valor de MENSAGEIRO_TOKEN abaixo)
+#
+# Para produção, veja deploy/compose.sqlite.yml (Caddy + Cloudflare Tunnel) ou
+# deploy/compose.postgres.yml, e defina tokens e chave de criptografia de verdade.
+x-token: &token ${MENSAGEIRO_TOKEN:-troque-este-token}
+
+services:
+  mensageiro:
+    image: ghcr.io/nailtongomes/mensageiro:latest
+    build: .                       # `docker compose up --build` usa o código local
+    command: ["serve"]
+    restart: unless-stopped
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      MENSAGEIRO_API_TOKENS: *token
+      MENSAGEIRO_DATABASE_URL: sqlite:////data/mensageiro.db
+      # Retenção para prestação de contas (padrões mostrados):
+      MENSAGEIRO_RETENTION_DELIVERED_SECONDS: "604800"   # entregues: 7 dias
+      MENSAGEIRO_RETENTION_FAILED_SECONDS: "1296000"     # expirados/abortados/exportados: 15 dias
+      MENSAGEIRO_RETENTION_IGNORED_SECONDS: "1296000"    # ignorados: 15 dias
+    volumes:
+      - mensageiro-data:/data      # banco, spool local e chave de criptografia gerada
+    stop_grace_period: 30s
+
+  # Recebe os webhooks e imprime cada entrega: `docker compose logs -f receiver`.
+  # Caminho com /falha responde 500; com /lento demora 3s.
+  receiver:
+    image: python:3.13-slim
+    command: ["python", "/app/demo_receiver.py"]
+    restart: unless-stopped
+    environment:
+      PORT: "9000"
+    volumes:
+      - ./examples/demo_receiver.py:/app/demo_receiver.py:ro
+
+  # Dados de demonstração (pedidos entregues, falhando, ignorados, abortados, exportados).
+  seed:
+    profiles: ["demo"]
+    image: python:3.13-slim
+    command:
+      - python
+      - /app/demo_seed.py
+      - --api=http://mensageiro:8080
+      - --token=${MENSAGEIRO_TOKEN:-troque-este-token}
+      - --receiver=http://receiver:9000
+    volumes:
+      - ./scripts/demo_seed.py:/app/demo_seed.py:ro
+    depends_on: [mensageiro, receiver]
+
+volumes:
+  mensageiro-data:

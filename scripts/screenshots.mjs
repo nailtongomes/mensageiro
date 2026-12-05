@@ -1,0 +1,69 @@
+// Prints do painel com dados de demonstração. Chamado por scripts/screenshots.py.
+// Uso: node scripts/screenshots.mjs <base_url> <token> <pasta_saida>
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const { chromium } = require("playwright");
+
+const [base, token, out] = process.argv.slice(2);
+const browser = await chromium.launch();
+const errors = [];
+
+async function page(colorScheme = "light") {
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, colorScheme });
+  await ctx.addInitScript((t) => window.localStorage.setItem("mensageiro.token", t), token);
+  const p = await ctx.newPage();
+  p.on("pageerror", (e) => errors.push(String(e)));
+  p.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+  return p;
+}
+async function ready(p, path = "/dashboard") {
+  await p.goto(base + path);
+  await p.waitForSelector("#kpis .kpi");
+  await p.waitForSelector("#list tr");
+  await p.waitForTimeout(400);
+}
+
+const p = await page();
+await ready(p);
+await p.screenshot({ path: `${out}/painel.png`, fullPage: true });
+
+await p.selectOption("#g-by", "user_id");
+await p.waitForTimeout(400);
+await p.fill("#f-user", "102");
+await p.click("#f-apply");
+await p.waitForTimeout(500);
+await p.locator("#tab-webhooks").scrollIntoViewIfNeeded();
+await p.screenshot({ path: `${out}/filtro-usuario.png`, fullPage: true });
+
+await p.click("#f-clear");
+await p.waitForTimeout(300);
+await p.evaluate(() => openDetail("107:5601"));
+await p.waitForSelector("#drawer.open");
+await p.waitForTimeout(300);
+await p.screenshot({ path: `${out}/detalhe.png` });
+await p.evaluate(() => document.getElementById("drawer").classList.remove("open"));
+
+await p.click('.tabs button[data-tab="ignored"]');
+await p.selectOption("#i-status", "");
+await p.click("#i-apply");
+await p.waitForSelector("#ignored tr td");
+await p.waitForTimeout(300);
+await p.locator(".tabs").scrollIntoViewIfNeeded();
+await p.screenshot({ path: `${out}/ignorados.png` });
+
+await p.click('.tabs button[data-tab="audit"]');
+await p.waitForSelector("#audit tr td");
+await p.waitForTimeout(300);
+await p.locator(".tabs").scrollIntoViewIfNeeded();
+await p.screenshot({ path: `${out}/auditoria.png` });
+
+const dark = await page("dark");
+await ready(dark);
+await dark.screenshot({ path: `${out}/painel-escuro.png` });
+
+await browser.close();
+if (errors.length) {
+  console.error("erros no navegador:\n" + errors.join("\n"));
+  process.exit(1);
+}
+console.log("prints em " + out);

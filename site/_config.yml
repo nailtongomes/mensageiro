@@ -1,0 +1,12 @@
+title: mensageiro
+description: Fila persistente de webhooks com sobrescrita por chave
+theme: jekyll-theme-primer
+plugins:
+  - jekyll-relative-links
+relative_links:
+  enabled: true
+  collections: false
+exclude:
+  - README.md
+optional_front_matter:
+  remove_originals: true

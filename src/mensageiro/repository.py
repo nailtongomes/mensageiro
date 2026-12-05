@@ -7,18 +7,24 @@ Qualquer mudança no que deve ser entregue (nova revisão, replay, cancelamento)
 
 from __future__ import annotations
 
+import builtins
 import json
+import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import (
     Connection,
     and_,
     bindparam,
+    case,
     delete,
     exists,
     func,
     insert,
+    literal_column,
     not_,
     or_,
     select,
@@ -31,14 +37,35 @@ from .config import Settings
 from .crypto import SecretBox, generate_secret, new_message_id, new_token
 from .db import Database
 from .hashing import content_hash, encode_payload, normalize_url, url_host
+from .headers import delivery_headers
 from .policy import DeliveryOverrides, Policy, backoff_seconds, resolve
-from .schema import attempts, labels, revisions, webhooks
+from .schema import attempts, audit_log, ignored, labels, revisions, webhooks
 
 PENDING = "pending"
 DELIVERED = "delivered"
 EXPIRED = "expired"
 CANCELLED = "cancelled"
 STATUSES = (PENDING, DELIVERED, EXPIRED, CANCELLED)
+
+# Situação: status + motivo, para agrupar e filtrar o que importa olhar.
+SITUATIONS = (
+    "pending",
+    "retrying",
+    "delivered",
+    "expired",
+    "expired:ttl",
+    "expired:max_attempts",
+    "cancelled",
+    "aborted",
+    "exported",
+)
+
+# Motivos de um pedido ignorado.
+IGNORED_TERMINAL = "terminal"  # a chave já recebeu um estado terminal
+IGNORED_SPOOL_CONFLICT = "spool_conflict"  # source_version antiga, detectada na consolidação
+IGNORED_SPOOL_STALE = "spool_stale"  # sem source_version e mais antigo que a revisão atual
+IGNORED_REASONS = (IGNORED_TERMINAL, IGNORED_SPOOL_CONFLICT, IGNORED_SPOOL_STALE)
+IGNORED_STATUSES = ("ignored", "released", "dismissed")
 
 
 class ServiceError(Exception):
@@ -76,8 +103,13 @@ class PutRequest:
     labels: dict[str, str] | None = None
     delivery: DeliveryOverrides | None = None
     secret: str | None = None
+    user_id: str | None = None
+    # Estado terminal da origem: depois de aceito, a chave ignora PUTs com conteúdo diferente.
+    terminal: bool = False
     # Quando veio do spool: instante em que o serviço recebeu o pedido original.
     received_at: int | None = None
+    # Liberação manual de um ignorado: passa por cima do fechamento terminal e do source_version.
+    force: bool = False
 
 
 @dataclass
@@ -89,8 +121,10 @@ class PutResult:
     created: bool
     source_version: int | None
     message_id: str
-    # Entrada do spool descartada porque o banco já tem uma revisão posterior a ela.
-    stale: bool = False
+    # Pedido não aplicado e registrado em ignored_requests (motivo em ``reason``).
+    ignored: bool = False
+    reason: str | None = None
+    ignored_id: int | None = None
 
 
 @dataclass
@@ -138,6 +172,74 @@ class Filters:
     created_before: int | None = None
     updated_after: int | None = None
     updated_before: int | None = None
+    user_id: str | None = None
+    url_prefix: str | None = None
+    situation: list[str] = field(default_factory=list)
+    terminal: bool | None = None
+    finished_after: int | None = None
+    finished_before: int | None = None
+
+    def is_empty(self) -> bool:
+        return self == Filters()
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def situation_of(status: str, attempts_: int, finish_reason: str | None) -> str:
+    if status == PENDING:
+        return "retrying" if attempts_ else "pending"
+    if status == EXPIRED:
+        return f"expired:{finish_reason or 'ttl'}"
+    if status == CANCELLED and finish_reason in ("aborted", "exported"):
+        return finish_reason
+    return status
+
+
+def situation_expr() -> Any:
+    """Mesma regra de ``situation_of`` em SQL (para agrupar). Literais inline: o PostgreSQL
+    exige que a expressão do GROUP BY seja textualmente igual à do SELECT."""
+    return case(
+        (and_(webhooks.c.status == PENDING, webhooks.c.attempts > 0), literal_column("'retrying'")),
+        (webhooks.c.status == PENDING, literal_column("'pending'")),
+        (
+            webhooks.c.status == EXPIRED,
+            literal_column("'expired:'")
+            + func.coalesce(webhooks.c.finish_reason, literal_column("'ttl'")),
+        ),
+        (
+            and_(
+                webhooks.c.status == CANCELLED,
+                webhooks.c.finish_reason.in_(("aborted", "exported")),
+            ),
+            webhooks.c.finish_reason,
+        ),
+        else_=webhooks.c.status,
+    )
+
+
+def _situation_condition(name: str) -> Any:
+    pending = webhooks.c.status == PENDING
+    if name == "pending":
+        return and_(pending, webhooks.c.attempts == 0)
+    if name == "retrying":
+        return and_(pending, webhooks.c.attempts > 0)
+    if name == "expired":
+        return webhooks.c.status == EXPIRED
+    if name.startswith("expired:"):
+        return and_(webhooks.c.status == EXPIRED, webhooks.c.finish_reason == name[8:])
+    if name in ("aborted", "exported"):
+        return and_(webhooks.c.status == CANCELLED, webhooks.c.finish_reason == name)
+    if name == "cancelled":
+        return and_(
+            webhooks.c.status == CANCELLED,
+            or_(
+                webhooks.c.finish_reason.is_(None),
+                webhooks.c.finish_reason.not_in(("aborted", "exported")),
+            ),
+        )
+    return webhooks.c.status == name
 
 
 # Statements pré-montados para os caminhos quentes: o SQLAlchemy calcula a chave de cache
@@ -183,6 +285,8 @@ _NEW_REVISION_COLUMNS = (
     "compacted",
     "event",
     "secret_enc",
+    "user_id",
+    "terminal",
 )
 _UPDATE_NEW_REVISION = (
     update(webhooks)
@@ -259,6 +363,7 @@ class Repository:
         url = normalize_url(req.url)
         digest = content_hash(url, req.payload)
         policy_json = req.delivery.to_json() if req.delivery else None
+        terminal = 1 if req.terminal else 0
 
         row = conn.execute(_SELECT_BY_KEY, {"p_key": req.key}).mappings().first()
 
@@ -270,6 +375,7 @@ class Repository:
                 _INSERT_WEBHOOK,
                 {
                     "key": req.key,
+                    "user_id": req.user_id,
                     "status": PENDING,
                     "revision": 1,
                     "source_version": req.source_version,
@@ -288,6 +394,7 @@ class Repository:
                     "created_at": now,
                     "updated_at": now,
                     "compacted": 0,
+                    "terminal": terminal,
                 },
             ).scalar_one()
             if req.labels:
@@ -299,39 +406,75 @@ class Repository:
                     ],
                 )
             self._add_revision(
-                conn, webhook_id, 1, req.source_version, digest, message_id, "revision", now
+                conn,
+                webhook_id,
+                1,
+                req.source_version,
+                digest,
+                message_id,
+                "revision",
+                now,
+                terminal,
             )
             return PutResult(req.key, 1, PENDING, True, True, req.source_version, message_id)
 
         current_sv = row["source_version"]
         same_content = row["content_hash"] == digest
-        if current_sv is not None:
+
+        def ignore(reason: str, detail: str) -> PutResult:
+            ignored_id = self._record_ignored(conn, req, row, url, digest, reason, detail, now)
+            return PutResult(
+                req.key,
+                row["revision"],
+                "ignored",
+                False,
+                False,
+                current_sv,
+                row["message_id"],
+                ignored=True,
+                reason=reason,
+                ignored_id=ignored_id,
+            )
+
+        if row["terminal"] and not same_content and not req.force:
+            # A origem já sinalizou um estado final para esta chave: um reenvio atrasado de um
+            # estado anterior (ex.: falha depois de entregue) não tem mais valor.
+            return ignore(
+                IGNORED_TERMINAL,
+                f"chave fechada pela revisão terminal {row['revision']} ({row['status']})",
+            )
+
+        if current_sv is not None and not req.force:
+            message = None
             if req.source_version is None:
-                raise Conflict(
-                    "esta chave usa source_version; envie a versão da origem",
-                    current_source_version=current_sv,
-                )
-            if req.source_version < current_sv:
-                raise Conflict(
-                    "source_version menor que a atual",
-                    current_source_version=current_sv,
-                )
-            if req.source_version == current_sv and not same_content:
-                raise Conflict(
-                    "mesma source_version com conteúdo diferente",
-                    current_source_version=current_sv,
-                )
+                message = "esta chave usa source_version; envie a versão da origem"
+            elif req.source_version < current_sv:
+                message = "source_version menor que a atual"
+            elif req.source_version == current_sv and not same_content:
+                message = "mesma source_version com conteúdo diferente"
+            if message is not None:
+                if req.received_at is not None:
+                    # Veio do spool: quem enviou já recebeu 202; registra em vez de perder.
+                    return ignore(IGNORED_SPOOL_CONFLICT, f"{message} (atual: {current_sv})")
+                raise Conflict(message, current_source_version=current_sv)
 
         if same_content:
-            # Repetição: sem nova revisão e sem reenvio. Só avança a versão da origem se maior.
-            sv = row["source_version"]
+            # Repetição: sem nova revisão e sem reenvio. Só avança a versão da origem se maior,
+            # marca como terminal se a origem passou a sinalizar e atualiza o dono se mudou.
+            sv = current_sv
+            changes: dict[str, Any] = {}
             if req.source_version is not None and (sv is None or req.source_version > sv):
+                changes["source_version"] = sv = req.source_version
+            if terminal and not row["terminal"]:
+                changes["terminal"] = 1
+            if req.user_id is not None and req.user_id != row["user_id"]:
+                changes["user_id"] = req.user_id
+            if changes:
                 conn.execute(
                     update(webhooks)
                     .where(webhooks.c.id == row["id"])
-                    .values(source_version=req.source_version, updated_at=now)
+                    .values(**changes, updated_at=now)
                 )
-                sv = req.source_version
             return PutResult(
                 req.key, row["revision"], row["status"], False, False, sv, row["message_id"]
             )
@@ -340,17 +483,12 @@ class Repository:
             req.received_at is not None
             and req.source_version is None
             and row["revision_created_at"] > req.received_at
+            and not req.force
         ):
             # Pedido do spool, sem source_version, mais antigo que a revisão atual: obsoleto.
-            return PutResult(
-                req.key,
-                row["revision"],
-                row["status"],
-                False,
-                False,
-                row["source_version"],
-                row["message_id"],
-                stale=True,
+            return ignore(
+                IGNORED_SPOOL_STALE,
+                "pedido do spool mais antigo que a revisão atual e sem source_version",
             )
 
         # Conteúdo novo: nova revisão, envio imediato, histórico operacional reiniciado.
@@ -358,12 +496,16 @@ class Repository:
         policy = resolve(new_policy_json, self.settings)
         revision = row["revision"] + 1
         message_id = new_message_id()
+        if req.source_version is None:
+            new_sv = current_sv
+        elif req.force and current_sv is not None:
+            new_sv = max(req.source_version, current_sv)  # liberação manual nunca regride
+        else:
+            new_sv = req.source_version
         values: dict[str, Any] = {
             "status": PENDING,
             "revision": revision,
-            "source_version": req.source_version
-            if req.source_version is not None
-            else row["source_version"],
+            "source_version": new_sv,
             "content_hash": digest,
             "url": url,
             "url_host": url_host(url),
@@ -384,8 +526,10 @@ class Repository:
             "finished_at": None,
             "finish_reason": None,
             "compacted": 0,
+            "terminal": terminal,
         }
         values["event"] = req.event if req.event is not None else row["event"]
+        values["user_id"] = req.user_id if req.user_id is not None else row["user_id"]
         values["secret_enc"] = (
             self.box.encrypt(req.secret) if req.secret is not None else row["secret_enc"]
         )
@@ -397,10 +541,77 @@ class Repository:
         if req.labels is not None or row["compacted"]:
             self._replace_labels(conn, row["id"], req.labels or {})
         self._add_revision(
-            conn, row["id"], revision, values["source_version"], digest, message_id, "revision", now
+            conn,
+            row["id"],
+            revision,
+            values["source_version"],
+            digest,
+            message_id,
+            "revision",
+            now,
+            terminal,
         )
         return PutResult(
             req.key, revision, PENDING, True, False, values["source_version"], message_id
+        )
+
+    def _record_ignored(
+        self,
+        conn: Connection,
+        req: PutRequest,
+        row: Any,
+        url: str,
+        digest: str,
+        reason: str,
+        detail: str,
+        now: int,
+    ) -> int:
+        """Guarda o pedido ignorado; repetições do mesmo conteúdo só incrementam o contador."""
+        existing = conn.execute(
+            select(ignored.c.id).where(
+                ignored.c.key == req.key,
+                ignored.c.status == "ignored",
+                ignored.c.content_hash == digest,
+                ignored.c.reason == reason,
+            )
+        ).scalar()
+        if existing is not None:
+            conn.execute(
+                update(ignored)
+                .where(ignored.c.id == existing)
+                .values(
+                    repeat_count=ignored.c.repeat_count + 1,
+                    last_seen_at=now,
+                    detail=detail,
+                    current_revision=row["revision"],
+                )
+            )
+            return int(existing)
+        return int(
+            conn.execute(
+                insert(ignored).returning(ignored.c.id),
+                {
+                    "key": req.key,
+                    "user_id": req.user_id if req.user_id is not None else row["user_id"],
+                    "reason": reason,
+                    "detail": detail,
+                    "status": "ignored",
+                    "content_hash": digest,
+                    "url": url,
+                    "url_host": url_host(url),
+                    "payload": encode_payload(req.payload),
+                    "source_version": req.source_version,
+                    "terminal": 1 if req.terminal else 0,
+                    "event": req.event,
+                    "labels": json.dumps(req.labels) if req.labels is not None else None,
+                    "policy": req.delivery.to_json() if req.delivery else None,
+                    "secret_enc": self.box.encrypt(req.secret) if req.secret else None,
+                    "current_revision": row["revision"],
+                    "repeat_count": 1,
+                    "received_at": req.received_at or now,
+                    "last_seen_at": now,
+                },
+            ).scalar_one()
         )
 
     def _replace_labels(self, conn: Connection, webhook_id: int, data: dict[str, str]) -> None:
@@ -421,10 +632,12 @@ class Repository:
         message_id: str,
         kind: str,
         now: int,
+        terminal: int = 0,
     ) -> None:
         conn.execute(
             _INSERT_REVISION,
             {
+                "terminal": terminal,
                 "webhook_id": webhook_id,
                 "revision": revision,
                 "source_version": source_version,
@@ -651,8 +864,9 @@ class Repository:
             raise NotFound("chave não encontrada", key=key)
         return row
 
-    def retry(self, key: str) -> dict[str, Any]:
-        """Antecipa a tentativa pendente. Em ``expired`` reabre a mesma revisão e message_id."""
+    def retry(self, key: str, actor: str | None = None) -> dict[str, Any]:
+        """Antecipa a tentativa pendente. Em ``expired`` ou ``cancelled`` (inclusive abortada ou
+        exportada) reabre a mesma revisão com o mesmo message_id, enquanto o payload existir."""
         with self.db.write() as conn:
             now = self.clock.now_ms()
             row = self._load_for_update(conn, key)
@@ -662,7 +876,7 @@ class Repository:
                     .where(webhooks.c.id == row["id"])
                     .values(next_attempt_at=now, updated_at=now)
                 )
-            elif row["status"] == EXPIRED:
+            elif row["status"] in (EXPIRED, CANCELLED):
                 if row["payload"] is None:
                     raise Conflict("payload já removido pela retenção; envie um novo PUT")
                 policy = resolve(row["policy"], self.settings)
@@ -687,13 +901,12 @@ class Repository:
                     )
                     .values(outcome=None)
                 )
-            elif row["status"] == DELIVERED:
-                raise Conflict("revisão já entregue; use /replay para reenviar explicitamente")
             else:
-                raise Conflict("solicitação cancelada; envie um novo PUT para reativar")
+                raise Conflict("revisão já entregue; use /replay para reenviar explicitamente")
+            self._audit(conn, actor, "retry", key, 1, row["status"], now)
         return self.get(key)
 
-    def replay(self, key: str) -> dict[str, Any]:
+    def replay(self, key: str, actor: str | None = None) -> dict[str, Any]:
         """Reenvia a revisão entregue com nova identidade de mensagem (referenciando a original)."""
         with self.db.write() as conn:
             now = self.clock.now_ms()
@@ -730,10 +943,12 @@ class Repository:
                 message_id,
                 "replay",
                 now,
+                row["terminal"],
             )
+            self._audit(conn, actor, "replay", key, 1, None, now)
         return self.get(key)
 
-    def retry_bulk(self, f: Filters, limit: int) -> int:
+    def retry_bulk(self, f: Filters, limit: int, actor: str | None = None) -> int:
         """Antecipa para agora as pendentes que casam com os filtros (ex.: destino voltou)."""
         with self.db.write() as conn:
             now = self.clock.now_ms()
@@ -743,15 +958,18 @@ class Repository:
                 webhooks.c.next_attempt_at > now,
             ]
             ids = select(webhooks.c.id).where(*conds).limit(limit).scalar_subquery()
-            return int(
+            updated = int(
                 conn.execute(
                     update(webhooks)
                     .where(webhooks.c.id.in_(ids))
                     .values(next_attempt_at=now, updated_at=now)
                 ).rowcount
             )
+            if updated:
+                self._audit(conn, actor, "bulk_retry", filters_json(f), updated, None, now)
+            return updated
 
-    def cancel(self, key: str) -> dict[str, Any]:
+    def cancel(self, key: str, actor: str | None = None) -> dict[str, Any]:
         with self.db.write() as conn:
             now = self.clock.now_ms()
             row = self._load_for_update(conn, key)
@@ -770,6 +988,7 @@ class Repository:
                     )
                 )
                 self._set_outcome(conn, row["id"], row["message_id"], "cancelled")
+                self._audit(conn, actor, "cancel", key, 1, None, now)
         return self.get(key)
 
     # ---------------------------------------------------------------- Secrets
@@ -870,6 +1089,7 @@ class Repository:
                 "content_hash": r["content_hash"],
                 "created_at": r["created_at"],
                 "outcome": r["outcome"],
+                "terminal": bool(r["terminal"]),
             }
             for r in revision_rows
         ]
@@ -879,7 +1099,10 @@ class Repository:
         in_flight = bool(row["lease_token"]) and (row["lease_expires_at"] or 0) > now
         return {
             "key": row["key"],
+            "user_id": row["user_id"],
             "status": row["status"],
+            "situation": situation_of(row["status"], row["attempts"], row["finish_reason"]),
+            "terminal": bool(row["terminal"]),
             "revision": row["revision"],
             "source_version": row["source_version"],
             "content_hash": row["content_hash"],
@@ -914,8 +1137,7 @@ class Repository:
         if f.host is not None:
             conds.append(webhooks.c.url_host == f.host.lower())
         if f.key_prefix:
-            escaped = f.key_prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            conds.append(webhooks.c.key.like(escaped + "%", escape="\\"))
+            conds.append(webhooks.c.key.like(_escape_like(f.key_prefix) + "%", escape="\\"))
         for name, value in f.labels.items():
             conds.append(
                 exists().where(
@@ -946,6 +1168,18 @@ class Repository:
             conds.append(webhooks.c.updated_at >= f.updated_after)
         if f.updated_before is not None:
             conds.append(webhooks.c.updated_at < f.updated_before)
+        if f.user_id is not None:
+            conds.append(webhooks.c.user_id == f.user_id)
+        if f.url_prefix:
+            conds.extend(url_prefix_conditions(f.url_prefix))
+        if f.situation:
+            conds.append(or_(*[_situation_condition(x) for x in f.situation]))
+        if f.terminal is not None:
+            conds.append(webhooks.c.terminal == (1 if f.terminal else 0))
+        if f.finished_after is not None:
+            conds.append(webhooks.c.finished_at >= f.finished_after)
+        if f.finished_before is not None:
+            conds.append(webhooks.c.finished_at < f.finished_before)
         return conds
 
     def list(
@@ -988,3 +1222,407 @@ class Repository:
             "next_cursor": str(rows[-1]["id"]) if has_more and rows else None,
             "total": total,
         }
+
+    # ------------------------------------------------------------ Auditoria
+    def _audit(
+        self,
+        conn: Connection,
+        actor: str | None,
+        action: str,
+        target: str | None,
+        count: int,
+        note: str | None,
+        now: int,
+    ) -> None:
+        if actor is None:
+            return  # chamada interna (testes, CLI): só ações vindas da API são auditadas
+        conn.execute(
+            insert(audit_log),
+            {
+                "at": now,
+                "actor": actor,
+                "action": action,
+                "target": target,
+                "count": count,
+                "note": note,
+            },
+        )
+
+    def list_audit(
+        self, limit: int = 50, cursor: int | None = None, action: str | None = None
+    ) -> dict[str, Any]:
+        conds: list[Any] = []
+        if action:
+            conds.append(audit_log.c.action == action)
+        if cursor is not None:
+            conds.append(audit_log.c.id < cursor)
+        with self.db.read() as conn:
+            rows = (
+                conn.execute(
+                    select(audit_log).where(*conds).order_by(audit_log.c.id.desc()).limit(limit + 1)
+                )
+                .mappings()
+                .all()
+            )
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        return {
+            "items": [dict(r) for r in rows],
+            "next_cursor": str(rows[-1]["id"]) if has_more and rows else None,
+        }
+
+    # ------------------------------------------------------------ Ações em lote
+    def abort_bulk(
+        self,
+        f: Filters,
+        limit: int,
+        actor: str | None = None,
+        note: str | None = None,
+        dry_run: bool = False,
+    ) -> int:
+        """Aborta as pendentes filtradas: viram ``cancelled`` com ``finish_reason=aborted``.
+
+        Um envio já em trânsito não é desfeito, mas seu resultado é ignorado. Um PUT novo para
+        a chave a reabre, como em qualquer cancelamento.
+        """
+        conds = [*self.filter_conditions(f), webhooks.c.status == PENDING]
+        if dry_run:
+            with self.db.read() as conn:
+                n = conn.execute(
+                    select(func.count()).select_from(
+                        select(webhooks.c.id).where(*conds).limit(limit).subquery()
+                    )
+                ).scalar_one()
+            return int(n)
+        total = 0
+        batch = self.settings.prune_batch
+        while total < limit:
+            with self.db.write() as conn:
+                now = self.clock.now_ms()
+                ids = (
+                    conn.execute(
+                        select(webhooks.c.id)
+                        .where(*conds)
+                        .limit(min(batch, limit - total))
+                        .with_for_update(skip_locked=True)
+                    )
+                    .scalars()
+                    .all()
+                )
+                if ids:
+                    conn.execute(
+                        update(webhooks)
+                        .where(webhooks.c.id.in_(ids), webhooks.c.status == PENDING)
+                        .values(
+                            status=CANCELLED,
+                            next_attempt_at=None,
+                            lease_token=None,
+                            lease_expires_at=None,
+                            finished_at=now,
+                            finish_reason="aborted",
+                            updated_at=now,
+                        )
+                    )
+                    conn.execute(
+                        update(revisions)
+                        .where(revisions.c.webhook_id.in_(ids), revisions.c.outcome.is_(None))
+                        .values(outcome="cancelled")
+                    )
+            total += len(ids)
+            if len(ids) < batch:
+                break
+        with self.db.write() as conn:
+            self._audit(
+                conn, actor, "bulk_abort", filters_json(f), total, note, self.clock.now_ms()
+            )
+        return total
+
+    def export(
+        self,
+        f: Filters,
+        limit: int,
+        cursor: int | None = None,
+        include_secret: bool = False,
+        handoff: bool = False,
+        actor: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Monta as requisições prontas para um processo externo enviar.
+
+        Cada item traz URL, corpo e cabeçalhos Standard Webhooks assinados agora (o receptor
+        costuma aceitar alguns minutos de diferença no ``webhook-timestamp``); com
+        ``include_secret`` traz também o secret, para o processo externo reassinar.
+
+        ``handoff`` transfere a responsabilidade: as pendentes e expiradas exportadas viram
+        ``cancelled`` com ``finish_reason=exported`` na mesma transação, e o worker não as envia
+        mais. ``/retry`` devolve uma delas à fila com o mesmo ``webhook-id``.
+        """
+        conds = [*self.filter_conditions(f), webhooks.c.payload.is_not(None)]
+        if handoff:
+            conds.append(webhooks.c.status.in_((PENDING, EXPIRED)))
+        if cursor is not None:
+            conds.append(webhooks.c.id < cursor)
+        stmt = select(webhooks).where(*conds).order_by(webhooks.c.id.desc()).limit(limit + 1)
+        with self.db.write() if handoff else self.db.read() as conn:
+            now = self.clock.now_ms()
+            rows = (
+                conn.execute(stmt.with_for_update(skip_locked=True) if handoff else stmt)
+                .mappings()
+                .all()
+            )
+            has_more = len(rows) > limit
+            rows = rows[:limit]
+            if handoff and rows:
+                ids = [r["id"] for r in rows]
+                conn.execute(
+                    update(webhooks)
+                    .where(webhooks.c.id.in_(ids))
+                    .values(
+                        status=CANCELLED,
+                        next_attempt_at=None,
+                        lease_token=None,
+                        lease_expires_at=None,
+                        finished_at=now,
+                        finish_reason="exported",
+                        updated_at=now,
+                    )
+                )
+                conn.execute(
+                    update(revisions)
+                    .where(revisions.c.webhook_id.in_(ids), revisions.c.outcome.is_(None))
+                    .values(outcome="cancelled")
+                )
+            if handoff or include_secret:
+                self._audit(
+                    conn,
+                    actor,
+                    "export_handoff" if handoff else "export_with_secret",
+                    filters_json(f),
+                    len(rows),
+                    note,
+                    now,
+                )
+        timestamp = int(time.time())
+        items = []
+        for r in rows:
+            secrets_ = [self.box.decrypt(r["secret_enc"])]
+            if r["secret_prev_enc"] and (r["secret_prev_until"] or 0) > now:
+                secrets_.append(self.box.decrypt(r["secret_prev_enc"]))
+            body = r["payload"].encode()
+            item: dict[str, Any] = {
+                "key": r["key"],
+                "user_id": r["user_id"],
+                "status": CANCELLED if handoff else r["status"],
+                "revision": r["revision"],
+                "source_version": r["source_version"],
+                "message_id": r["message_id"],
+                "terminal": bool(r["terminal"]),
+                "method": "POST",
+                "url": r["url"],
+                "headers": delivery_headers(
+                    secrets=secrets_,
+                    message_id=r["message_id"],
+                    timestamp=timestamp,
+                    body=body,
+                    key=r["key"],
+                    revision=r["revision"],
+                    attempt=None,
+                    source_version=r["source_version"],
+                    replay_of_revision=r["replay_of_revision"],
+                    event=r["event"],
+                ),
+                "body": r["payload"],
+                "success_status_codes": resolve(r["policy"], self.settings).success_status_codes,
+            }
+            if include_secret:
+                item["secret"] = secrets_[0]
+            items.append(item)
+        return {
+            "items": items,
+            "next_cursor": str(rows[-1]["id"]) if has_more and rows else None,
+            "handoff": handoff,
+            "signed_at": timestamp,
+        }
+
+    # ------------------------------------------------------------ Ignorados
+    def _ignored_public(self, r: Any, with_payload: bool = False) -> dict[str, Any]:
+        data = {
+            "id": r["id"],
+            "key": r["key"],
+            "user_id": r["user_id"],
+            "reason": r["reason"],
+            "detail": r["detail"],
+            "status": r["status"],
+            "url": r["url"],
+            "host": r["url_host"],
+            "source_version": r["source_version"],
+            "terminal": bool(r["terminal"]),
+            "event": r["event"],
+            "current_revision": r["current_revision"],
+            "repeat_count": r["repeat_count"],
+            "received_at": r["received_at"],
+            "last_seen_at": r["last_seen_at"],
+            "resolved_at": r["resolved_at"],
+            "resolved_by": r["resolved_by"],
+            "release_revision": r["release_revision"],
+        }
+        if with_payload:
+            data["payload"] = json.loads(r["payload"])
+            data["labels"] = json.loads(r["labels"]) if r["labels"] else None
+            data["delivery_overrides"] = json.loads(r["policy"]) if r["policy"] else None
+        return data
+
+    def ignored_conditions(
+        self,
+        status: Sequence[str] | None = None,
+        reason: Sequence[str] | None = None,
+        user_id: str | None = None,
+        key_prefix: str | None = None,
+        since: int | None = None,
+        until: int | None = None,
+    ) -> builtins.list[Any]:
+        conds: builtins.list[Any] = []
+        if status:
+            conds.append(ignored.c.status.in_(status))
+        if reason:
+            conds.append(ignored.c.reason.in_(reason))
+        if user_id is not None:
+            conds.append(ignored.c.user_id == user_id)
+        if key_prefix:
+            conds.append(ignored.c.key.like(_escape_like(key_prefix) + "%", escape="\\"))
+        if since is not None:
+            conds.append(ignored.c.last_seen_at >= since)
+        if until is not None:
+            conds.append(ignored.c.last_seen_at < until)
+        return conds
+
+    def list_ignored(
+        self,
+        conds: builtins.list[Any],
+        limit: int = 50,
+        cursor: int | None = None,
+        include_total: bool = False,
+    ) -> dict[str, Any]:
+        page = list(conds)
+        if cursor is not None:
+            page.append(ignored.c.id < cursor)
+        with self.db.read() as conn:
+            rows = (
+                conn.execute(
+                    select(ignored).where(*page).order_by(ignored.c.id.desc()).limit(limit + 1)
+                )
+                .mappings()
+                .all()
+            )
+            total = (
+                conn.execute(select(func.count()).select_from(ignored).where(*conds)).scalar_one()
+                if include_total
+                else None
+            )
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        return {
+            "items": [self._ignored_public(r) for r in rows],
+            "next_cursor": str(rows[-1]["id"]) if has_more and rows else None,
+            "total": total,
+        }
+
+    def get_ignored(self, ignored_id: int) -> dict[str, Any]:
+        with self.db.read() as conn:
+            row = conn.execute(select(ignored).where(ignored.c.id == ignored_id)).mappings().first()
+        if row is None:
+            raise NotFound("pedido ignorado não encontrado", id=ignored_id)
+        return self._ignored_public(row, with_payload=True)
+
+    def _load_ignored(self, conn: Connection, ignored_id: int) -> Any:
+        row = (
+            conn.execute(select(ignored).where(ignored.c.id == ignored_id).with_for_update())
+            .mappings()
+            .first()
+        )
+        if row is None:
+            raise NotFound("pedido ignorado não encontrado", id=ignored_id)
+        if row["status"] != "ignored":
+            raise Conflict(f"pedido já resolvido ({row['status']})", status=row["status"])
+        return row
+
+    def release_ignored(
+        self, ignored_id: int, actor: str | None = None, note: str | None = None
+    ) -> dict[str, Any]:
+        """Falso positivo: aplica o pedido guardado como nova revisão da chave.
+
+        Passa por cima do fechamento terminal e da regra de ``source_version`` (sem regredir a
+        versão da chave); conteúdo igual ao atual não cria revisão.
+        """
+        with self.db.write() as conn:
+            now = self.clock.now_ms()
+            row = self._load_ignored(conn, ignored_id)
+            req = PutRequest(
+                key=row["key"],
+                url=row["url"],
+                payload=json.loads(row["payload"]),
+                source_version=row["source_version"],
+                event=row["event"],
+                labels=json.loads(row["labels"]) if row["labels"] else None,
+                delivery=DeliveryOverrides.model_validate_json(row["policy"])
+                if row["policy"]
+                else None,
+                secret=self.box.decrypt(row["secret_enc"]) if row["secret_enc"] else None,
+                user_id=row["user_id"],
+                terminal=bool(row["terminal"]),
+                force=True,
+            )
+            result = self._put(conn, req)
+            conn.execute(
+                update(ignored)
+                .where(ignored.c.id == ignored_id)
+                .values(
+                    status="released",
+                    resolved_at=now,
+                    resolved_by=actor,
+                    release_revision=result.revision,
+                )
+            )
+            self._audit(conn, actor, "release_ignored", f"{ignored_id}:{row['key']}", 1, note, now)
+        return {
+            "id": ignored_id,
+            "status": "released",
+            "key": result.key,
+            "revision": result.revision,
+            "changed": result.changed,
+            "message_id": result.message_id,
+        }
+
+    def dismiss_ignored(
+        self, ignored_id: int, actor: str | None = None, note: str | None = None
+    ) -> dict[str, Any]:
+        """Marca como revisado (ignorar estava certo); some da fila de revisão."""
+        with self.db.write() as conn:
+            now = self.clock.now_ms()
+            row = self._load_ignored(conn, ignored_id)
+            conn.execute(
+                update(ignored)
+                .where(ignored.c.id == ignored_id)
+                .values(status="dismissed", resolved_at=now, resolved_by=actor)
+            )
+            self._audit(conn, actor, "dismiss_ignored", f"{ignored_id}:{row['key']}", 1, note, now)
+        return self.get_ignored(ignored_id)
+
+
+def url_prefix_conditions(prefix: str) -> list[Any]:
+    """Prefixo de URL de destino. Com esquema e host no prefixo, filtra também pelo host
+    (indexado) para não varrer a tabela; a URL é comparada já normalizada."""
+    conds: list[Any] = []
+    parts = urlsplit(prefix)
+    if parts.scheme and parts.netloc:
+        normalized = normalize_url(prefix)  # sem caminho vira "https://host/": casa com tudo
+        conds.append(webhooks.c.url_host == url_host(normalized))
+        prefix = normalized
+    conds.append(webhooks.c.url.like(_escape_like(prefix) + "%", escape="\\"))
+    return conds
+
+
+def filters_json(f: Filters) -> str:
+    """Filtros usados numa ação em lote, para a auditoria (só os preenchidos)."""
+    data = {k: v for k, v in f.__dict__.items() if v not in (None, [], {})}
+    return json.dumps(data, ensure_ascii=False, sort_keys=True)
