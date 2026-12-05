@@ -67,6 +67,14 @@ PERF: list[tuple[str, str, bool, str]] = [
         False,
         " s",
     ),
+    ("Rajada: latência PUT p99", "burst_flaskhub.ingest.latency_ms.p99", False, " ms"),
+    (
+        "Rajada sobrescrevendo: latência PUT p99",
+        "burst_flaskhub.overwrite.latency_ms.p99",
+        False,
+        " ms",
+    ),
+    ("Lote de 500 itens: duração p50", "burst_flaskhub.batch_500.latency_ms.p50", False, " ms"),
     (
         "CPU média do serviço (ingestão)",
         "ingest_new_keys.resources.service.cpu_avg_pct",
@@ -87,6 +95,7 @@ INVARIANTS: list[tuple[str, str, Any]] = [
     ("Banco travado: duplicidades", "database_locked_during_ingest.duplicate_messages", 0),
     ("Sobrescrita: 409 inesperados", "overwrite_same_keys.ingest.errors.409", None),
     ("Destino rápido: duplicidades", "delivery_fast_receiver.duplicate_messages", 0),
+    ("Rajada FlaskHub: pedidos recusados", "burst_flaskhub.failed_requests", 0),
 ]
 
 

@@ -24,6 +24,11 @@ log = logging.getLogger(__name__)
 HEARTBEAT_SECONDS = 10.0
 
 
+def user_agent(configured: str) -> str:
+    """D-38: sem "/" acrescenta a versão do mensageiro; com "/", usa exatamente o configurado."""
+    return configured if "/" in configured else f"{configured}/{__version__}"
+
+
 def backoff_delay(failures: int, maximum: float) -> float:
     """1s, 2s, 4s... até ``maximum``: falhas previsíveis do banco não viram laço apertado."""
     return float(min(maximum, 2 ** max(0, failures - 1)))
@@ -91,7 +96,7 @@ class Worker:
             limits=limits,
             follow_redirects=False,
             transport=self.transport,
-            headers={"user-agent": f"{s.user_agent}/{__version__}"},
+            headers={"user-agent": user_agent(s.user_agent)},
         ) as client:
             writer = asyncio.create_task(self._result_writer())
             background = [asyncio.create_task(self._heartbeat_loop())]
@@ -289,6 +294,7 @@ class Worker:
         status_code: int | None = None
         error: str | None = None
         excerpt: str | None = None
+        response_location: str | None = None
         timeout = claim.policy.timeout_seconds
         try:
             async with asyncio.timeout(timeout):
@@ -296,6 +302,7 @@ class Worker:
                     "POST", claim.url, content=claim.body, headers=headers, timeout=timeout
                 ) as response:
                     status_code = response.status_code
+                    response_location = response.headers.get("location")
                     excerpt = await self._read_excerpt(response)
         except TimeoutError:
             error = f"timeout após {timeout:g}s"
@@ -309,6 +316,11 @@ class Worker:
         success = status_code is not None and status_code in claim.policy.success_status_codes
         if status_code is not None and not success:
             error = f"HTTP {status_code}"
+            if 300 <= status_code < 400:
+                # D-07: redirecionamento não é seguido. Diz para onde ia, para o painel mostrar
+                # a causa (ex.: http:// que redireciona para https://).
+                location = (response_location or "")[:300]
+                error += f": redirecionamento não seguido (D-07) para {location or '?'}"
         if success:
             excerpt = None  # só guardamos resposta de falhas
         return AttemptResult(

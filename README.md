@@ -27,6 +27,10 @@ estava pendente quando chegou `entregue`, só `entregue` é entregue.
   texto pronto em português por cliente; CSV nas listagens, na auditoria e no relatório.
 - **Token só de leitura** para consulta, monitoramento e automações; links do painel com os
   filtros na URL.
+- **Rajadas sem fila de espera:** PUT `async` com commit em grupo e rota de lote
+  (`POST /v1/webhooks:batch`) para transições em massa, com resultado por item.
+- **Campos protegidos:** `sensitive_paths` guarda valores como códigos de verificação e CPF
+  cifrados e mascarados em toda leitura; o destino recebe o valor real.
 - Cada PR recebe um relatório de desempenho (base × PR) e segurança; a `main` guarda o
   histórico no branch `metrics`.
 
@@ -78,8 +82,8 @@ Abra `http://localhost:8080/dashboard` e informe o token.
 | [docs/benchmarks.md](docs/benchmarks.md) | Metodologia, resultados medidos e limites publicados |
 | [docs/desenvolvimento.md](docs/desenvolvimento.md) | Testes, CI, quality gate e processo de release |
 | [docs/integracao-n8n.md](docs/integracao-n8n.md) | Aviso semanal de falhas por cliente com n8n |
-| [docs/proposta-sqlite-por-cliente.md](docs/proposta-sqlite-por-cliente.md) | Avaliação: SQLite por cliente (segregação, backup, saúde); não implementado |
-| [docs/integracao-flask.md](docs/integracao-flask.md) | Sugestão de uso a partir de um app Flask (exemplo, não requisito) |
+| [docs/proposta-sqlite-por-cliente.md](docs/proposta-sqlite-por-cliente.md) | Avaliação de SQLite por cliente; descartada (D-34: um banco só) |
+| [docs/integracao-flask.md](docs/integracao-flask.md) | Caso de uso principal: app Flask (FlaskHub) delegando os avisos de mudança de estado, com outbox e circuit breaker |
 
 ## Garantias em uma página
 

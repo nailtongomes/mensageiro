@@ -1,6 +1,7 @@
 # Proposta: bancos SQLite auxiliares por cliente
 
-Status: **avaliação, nada implementado.** Pedido: quando o banco for SQLite e o PUT trouxer uma
+Status: **descartada** ([D-34](decisoes.md): um banco só). Mantida como registro da avaliação.
+Original: avaliação, nada implementado. Pedido: quando o banco for SQLite e o PUT trouxer uma
 chave de cliente (`user_key`), guardar os dados daquele cliente num arquivo próprio, para
 segregar, fazer backup e exportar por cliente, e ter alertas de saúde (ex.: tamanho do banco). O
 painel e a API receberiam a chave do cliente para escolher o banco.

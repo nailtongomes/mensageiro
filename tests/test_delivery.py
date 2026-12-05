@@ -120,7 +120,11 @@ def test_only_200_confirms_by_default(services, repo, code):
     run_worker(services, Receiver([code]), lambda: repo.get("order:1")["attempts"] == 1)
     state = repo.get("order:1")
     assert state["status"] == "pending"
-    assert state["last_error"] == f"HTTP {code}"
+    assert state["last_error"].startswith(f"HTTP {code}")
+    if code == 302:  # D-07: o erro diz que o redirecionamento não foi seguido
+        assert "redirecionamento não seguido" in state["last_error"]
+    else:
+        assert state["last_error"] == f"HTTP {code}"
 
 
 def test_client_defined_success_codes(services, repo):

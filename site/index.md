@@ -58,11 +58,12 @@ repetições e os botões para liberar (falso positivo) ou descartar.
 
 | Documento | Conteúdo |
 |---|---|
-| [API](docs/api.md) | Contrato HTTP, sobrescrita, estado terminal, ignorados, exportação |
+| [API](docs/api.md) | Contrato HTTP, sobrescrita, lote, campos protegidos, estado terminal, ignorados, exportação |
 | [Operação](docs/operacao.md) | Instalação, configuração, retenção, spool, backup |
 | [Observabilidade](docs/observabilidade.md) | Painel, filtros, agrupamentos, relatórios, alertas |
+| [Integração Flask (FlaskHub)](docs/integracao-flask.md) | Caso de uso principal: avisos de mudança de estado, outbox e circuit breaker |
 | [Integração com n8n](docs/integracao-n8n.md) | Relatório semanal de falhas por cliente |
 | [Decisões](docs/decisoes.md) | Decisões já tomadas e o porquê |
-| [Proposta: SQLite por cliente](docs/proposta-sqlite-por-cliente.md) | Avaliação de bancos auxiliares por cliente |
+| [Proposta: SQLite por cliente](docs/proposta-sqlite-por-cliente.md) | Avaliação de bancos auxiliares por cliente (descartada, D-34) |
 | [Benchmarks](docs/benchmarks.md) | Metodologia e limites medidos |
 | [Desenvolvimento](docs/desenvolvimento.md) | Testes, CI, relatório por PR, release |

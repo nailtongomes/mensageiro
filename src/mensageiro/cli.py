@@ -152,25 +152,46 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "reencrypt-secrets":
         from sqlalchemy import select, update
 
-        from .schema import webhooks
+        from .schema import ignored, webhooks
         from .services import build_services
 
         services = build_services(settings)
         box = services.repo.box
+
+        def again(value: str | None) -> str | None:
+            return box.reencrypt(value) if value else None
+
         count = 0
         with services.db.write() as conn:
-            for wid, cur, prev in conn.execute(
-                select(webhooks.c.id, webhooks.c.secret_enc, webhooks.c.secret_prev_enc)
+            for wid, cur, prev, sens in conn.execute(
+                select(
+                    webhooks.c.id,
+                    webhooks.c.secret_enc,
+                    webhooks.c.secret_prev_enc,
+                    webhooks.c.sensitive_enc,
+                )
             ).all():
                 conn.execute(
                     update(webhooks)
                     .where(webhooks.c.id == wid)
                     .values(
                         secret_enc=box.reencrypt(cur),
-                        secret_prev_enc=box.reencrypt(prev) if prev else None,
+                        secret_prev_enc=again(prev),
+                        sensitive_enc=again(sens),
                     )
                 )
                 count += 1
+            # Pedidos ignorados guardam o secret opcional e os campos protegidos do pedido.
+            for iid, sec, sens in conn.execute(
+                select(ignored.c.id, ignored.c.secret_enc, ignored.c.sensitive_enc).where(
+                    (ignored.c.secret_enc.is_not(None)) | (ignored.c.sensitive_enc.is_not(None))
+                )
+            ).all():
+                conn.execute(
+                    update(ignored)
+                    .where(ignored.c.id == iid)
+                    .values(secret_enc=again(sec), sensitive_enc=again(sens))
+                )
         services.repo.audit("cli", "reencrypt_secrets", None, count, None)
         print(f"{count} secrets recifrados")
 

@@ -45,6 +45,7 @@ from .clock import Clock
 from .crypto import SecretBox
 from .policy import DeliveryOverrides
 from .repository import PutRequest, PutResult, ServiceError
+from .sensitive import dumps_values, merge, split
 
 ApplyBatch = Callable[[list[PutRequest]], list[PutResult | ServiceError]]
 
@@ -97,10 +98,14 @@ class ConsolidationReport:
 
 
 def encode_request(req: PutRequest, box: SecretBox) -> str:
+    # Campos protegidos (D-36) também não ficam em texto puro no disco do spool.
+    payload, values = split(req.payload, req.sensitive_paths)
     return json.dumps(
         {
             "url": req.url,
-            "payload": req.payload,
+            "payload": payload,
+            "sensitive_paths": req.sensitive_paths,
+            "sensitive_enc": box.encrypt(dumps_values(values)) if values else None,
             "source_version": req.source_version,
             "event": req.event,
             "labels": req.labels,
@@ -120,7 +125,11 @@ def decode_request(key: str, body: str, received_at: int, box: SecretBox) -> Put
     return PutRequest(
         key=key,
         url=data["url"],
-        payload=data["payload"],
+        payload=merge(
+            data["payload"],
+            json.loads(box.decrypt(data["sensitive_enc"])) if data.get("sensitive_enc") else None,
+        ),
+        sensitive_paths=data.get("sensitive_paths"),
         source_version=data.get("source_version"),
         event=data.get("event"),
         labels=data.get("labels"),
@@ -210,20 +219,33 @@ class Spool:
 
     def append(self, req: PutRequest, received_at: int) -> int:
         """Grava o pedido de forma durável e devolve o id da entrada."""
-        body = encode_request(req, self.box)
+        return self.append_many([(req, received_at)])[0]
+
+    def append_many(self, items: list[tuple[PutRequest, int]]) -> list[int]:
+        """Grava vários pedidos, em ordem, numa transação (um ``fsync``): tudo ou nada."""
+        if not items:
+            return []
+        rows = [(req.key, encode_request(req, self.box), at) for req, at in items]
+        ids: list[int] = []
         with self._lock:
             own = self._open_own()
-            if self._size(own.path) + len(body) > self.max_bytes:
+            if self._size(own.path) + sum(len(r[1]) for r in rows) > self.max_bytes:
                 raise SpoolFull("spool local cheio")
-            cur = own.conn.execute(
-                "INSERT INTO entries (key, body, received_at) VALUES (?, ?, ?)",
-                (req.key, body, received_at),
-            )
-            self._pending += 1
-            entry_id = int(cur.lastrowid or 0)
+            own.conn.execute("BEGIN IMMEDIATE")
+            try:
+                for row in rows:
+                    cur = own.conn.execute(
+                        "INSERT INTO entries (key, body, received_at) VALUES (?, ?, ?)", row
+                    )
+                    ids.append(int(cur.lastrowid or 0))
+                own.conn.execute("COMMIT")
+            except BaseException:
+                own.conn.execute("ROLLBACK")
+                raise
+            self._pending += len(ids)
         if self.on_spooled:
             self.on_spooled()
-        return entry_id
+        return ids
 
     @staticmethod
     def _size(path: Path) -> int:

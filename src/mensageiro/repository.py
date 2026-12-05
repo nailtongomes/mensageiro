@@ -40,6 +40,7 @@ from .hashing import content_hash, encode_payload, normalize_url, url_host
 from .headers import delivery_headers
 from .policy import DeliveryOverrides, Policy, backoff_seconds, resolve
 from .schema import attempts, audit_log, ignored, labels, revisions, webhooks
+from .sensitive import dumps_values, merge, split
 
 PENDING = "pending"
 DELIVERED = "delivered"
@@ -110,6 +111,9 @@ class PutRequest:
     received_at: int | None = None
     # Liberação manual de um ignorado: passa por cima do fechamento terminal e do source_version.
     force: bool = False
+    # Caminhos do payload guardados cifrados e mascarados nas leituras (D-36). None: mantém os
+    # que a chave já tem.
+    sensitive_paths: list[str] | None = None
 
 
 @dataclass
@@ -308,7 +312,16 @@ _CLAIM_LEASE = (
 PUBLIC_COLUMNS = [
     c
     for c in webhooks.c
-    if c.name not in {"secret_enc", "secret_prev_enc", "lease_token", "payload", "policy"}
+    if c.name
+    not in {
+        "secret_enc",
+        "secret_prev_enc",
+        "lease_token",
+        "payload",
+        "policy",
+        "content_hash",
+        "sensitive_enc",
+    }
 ]
 
 
@@ -320,6 +333,33 @@ class Repository:
         self.clock = clock
         # Chamado a cada ação auditada (ação, itens afetados): alimenta as métricas.
         self.on_audit: Callable[[str, int], None] | None = None
+
+    # ------------------------------------------------------------------ campos protegidos
+    def _protect(
+        self, payload: dict[str, Any], paths: list[str] | None
+    ) -> tuple[str, str | None, str | None]:
+        """(payload mascarado em JSON, valores reais cifrados, lista de caminhos em JSON)."""
+        masked, values = split(payload, paths)
+        return (
+            encode_payload(masked),
+            self.box.encrypt(dumps_values(values)) if values else None,
+            json.dumps(paths) if paths else None,
+        )
+
+    def _reveal(self, payload: str, sensitive_enc: str | None) -> str:
+        """Payload que o destino recebe: o guardado com os valores reais de volta."""
+        if not sensitive_enc:
+            return payload
+        values = json.loads(self.box.decrypt(sensitive_enc))
+        return encode_payload(merge(json.loads(payload), values))
+
+    @staticmethod
+    def _paths(req: PutRequest, row: Any) -> list[str] | None:
+        if req.sensitive_paths is not None:
+            return req.sensitive_paths
+        if row is not None and row["sensitive_paths"]:
+            return list(json.loads(row["sensitive_paths"]))
+        return None
 
     # ------------------------------------------------------------------ PUT
     def put(self, req: PutRequest) -> PutResult:
@@ -373,6 +413,7 @@ class Repository:
             policy = resolve(policy_json, self.settings)
             message_id = new_message_id()
             secret = req.secret or generate_secret()
+            stored, sensitive_enc, sensitive_paths = self._protect(req.payload, req.sensitive_paths)
             webhook_id = conn.execute(
                 _INSERT_WEBHOOK,
                 {
@@ -384,7 +425,9 @@ class Repository:
                     "content_hash": digest,
                     "url": url,
                     "url_host": url_host(url),
-                    "payload": encode_payload(req.payload),
+                    "payload": stored,
+                    "sensitive_enc": sensitive_enc,
+                    "sensitive_paths": sensitive_paths,
                     "event": req.event,
                     "policy": policy_json,
                     "message_id": message_id,
@@ -438,7 +481,18 @@ class Repository:
                 ignored_id=ignored_id,
             )
 
-        if row["terminal"] and not same_content and not req.force:
+        # Complemento do estado terminal (D-39): o mesmo estado final, de novo terminal, com
+        # source_version maior (ex.: "entregue" + recibo em PDF que chegou depois).
+        complement = (
+            bool(row["terminal"])
+            and req.terminal
+            and req.event is not None
+            and req.event == row["event"]
+            and req.source_version is not None
+            and current_sv is not None
+            and req.source_version > current_sv
+        )
+        if row["terminal"] and not same_content and not req.force and not complement:
             # A origem já sinalizou um estado final para esta chave: um reenvio atrasado de um
             # estado anterior (ex.: falha depois de entregue) não tem mais valor.
             return ignore(
@@ -471,6 +525,17 @@ class Repository:
                 changes["terminal"] = 1
             if req.user_id is not None and req.user_id != row["user_id"]:
                 changes["user_id"] = req.user_id
+            if req.sensitive_paths is not None and row["payload"] is not None:
+                # Mesmo conteúdo, outra lista de campos protegidos: só regrava a máscara.
+                stored, sensitive_enc, sensitive_paths = self._protect(
+                    req.payload, req.sensitive_paths
+                )
+                if stored != row["payload"] or sensitive_paths != row["sensitive_paths"]:
+                    changes.update(
+                        payload=stored,
+                        sensitive_enc=sensitive_enc,
+                        sensitive_paths=sensitive_paths,
+                    )
             if changes:
                 conn.execute(
                     update(webhooks)
@@ -504,6 +569,7 @@ class Repository:
             new_sv = max(req.source_version, current_sv)  # liberação manual nunca regride
         else:
             new_sv = req.source_version
+        stored, sensitive_enc, sensitive_paths = self._protect(req.payload, self._paths(req, row))
         values: dict[str, Any] = {
             "status": PENDING,
             "revision": revision,
@@ -511,7 +577,9 @@ class Repository:
             "content_hash": digest,
             "url": url,
             "url_host": url_host(url),
-            "payload": encode_payload(req.payload),
+            "payload": stored,
+            "sensitive_enc": sensitive_enc,
+            "sensitive_paths": sensitive_paths,
             "policy": new_policy_json,
             "message_id": message_id,
             "replay_of_revision": None,
@@ -569,6 +637,7 @@ class Repository:
         now: int,
     ) -> int:
         """Guarda o pedido ignorado; repetições do mesmo conteúdo só incrementam o contador."""
+        stored, sensitive_enc, sensitive_paths = self._protect(req.payload, self._paths(req, row))
         existing = conn.execute(
             select(ignored.c.id).where(
                 ignored.c.key == req.key,
@@ -601,7 +670,9 @@ class Repository:
                     "content_hash": digest,
                     "url": url,
                     "url_host": url_host(url),
-                    "payload": encode_payload(req.payload),
+                    "payload": stored,
+                    "sensitive_enc": sensitive_enc,
+                    "sensitive_paths": sensitive_paths,
                     "source_version": req.source_version,
                     "terminal": 1 if req.terminal else 0,
                     "event": req.event,
@@ -722,7 +793,7 @@ class Repository:
                         lease_token=token,
                         url=row["url"],
                         url_host=row["url_host"],
-                        body=(row["payload"] or "{}").encode(),
+                        body=self._reveal(row["payload"] or "{}", row["sensitive_enc"]).encode(),
                         secrets=secrets_,
                         attempts=row["attempts"],
                         policy=policy,
@@ -1088,7 +1159,6 @@ class Repository:
                 "kind": r["kind"],
                 "message_id": r["message_id"],
                 "source_version": r["source_version"],
-                "content_hash": r["content_hash"],
                 "created_at": r["created_at"],
                 "outcome": r["outcome"],
                 "terminal": bool(r["terminal"]),
@@ -1107,7 +1177,6 @@ class Repository:
             "terminal": bool(row["terminal"]),
             "revision": row["revision"],
             "source_version": row["source_version"],
-            "content_hash": row["content_hash"],
             "url": row["url"],
             "host": row["url_host"],
             "event": row["event"],
@@ -1127,6 +1196,7 @@ class Repository:
             "finished_at": row["finished_at"],
             "finish_reason": row["finish_reason"],
             "compacted": bool(row["compacted"]),
+            "sensitive_paths": json.loads(row["sensitive_paths"]) if row["sensitive_paths"] else [],
         }
 
     def filter_conditions(self, f: Filters) -> list[Any]:
@@ -1425,7 +1495,8 @@ class Repository:
             secrets_ = [self.box.decrypt(r["secret_enc"])]
             if r["secret_prev_enc"] and (r["secret_prev_until"] or 0) > now:
                 secrets_.append(self.box.decrypt(r["secret_prev_enc"]))
-            body = r["payload"].encode()
+            payload = self._reveal(r["payload"], r["sensitive_enc"])
+            body = payload.encode()
             item: dict[str, Any] = {
                 "key": r["key"],
                 "user_id": r["user_id"],
@@ -1448,7 +1519,7 @@ class Repository:
                     replay_of_revision=r["replay_of_revision"],
                     event=r["event"],
                 ),
-                "body": r["payload"],
+                "body": payload,
                 "success_status_codes": resolve(r["policy"], self.settings).success_status_codes,
             }
             if include_secret:
@@ -1485,6 +1556,9 @@ class Repository:
         }
         if with_payload:
             data["payload"] = json.loads(r["payload"])
+            data["sensitive_paths"] = (
+                json.loads(r["sensitive_paths"]) if r["sensitive_paths"] else []
+            )
             data["labels"] = json.loads(r["labels"]) if r["labels"] else None
             data["delivery_overrides"] = json.loads(r["policy"]) if r["policy"] else None
         return data
@@ -1567,7 +1641,7 @@ class Repository:
         req = PutRequest(
             key=row["key"],
             url=row["url"],
-            payload=json.loads(row["payload"]),
+            payload=json.loads(self._reveal(row["payload"], row["sensitive_enc"])),
             source_version=row["source_version"],
             event=row["event"],
             labels=json.loads(row["labels"]) if row["labels"] else None,
@@ -1578,6 +1652,7 @@ class Repository:
             user_id=row["user_id"],
             terminal=bool(row["terminal"]),
             force=True,
+            sensitive_paths=json.loads(row["sensitive_paths"]) if row["sensitive_paths"] else [],
         )
         result = self._put(conn, req)
         conn.execute(

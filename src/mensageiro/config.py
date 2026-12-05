@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     max_payload_bytes: int = 1024 * 1024
     max_key_length: int = 255
     max_labels: int = 16
+    # Campos protegidos do payload (D-36): no máximo N caminhos por PUT.
+    max_sensitive_paths: int = 32
 
     # --- Política de entrega (padrões; o cliente pode sobrescrever por chave) ---
     success_status_codes: Annotated[list[int], NoDecode] = Field(default_factory=lambda: [200])
@@ -87,6 +89,8 @@ class Settings(BaseSettings):
     lease_margin_seconds: float = 30.0
     response_excerpt_bytes: int = 1024
     shutdown_grace_seconds: float = 20.0
+    # Sem "/": vira "<nome>/<versão do mensageiro>". Com "/" (ex.: "Worker-Pet-N3/v1.0"), vai
+    # exatamente como configurado (D-38).
     user_agent: str = "mensageiro"
 
     # --- API -------------------------------------------------------------
@@ -97,6 +101,12 @@ class Settings(BaseSettings):
     api_workers: int = 1
     # Threads que executam as rotas síncronas. None = 8 no SQLite, 40 no PostgreSQL.
     threadpool_size: int | None = None
+    # Ingestão com commit em grupo (D-35): até N PUTs por transação, M escritores por processo.
+    # Escritores: None = 1 no SQLite (um escritor de qualquer forma), 4 no PostgreSQL.
+    ingest_batch_max: int = Field(default=128, ge=1, le=5_000)
+    ingest_writers: int | None = Field(default=None, ge=1, le=64)
+    # Itens por chamada em POST /v1/webhooks:batch (o corpo também respeita MAX_BODY_BYTES).
+    max_batch_items: int = Field(default=1_000, ge=1, le=10_000)
     log_level: str = "info"
 
     # --- Retenção / prune ------------------------------------------------
