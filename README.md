@@ -15,6 +15,10 @@ estava pendente quando chegou `entregue`, só `entregue` é entregue.
 - Painel em `/dashboard`, estatísticas com filtros e agrupamentos, alertas em `/v1/alerts`,
   métricas Prometheus em `/metrics`.
 - Limpeza automática e incremental, com janela de deduplicação documentada.
+- **Sempre aceita o pedido:** com o banco travado ou fora do ar, o `PUT` vai para um spool
+  local durável (`202`) e é consolidado sozinho quando o banco volta.
+- Cada PR recebe um relatório de desempenho (base × PR) e segurança; a `main` guarda o
+  histórico no branch `metrics`.
 
 ## Começo rápido
 
@@ -54,7 +58,8 @@ Abra `http://localhost:8080/dashboard` e informe o token.
 
 ## Garantias em uma página
 
-- **Persistência antes da resposta.** O `PUT` só responde 2xx depois do commit.
+- **Persistência antes da resposta.** O `PUT` só responde 2xx depois do commit: no banco
+  (`200`/`201`) ou, com o banco indisponível, no spool local com `fsync` (`202`).
 - **Última versão vence.** Conteúdo novo para a mesma chave cria nova revisão, substitui URL e
   payload pendentes e agenda envio imediato. Conteúdo idêntico (hash canônico de URL + payload)
   não cria revisão nem reenvia algo já entregue.
@@ -68,6 +73,11 @@ Abra `http://localhost:8080/dashboard` e informe o token.
 - **Prazo.** Pendentes são tentadas até a confirmação ou até `ttl_seconds` (padrão 7 dias). Uma
   revisão pendente nunca é apagada por idade; ela expira para `expired`, aparece nos alertas e
   pode ser reaberta com `/retry`.
+- **Falhas previsíveis viram espera, não perda.** Lock ou queda do banco: o `PUT` vai para o
+  spool; o worker re-tenta reserva e gravação de resultados com backoff (1s, 2s, 4s... até 30s)
+  em vez de descartar um resultado e reenviar.
+- **Depois da confirmação do destino, acabou.** Uma entrega confirmada não é reenviada. Se uma
+  versão nova chega enquanto o destino demora, só a versão nova é enviada dali em diante.
 
 ## Licença
 
