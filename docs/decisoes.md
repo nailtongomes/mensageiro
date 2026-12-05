@@ -416,3 +416,66 @@ Uma URL real no corpo faz uma entrega de verdade e exige token completo. É o ca
   `:1.0.0`, não `latest`. O Dependabot propõe as atualizações.
 - Os compose trazem limites de CPU e memória medidos: 1 CPU e 256 MiB no `serve`.
 - Há uma demo com dados fictícios (`mensageiro demo`) para avaliar a imagem antes da produção.
+
+## Baixa manutenção em produção (versão 1.1.0)
+
+**D-54. Backup automático do SQLite.** Com SQLite, o serviço faz sozinho uma cópia online
+conferida (`integrity_check`) a cada `BACKUP_INTERVAL_SECONDS` (1 dia). Ele guarda as
+`BACKUP_KEEP` (7) mais recentes em `BACKUP_DIR` (padrão `<DATA_DIR>/backup`). Antes de aplicar
+uma migration num banco que já tem dados, faz uma cópia `pre-migracao-<de>-para-<até>-*.db` (as 3
+últimas ficam). Se essa cópia falhar, a migration não roda e o serviço não sobe. Como as
+migrations só avançam (D-53), essa cópia é o caminho de volta de uma atualização.
+
+- O estado fica em `ultimo-backup.json`, na pasta das cópias, e não no banco. Assim vale entre
+  processos e reinícios, e continua legível com o banco travado.
+- Alertas: `backup_failed` (a última tentativa falhou; nova tentativa em até 1 hora) e
+  `backup_stale` (crítico: sem cópia boa há mais de 2 intervalos).
+- A cópia é feita num passo só da API de backup do SQLite. Em modo WAL, a leitura não trava a
+  escrita. Em vários passos, qualquer escrita de outra conexão recomeçaria a cópia do zero, e
+  com tráfego contínuo ela poderia nunca terminar. Isso vale também para `mensageiro backup`.
+- As cópias ficam no mesmo volume do banco. Elas protegem de erro de software, migration ou
+  corrupção, não da perda do disco. Para isso, sincronize a pasta para fora (rclone, restic)
+  junto com a chave de criptografia.
+- PostgreSQL continua com `pg_dump` ou o backup do provedor.
+
+**D-55. Disco e configuração viram alertas.** Dois problemas que só aparecem quando já é tarde
+passam a ser avisados:
+
+- `disk_low`: menos de `ALERT_DISK_FREE_PERCENT` (10%) livre no volume de `DATA_DIR`. Fica crítico
+  abaixo da metade disso. Banco, spool e backups ficam ali.
+- `config_warning`: configurações que funcionam, mas quebram algo em silêncio:
+  - `weak_token`: token com menos de 24 caracteres ou com cara de exemplo;
+  - `encryption_key_in_volume`: chave de criptografia só no volume;
+  - `public_url`: `PUBLIC_URL` vazio;
+  - `client_ip_header`: chega um cabeçalho de IP real de proxy (`CF-Connecting-IP` e afins),
+    vindo de rede privada, com `CLIENT_IP_HEADER` vazio, e então o banimento da D-51 não
+    protege nada;
+  - `backup_disabled`: SQLite sem backup automático.
+- Os avisos também vão para o log na partida. Quem aceita um aviso o silencia com
+  `CONFIG_WARNINGS_IGNORE=<código>`. A demo não tem avisos.
+- Métricas novas: `mensageiro_disk_free_bytes`, `mensageiro_disk_free_ratio` e
+  `mensageiro_backup_last_success_timestamp_seconds`.
+
+**D-56. O repositório se mantém sozinho.**
+
+- **Logs:** todos os serviços dos compose usam `json-file` com rotação (3 arquivos de 10 MiB).
+  O padrão do Docker cresce sem limite.
+- **Dependabot:** o Dependabot passa a olhar também os compose (`docker-compose`), menos a
+  imagem do próprio mensageiro e as versões maiores do PostgreSQL. Uma versão maior exige dump
+  e restore, à mão. No Dockerfile, cada imagem base fica escrita numa linha `FROM`, porque o
+  Dependabot não lê `ARG` nem imagem em `COPY --from`. Antes, o Python e o uv ficariam parados
+  na versão fixada.
+- **Release pelo GitHub:** o workflow `release` ganhou o botão "Run workflow". A partir da `main`,
+  ele lança a versão do `pyproject.toml`, depois de conferir o `CHANGELOG.md` e se a tag já
+  existe. A tag só é criada no fim, junto com a release, se a suíte, o teste de atualização e o
+  benchmark passarem. Lançar não depende mais de ter um clone com permissão para enviar tags.
+  O `git push` de tag continua valendo.
+- **Varredura semanal** (`security-weekly`): toda segunda, a imagem da última release passa pelo
+  Trivy (CRITICAL e HIGH com correção), e as dependências travadas dela pelo pip-audit. Se houver
+  achado, uma issue é aberta ou atualizada; quando volta a passar, a issue é fechada. Sem isso, uma
+  CVE nova numa imagem já publicada só apareceria no próximo PR.
+- **Avaliado e não adotado:**
+  - merge automático dos PRs do Dependabot: uma dependência pode quebrar o serviço sem ninguém
+    olhar;
+  - heartbeat de saída: o n8n já consulta `/health`;
+  - banimento com prazo: contraria a D-51.

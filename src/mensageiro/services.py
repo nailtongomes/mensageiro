@@ -16,6 +16,7 @@ from .metrics import Metrics
 from .repository import Repository
 from .spool import Spool
 from .stats import Stats
+from .upkeep import config_warnings
 
 log = logging.getLogger(__name__)
 
@@ -60,4 +61,7 @@ def build_services(
     metrics.attach_db(stats, alerts)
     if spool is not None:
         metrics.attach_spool(spool)
+    metrics.attach_host(settings, alerts.backup)
+    for warning in config_warnings(settings):
+        log.warning("configuração a revisar [%s]: %s", warning.code, warning.message)
     return Services(settings, db, repo, stats, alerts, Maintenance(repo), metrics, bans, spool)

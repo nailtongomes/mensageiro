@@ -1,6 +1,6 @@
 # Exemplo para rodar localmente em um comando:
 #
-#   docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.0.0 demo   # só a demo, sem compose
+#   docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.1.0 demo   # só a demo, sem compose
 #   docker compose up -d                      # mensageiro + receptor de demonstração
 #   docker compose --profile demo run --rm seed   # (opcional) popula com dados de exemplo
 #   abra http://localhost:8080/dashboard  (token: o valor de MENSAGEIRO_TOKEN abaixo)
@@ -9,9 +9,16 @@
 # deploy/compose.postgres.yml, e defina tokens e chave de criptografia de verdade.
 x-token: &token ${MENSAGEIRO_TOKEN:-troque-este-token}
 
+# Logs do Docker com rotação (D-56): até 3 arquivos de 10 MiB por serviço. Sem isso, o log de
+# cada container cresce até encher o disco.
+x-logging: &logging
+  driver: json-file
+  options: {max-size: "10m", max-file: "3"}
+
 services:
   mensageiro:
-    image: ghcr.io/nailtongomes/mensageiro:1.0.0
+    logging: *logging
+    image: ghcr.io/nailtongomes/mensageiro:1.1.0
     build: .                       # `docker compose up --build` usa o código local
     command: ["serve"]
     restart: unless-stopped
@@ -36,6 +43,7 @@ services:
   # Recebe os webhooks e imprime cada entrega: `docker compose logs -f receiver`.
   # Caminho com /falha responde 500; com /lento demora 3s.
   receiver:
+    logging: *logging
     image: python:3.13.18-slim-trixie
     command: ["python", "/app/demo_receiver.py"]
     restart: unless-stopped
@@ -46,6 +54,7 @@ services:
 
   # Dados de demonstração (pedidos entregues, falhando, ignorados, abortados, exportados).
   seed:
+    logging: *logging
     profiles: ["demo"]
     image: python:3.13.18-slim-trixie
     command:

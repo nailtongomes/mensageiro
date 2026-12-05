@@ -414,10 +414,12 @@ def test_version_is_consistent_and_in_changelog():
 
 def test_dockerfile_pins_base_images():
     text = (ROOT / "Dockerfile").read_text()
-    images = re.findall(r"^ARG \w+_IMAGE=(\S+)", text, re.MULTILINE)
-    images += [i for i in re.findall(r"--from=(\S+)", text) if i != "build"]
-    images += [i for i in re.findall(r"^FROM (\S+)", text, re.MULTILINE) if "$" not in i]
-    assert len(images) >= 2
+    # Só linhas FROM com a imagem escrita: é o que o Dependabot sabe atualizar (D-56).
+    assert not re.search(r"^ARG ", text.split("\nFROM", 1)[0], re.MULTILINE)
+    assert "${" not in "".join(re.findall(r"^FROM .*", text, re.MULTILINE))
+    images = re.findall(r"^FROM (\S+)", text, re.MULTILINE)
+    assert set(re.findall(r"--from=(\S+)", text)) <= {"uv", "build"}
+    assert len(images) >= 3
     for image in images:
         assert re.search(r":\d+\.\d+\.\d+", image), f"imagem sem versão exata: {image}"
 

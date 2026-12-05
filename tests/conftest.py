@@ -53,6 +53,8 @@ def make_settings(backend: str, tmp_path: Path, **overrides: object) -> Settings
         "encryption_keys": [ENC_KEY],
         "retry_jitter": 0.0,
         "db_pool_size": 5,
+        # Token curto e sem PUBLIC_URL de propósito nos testes (avisos testados à parte, D-55).
+        "config_warnings_ignore": ["weak_token", "public_url"],
     }
     values.update(overrides)
     return Settings(**values)  # type: ignore[arg-type]

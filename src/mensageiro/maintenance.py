@@ -16,6 +16,7 @@ from typing import Any
 from sqlalchemy import and_, delete, insert, or_, select, text, update
 
 from . import __version__
+from .backup import AutoBackup
 from .db import MAINTENANCE_LOCK_ID
 from .hashing import canary_key
 from .repository import CANCELLED, DELIVERED, EXPIRED, PENDING, PutRequest, Repository
@@ -33,6 +34,7 @@ class Maintenance:
         self.settings = repo.settings
         self.clock = repo.clock
         self._last_sqlite_maintenance = 0
+        self.backup = AutoBackup(self.db.sqlite_path(), self.settings, self.clock)
 
     # ------------------------------------------------------------ Heartbeat
     def heartbeat(self, worker_id: str, mode: str, in_flight: int, started_at: int) -> None:
@@ -93,6 +95,7 @@ class Maintenance:
             result.update(self.prune())
             if self.db.is_sqlite:
                 result["sqlite"] = self.sqlite_maintenance()
+                result["backup"] = self.backup.run_if_due()
             return result
 
     def expire_due(self) -> int:

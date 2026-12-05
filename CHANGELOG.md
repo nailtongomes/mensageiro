@@ -11,6 +11,37 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.1.0] - 2026-12-05
+
+Baixa manutenção em produção (D-54 a D-56). Nenhuma mudança de contrato, migration ou variável
+removida.
+
+### Adicionado
+
+- **Backup automático do SQLite** (D-54): cópia online conferida uma vez por dia em
+  `/data/backup`, guardando as 7 mais recentes (`BACKUP_INTERVAL_SECONDS`, `BACKUP_KEEP`,
+  `BACKUP_DIR`), e uma cópia `pre-migracao-*` antes de aplicar uma migration num banco com dados
+  (`BACKUP_BEFORE_MIGRATE`). Alertas `backup_failed` e `backup_stale`.
+- **Alerta `disk_low`** (D-55): pouco espaço no volume de `DATA_DIR` (`ALERT_DISK_FREE_PERCENT`).
+- **Alerta `config_warning`** (D-55): token fraco ou de exemplo, chave de criptografia só no
+  volume, `PUBLIC_URL` vazio, cabeçalho de IP real de proxy sem `CLIENT_IP_HEADER` e backup
+  desligado. Também vão para o log na partida. `CONFIG_WARNINGS_IGNORE` aceita um aviso.
+- Métricas `mensageiro_disk_free_bytes`, `mensageiro_disk_free_ratio` e
+  `mensageiro_backup_last_success_timestamp_seconds`.
+- **Release pelo GitHub** (D-56): botão *Run workflow* no workflow `release`. Ele lança a versão
+  do `pyproject.toml` da `main` e cria a tag no fim, só se tudo passar.
+- **Varredura semanal** (D-56): Trivy na imagem da última release e pip-audit nas dependências
+  dela. Se houver achado, abre uma issue; quando volta a passar, fecha.
+
+### Alterado
+
+- Compose de exemplo e de deploy: rotação de log do Docker (3 arquivos de 10 MiB por serviço).
+- Dependabot também nos compose (exceto a imagem do mensageiro e as versões maiores do
+  PostgreSQL). O Dockerfile tem cada imagem base numa linha `FROM`: antes, o Dependabot não via
+  o Python nem o uv.
+- `mensageiro backup` copia num passo só da API de backup do SQLite. Com escrita contínua, a cópia
+  em vários passos podia recomeçar sem fim.
+
 ## [1.0.0] - 2026-12-05
 
 Primeira versão para produção (caso FlaskHub). Reúne os PRs #7 a #14 e a issue #15.
@@ -44,5 +75,6 @@ Primeira versão para produção (caso FlaskHub). Reúne os PRs #7 a #14 e a iss
 - Imagem base `python:3.13.18-slim-trixie` e `uv 0.11.33` fixados; compose de exemplo e de
   deploy usam `ghcr.io/nailtongomes/mensageiro:1.0.0` em vez de `latest`.
 
-[Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.0.0...HEAD
+[Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/nailtongomes/mensageiro/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.0.0

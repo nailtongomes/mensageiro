@@ -117,6 +117,10 @@ Kuma procurando `"status":"ok"`).
 | `ip_banned` | aviso | Há IP banido por token inválido; revise na aba Bloqueios ([D-51](decisoes.md)) | `AUTH_BAN_MAX_FAILURES`, `AUTH_BAN_WINDOW_SECONDS` |
 | `ingest_invalid` | aviso | Itens inválidos na rota de ingestão nas últimas 24 h (a fila de origem não repete) ([D-49](decisoes.md)) | — |
 | `db_size` | aviso | Banco acima de 5 GiB | `ALERT_DB_SIZE_BYTES` |
+| `disk_low` | aviso/crítico | Menos de 10% livre no volume de `DATA_DIR` (crítico abaixo de 5%) ([D-55](decisoes.md)) | `ALERT_DISK_FREE_PERCENT` |
+| `backup_failed` | aviso | A última tentativa de backup automático do SQLite falhou; nova tentativa em até 1 h ([D-54](decisoes.md)) | — |
+| `backup_stale` | crítico | Sem backup automático bom há mais de 2 intervalos | `BACKUP_INTERVAL_SECONDS` |
+| `config_warning` | aviso | Configuração que quebra algo em silêncio (token fraco, chave só no volume, `PUBLIC_URL` ou `CLIENT_IP_HEADER` faltando, backup desligado); `labels.codes` lista os códigos ([D-55](decisoes.md)) | `CONFIG_WARNINGS_IGNORE` |
 | `database_unavailable` | crítico | O banco principal não respondeu; pedidos novos vão para o spool | — |
 | `spool_backlog` | aviso/crítico | Pedidos no spool local há mais de 60s (crítico com 600s) | `ALERT_SPOOL_AGE_SECONDS` |
 | `spool_ignored` | aviso | Pedidos aceitos pelo spool (202) que viraram ignorados na consolidação nas últimas 24h (versão antiga ou obsoletos); revise em `GET /v1/ignored` | — |
@@ -128,8 +132,9 @@ O `user_id` de teste (`TEST_USER_ID`, D-45) fica fora de `expiring_soon`, `expir
 O worker grava o início de cada alerta (`since`) e, se configurado, notifica por webhook (ver
 [operacao.md](operacao.md#alertas-no-celular)).
 
-Os alertas do spool valem para o container que responde (cada réplica da API tem o seu
-spool). Com o banco fora, `/v1/alerts` continua respondendo com `database_unavailable` e os
+Os alertas do spool, de disco, de backup e de configuração valem para o container que
+responde (cada réplica da API tem o seu spool e o seu volume). O aviso `client_ip_header`
+depende das requisições que aquele processo recebeu. Com o banco fora, `/v1/alerts` continua respondendo com `database_unavailable` e os
 alertas do spool.
 
 ### `GET /v1/spool`
@@ -169,6 +174,8 @@ cache de 5 s, e valem para o serviço inteiro. Os contadores são do processo.
 | `mensageiro_admin_actions_total{action}`, `mensageiro_admin_items_total{action}` (ações auditadas e itens afetados) | counter |
 | `mensageiro_ingest_batch_size` (PUTs por transação no commit em grupo, D-35) | histogram |
 | `mensageiro_ingest_queue` (PUTs esperando o escritor da ingestão neste processo) | gauge |
+| `mensageiro_disk_free_bytes`, `mensageiro_disk_free_ratio` (volume de `DATA_DIR`) | gauge |
+| `mensageiro_backup_last_success_timestamp_seconds` (SQLite, backup automático) | gauge |
 | `mensageiro_auth_failures_total{result}` (`invalid`: token errado; `banned`: IP banido; `blocked`: requisição recusada de IP banido) | counter |
 
 Exemplo de regra: avisar quando há ignorados esperando revisão há mais de um dia

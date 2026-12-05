@@ -1,19 +1,67 @@
 name: release
 
-# Publica a imagem ao criar uma tag vX.Y.Z (ou vX.Y.Z-rc.N para pré-release).
+# Publica a imagem de uma versão (D-53, D-56). Dois jeitos de começar:
+# - botão "Run workflow" (aba Actions, na main): lança a versão do pyproject.toml do último
+#   commit da main; a tag vX.Y.Z é criada no fim, junto com a release, só se tudo passar;
+# - git push de uma tag vX.Y.Z (ou vX.Y.Z-rc.N para pré-release).
+# Nos dois casos, a versão do pyproject.toml e a seção do CHANGELOG.md precisam bater com a tag.
 on:
   push:
     tags: ["v*.*.*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    name: versão e changelog
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: v
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [ "${EVENT}" = "workflow_dispatch" ]; then
+            if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+              echo "::error::Rode o release a partir da main (escolhida: ${GITHUB_REF})."; exit 1
+            fi
+            tag="v${version}"
+            if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+              echo "::error::${tag} já existe. Suba a versão no pyproject.toml e no CHANGELOG.md (docs/release.md)."; exit 1
+            fi
+          else
+            tag="${GITHUB_REF_NAME}"
+            if [ "${tag#v}" != "${version}" ]; then
+              echo "::error::A tag ${tag} não bate com a versão ${version} do pyproject.toml."; exit 1
+            fi
+          fi
+          if ! grep -q "^## \[${version}\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md sem a seção ## [${version}]."; exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "Versão ${tag} no commit ${GITHUB_SHA}" >> "${GITHUB_STEP_SUMMARY}"
+
   checks:
+    needs: [prepare]
     uses: ./.github/workflows/ci.yml
 
   upgrade:
     name: migração a partir da versão anterior
+    needs: [prepare]
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -31,12 +79,13 @@ jobs:
           fetch-depth: 0
       - uses: astral-sh/setup-uv@v7
       - run: uv sync --frozen
-      - run: bash scripts/upgrade_test.sh "${GITHUB_REF_NAME}"
+      - run: bash scripts/upgrade_test.sh "${{ needs.prepare.outputs.sha }}"
         env:
           MENSAGEIRO_TEST_PG_URL: postgresql+psycopg://mensageiro:mensageiro@localhost:5432/mensageiro_test
 
   benchmark:
     name: benchmark contra baseline
+    needs: [prepare]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -53,7 +102,7 @@ jobs:
 
   publish:
     name: publicar no GHCR
-    needs: [checks, upgrade, benchmark]
+    needs: [prepare, checks, upgrade, benchmark]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -74,11 +123,11 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           # latest só para versões estáveis (pré-releases semver não recebem latest).
-          flavor: latest=auto
+          flavor: latest=${{ !contains(needs.prepare.outputs.tag, '-') }}
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+            type=semver,pattern={{version}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.prepare.outputs.tag }}
+            type=semver,pattern={{major}},value=${{ needs.prepare.outputs.tag }},enable=${{ !startsWith(needs.prepare.outputs.tag, 'v0.') }}
             type=sha,format=long
       - id: build
         uses: docker/build-push-action@v7
@@ -88,7 +137,7 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: VERSION=${{ github.ref_name }}
+          build-args: VERSION=${{ needs.prepare.outputs.tag }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha
@@ -102,8 +151,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DIGEST: ${{ steps.build.outputs.digest }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          SHA: ${{ needs.prepare.outputs.sha }}
         run: |
           prerelease=""
-          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then prerelease="--prerelease"; fi
-          gh release create "${GITHUB_REF_NAME}" --generate-notes $prerelease \
-            --notes "Imagem: \`ghcr.io/${GITHUB_REPOSITORY}@${DIGEST}\`"
+          if [[ "${TAG}" == *-* ]]; then prerelease="--prerelease"; fi
+          # Pelo botão, a tag ainda não existe: a release cria a tag no commit testado.
+          gh release create "${TAG}" --target "${SHA}" --generate-notes $prerelease \
+            --notes "Imagem: \`ghcr.io/${GITHUB_REPOSITORY}:${TAG#v}@${DIGEST}\`"

@@ -215,6 +215,7 @@ def migrate(db: Database, revision: str = "head") -> None:
     """Aplica migrations. Em PostgreSQL usa advisory lock (várias réplicas podem subir juntas)."""
     from alembic import command
 
+    _backup_before_migration(db, revision)
     cfg = alembic_config(db.settings)
     with db.engine.connect() as conn:
         if not db.is_sqlite:
@@ -229,6 +230,23 @@ def migrate(db: Database, revision: str = "head") -> None:
                 conn.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": MIGRATIONS_LOCK_ID})
                 conn.commit()
     log.info("migrations aplicadas (%s)", revision)
+
+
+def _backup_before_migration(db: Database, revision: str) -> None:
+    """SQLite com dados e migration pendente: cópia conferida antes (D-54). Se a cópia falhar,
+    a migration não roda e o serviço não sobe com o banco pela metade."""
+    if not (db.is_sqlite and db.settings.backup_before_migrate):
+        return
+    path = db.sqlite_path()
+    if path is None or not path.exists() or path.stat().st_size == 0:
+        return
+    current = current_revision(db)
+    target = head_revision(db) if revision == "head" else revision
+    if current is None or target is None or current == target:
+        return
+    from .backup import backup_before_migration
+
+    backup_before_migration(path, db.settings.backup_path, current, target, int(time.time() * 1000))
 
 
 def current_revision(db: Database) -> str | None:

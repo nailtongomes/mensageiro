@@ -180,6 +180,15 @@ class Settings(BaseSettings):
     sqlite_checkpoint_interval: float = 300.0
     sqlite_incremental_vacuum_pages: int = 2_000
 
+    # --- Backup automático (SQLite, D-54) ----------------------------------
+    # Cópia online conferida a cada N segundos (0 desliga), guardando as BACKUP_KEEP mais
+    # recentes em BACKUP_DIR (padrão: <DATA_DIR>/backup). Antes de aplicar uma migration num
+    # banco existente, uma cópia "pre-migracao-*" (as 3 últimas ficam). PostgreSQL: pg_dump.
+    backup_interval_seconds: int = Field(default=DAY, ge=0)
+    backup_keep: int = Field(default=7, ge=1)
+    backup_dir: Path | None = None
+    backup_before_migrate: bool = True
+
     # --- Alertas ---------------------------------------------------------
     alert_worker_stale_seconds: int = 90
     alert_backlog_due: int = 1_000
@@ -191,6 +200,11 @@ class Settings(BaseSettings):
     alert_failure_window_seconds: int = 900
     alert_destination_min_attempts: int = 3
     alert_db_size_bytes: int = 5 * 1024**3
+    # Espaço livre no volume de DATA_DIR (banco, spool, backups): aviso abaixo de N% livre,
+    # crítico abaixo da metade disso (D-55).
+    alert_disk_free_percent: float = Field(default=10.0, ge=0, le=100)
+    # Avisos de configuração (alerta config_warning, D-55) que você decidiu aceitar, por código.
+    config_warnings_ignore: Annotated[list[str], NoDecode] = Field(default_factory=list)
     alert_webhook_url: str | None = None
     alert_webhook_format: str = "json"  # json | text | slack
     alert_repeat_seconds: int = 6 * 3600
@@ -208,6 +222,7 @@ class Settings(BaseSettings):
         "allowed_hosts",
         "success_status_codes",
         "retry_schedule",
+        "config_warnings_ignore",
         mode="before",
     )
     @classmethod
@@ -266,6 +281,10 @@ class Settings(BaseSettings):
     @property
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")
+
+    @property
+    def backup_path(self) -> Path:
+        return self.backup_dir or self.data_dir / "backup"
 
 
 @lru_cache

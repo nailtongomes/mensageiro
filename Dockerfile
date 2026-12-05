@@ -1,9 +1,11 @@
 # syntax=docker/dockerfile:1
 # Imagens base com versão exata (D-53): o build de uma tag é reproduzível. O Dependabot (docker,
 # mensal) propõe as atualizações; o upgrade de segurança do Debian roda a cada build.
-ARG PYTHON_IMAGE=python:3.13.18-slim-trixie
-FROM ${PYTHON_IMAGE} AS build
-COPY --from=ghcr.io/astral-sh/uv:0.11.33 /uv /bin/uv
+# Cada imagem fica escrita numa linha FROM: o Dependabot não lê ARG nem imagem em COPY (D-56).
+FROM ghcr.io/astral-sh/uv:0.11.33 AS uv
+
+FROM python:3.13.18-slim-trixie AS build
+COPY --from=uv /uv /bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md LICENSE ./
@@ -16,7 +18,7 @@ RUN --mount=type=secret,id=extra_ca,required=false \
     if [ -s /run/secrets/extra_ca ]; then export SSL_CERT_FILE=/run/secrets/extra_ca; fi; \
     uv sync --frozen --no-dev --no-editable
 
-FROM ${PYTHON_IMAGE}
+FROM python:3.13.18-slim-trixie
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="mensageiro" \
       org.opencontainers.image.description="Fila persistente de webhooks com sobrescrita por chave" \

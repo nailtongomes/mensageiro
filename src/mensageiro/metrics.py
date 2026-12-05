@@ -12,6 +12,8 @@ from prometheus_client.registry import Collector
 
 if TYPE_CHECKING:
     from .alerts import Alerts
+    from .backup import AutoBackup
+    from .config import Settings
     from .spool import Spool
     from .stats import Stats
 
@@ -111,6 +113,52 @@ class Metrics:
 
     def attach_spool(self, spool: Spool) -> None:
         self.registry.register(_SpoolCollector(spool))
+
+    def attach_host(self, settings: Settings, backup: AutoBackup) -> None:
+        self.registry.register(_HostCollector(settings, backup))
+
+
+class _HostCollector(Collector):
+    """Disco do DATA_DIR e idade do último backup bom (D-54, D-55)."""
+
+    def __init__(self, settings: Settings, backup: AutoBackup) -> None:
+        self.settings = settings
+        self.backup = backup
+
+    def describe(self) -> Iterable[Metric]:
+        return []
+
+    def collect(self) -> Iterable[Metric]:
+        from .upkeep import disk_status
+
+        out: list[Metric] = []
+        disk = disk_status(self.settings.data_dir)
+        if disk:
+            out.append(
+                GaugeMetricFamily(
+                    "mensageiro_disk_free_bytes",
+                    "Espaço livre no volume de DATA_DIR",
+                    value=disk["free_bytes"],
+                )
+            )
+            out.append(
+                GaugeMetricFamily(
+                    "mensageiro_disk_free_ratio",
+                    "Fração livre do volume de DATA_DIR",
+                    value=disk["free_bytes"] / disk["total_bytes"] if disk["total_bytes"] else 1,
+                )
+            )
+        if self.backup.enabled:
+            last_ok = (self.backup.status() or {}).get("last_ok_at")
+            if last_ok:
+                out.append(
+                    GaugeMetricFamily(
+                        "mensageiro_backup_last_success_timestamp_seconds",
+                        "Momento do último backup automático bom",
+                        value=int(last_ok) / 1000,
+                    )
+                )
+        return out
 
 
 class _SpoolCollector(Collector):
