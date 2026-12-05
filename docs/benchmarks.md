@@ -144,9 +144,10 @@ depois, sem duplicidade.
   (cada destino tem seu limite de envios simultâneos), mas a reserva é feita por ordem de
   vencimento: com centenas de chaves vencidas num destino ruim, o tráfego para um destino
   saudável esperou ~2 s (p95) no cenário de erros em `serve` (0,3 s em `split`) e 3–10 s no
-  cenário de destino lento em `serve` (~3 s em `split`). Para a maioria dos usos (um ou poucos destinos) isso não aparece; está registrado como débito técnico.
+  cenário de destino lento em `serve` (~3 s em `split`). Para a maioria dos usos (um ou poucos destinos) isso
+  não aparece; está registrado como débito técnico.
 - **Repetição após `kill -9`.** As entregas em trânsito no momento da queda são reenviadas com o
-  mesmo `webhook-id` (~30 de 2.000 no teste). É a garantia "pelo menos uma vez": o receptor
+  mesmo `webhook-id` (30 a 64 de 2.000 no teste, conforme quantas estavam em trânsito). É a garantia "pelo menos uma vez": o receptor
   deduplica por `webhook-id`.
 - **Arquivo do PostgreSQL não encolhe após o prune.** As linhas são removidas (0 restantes),
   mas o espaço volta para reuso do próprio PostgreSQL, não para o disco (comportamento normal do
