@@ -407,8 +407,15 @@ class Bench:
         n: int,
         make: Callable[[int], tuple[str, dict[str, Any]]],
         concurrency: int | None = None,
+        ordered_per_key: bool = False,
     ) -> dict[str, Any]:
-        """Envia ``n`` PUTs com um cliente HTTP enxuto (o gerador não pode ser o gargalo)."""
+        """Envia ``n`` PUTs com um cliente HTTP enxuto (o gerador não pode ser o gargalo).
+
+        ``ordered_per_key``: a versão seguinte de uma chave só é enviada depois da resposta da
+        anterior, como faz um cliente real que publica versões em ordem. Sem isso, com muitos
+        clientes simultâneos, a versão N+1 pode chegar antes da N e a N é recusada (409), o
+        comportamento correto, mas que mede a corrida do gerador e não o serviço.
+        """
         if n > MAX_REQUESTS_PER_SCENARIO:
             raise ValueError("limite de segurança de requisições excedido")
         concurrency = concurrency or self.profile.concurrency
@@ -418,33 +425,48 @@ class Bench:
         changed = 0
         spooled = 0
         counter = iter(range(n))
+        last_sent: dict[str, asyncio.Future[None]] = {}
 
         async def worker() -> None:
-            nonlocal changed, spooled
             conn = RawConnection("127.0.0.1", API_PORT, {"authorization": f"Bearer {TOKEN}"})
             try:
                 for i in counter:
                     key, body = make(i)
-                    sent_at = time.time()
-                    t0 = time.perf_counter()
+                    done: asyncio.Future[None] | None = None
+                    if ordered_per_key:
+                        prev = last_sent.get(key)
+                        done = asyncio.get_running_loop().create_future()
+                        last_sent[key] = done
+                        if prev is not None:
+                            await prev
                     try:
-                        status, data = await conn.request("PUT", f"/v1/webhooks/{key}", body)
-                    except (OSError, asyncio.IncompleteReadError) as exc:
-                        errors[type(exc).__name__] = errors.get(type(exc).__name__, 0) + 1
-                        continue
-                    latencies.append(time.perf_counter() - t0)
-                    if status in (200, 201):
-                        if data["changed"]:
-                            changed += 1
-                            prev = acks.get(key)
-                            if prev is None or data["revision"] > prev[0]:
-                                acks[key] = (data["revision"], sent_at)
-                    elif status == 202:  # aceito pelo spool local (banco principal indisponível)
-                        spooled += 1
-                    else:
-                        errors[str(status)] = errors.get(str(status), 0) + 1
+                        await send(conn, key, body)
+                    finally:
+                        if done is not None:
+                            done.set_result(None)
             finally:
                 await conn.close()
+
+        async def send(conn: RawConnection, key: str, body: dict[str, Any]) -> None:
+            nonlocal changed, spooled
+            sent_at = time.time()
+            t0 = time.perf_counter()
+            try:
+                status, data = await conn.request("PUT", f"/v1/webhooks/{key}", body)
+            except (OSError, asyncio.IncompleteReadError) as exc:
+                errors[type(exc).__name__] = errors.get(type(exc).__name__, 0) + 1
+                return
+            latencies.append(time.perf_counter() - t0)
+            if status in (200, 201):
+                if data["changed"]:
+                    changed += 1
+                    prev = acks.get(key)
+                    if prev is None or data["revision"] > prev[0]:
+                        acks[key] = (data["revision"], sent_at)
+            elif status == 202:  # aceito pelo spool local (banco principal indisponível)
+                spooled += 1
+            else:
+                errors[str(status)] = errors.get(str(status), 0) + 1
 
         t0 = time.perf_counter()
         await asyncio.gather(*(worker() for _ in range(concurrency)))
@@ -559,6 +581,7 @@ class Bench:
                     "source_version": i // k + 1,
                 },
             ),
+            ordered_per_key=True,
         )
         drain = self.wait_drained(300)
         out = {"ingest": ing, "drain_seconds": drain}
