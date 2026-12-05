@@ -1,0 +1,34 @@
+# Instalação simples: uma instância (API + worker) com SQLite em volume local.
+#   cp .env.example .env && docker compose -f compose.sqlite.yml up -d
+# Não rode duas instâncias sobre o mesmo volume e não use filesystem de rede para o SQLite.
+services:
+  mensageiro:
+    image: ghcr.io/nailtongomes/mensageiro:latest
+    command: ["serve"]
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      MENSAGEIRO_DATABASE_URL: sqlite:////data/mensageiro.db
+    volumes:
+      - mensageiro-data:/data
+    stop_grace_period: 30s
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on: [mensageiro]
+    # Para testar sem o túnel, descomente:
+    # ports: ["127.0.0.1:8080:80"]
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on: [caddy]
+
+volumes:
+  mensageiro-data:

@@ -19,6 +19,9 @@ def _setup_logging(level: str) -> None:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
         stream=sys.stdout,
     )
+    # httpx registraria cada URL de destino em INFO; alembic repete o contexto a cada /ready.
+    for noisy in ("httpx", "httpcore", "alembic"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def _require_tokens(settings: Settings) -> None:

@@ -1,0 +1,109 @@
+name: release
+
+# Publica a imagem ao criar uma tag vX.Y.Z (ou vX.Y.Z-rc.N para pré-release).
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  upgrade:
+    name: migração a partir da versão anterior
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: mensageiro
+          POSTGRES_PASSWORD: mensageiro
+          POSTGRES_DB: mensageiro_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U mensageiro" --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      - run: bash scripts/upgrade_test.sh "${GITHUB_REF_NAME}"
+        env:
+          MENSAGEIRO_TEST_PG_URL: postgresql+psycopg://mensageiro:mensageiro@localhost:5432/mensageiro_test
+
+  benchmark:
+    name: benchmark contra baseline
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --frozen
+      # Runner compartilhado: só bloqueia regressões grosseiras. Comparações finas
+      # devem usar hardware dedicado (ver docs/benchmarks.md).
+      - run: uv run python -m bench.run --backend sqlite --profile smoke --out bench-release.json
+      - run: uv run python -m bench.compare bench-release.json --baseline bench/baseline-ci.json --tolerance 0.5
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench-release
+          path: bench-release.json
+
+  publish:
+    name: publicar no GHCR
+    needs: [checks, upgrade, benchmark]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          # latest só para versões estáveis (pré-releases semver não recebem latest).
+          flavor: latest=auto
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+            type=sha,format=long
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ github.ref_name }}
+          provenance: mode=max
+          sbom: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: criar release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          prerelease=""
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then prerelease="--prerelease"; fi
+          gh release create "${GITHUB_REF_NAME}" --generate-notes $prerelease \
+            --notes "Imagem: \`ghcr.io/${GITHUB_REPOSITORY}@${DIGEST}\`"

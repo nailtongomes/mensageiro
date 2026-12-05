@@ -1,0 +1,37 @@
+# syntax=docker/dockerfile:1
+FROM python:3.13-slim AS build
+COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md ./
+# A secret "extra_ca" é opcional: só para builds atrás de proxy TLS corporativo.
+RUN --mount=type=secret,id=extra_ca,required=false \
+    if [ -s /run/secrets/extra_ca ]; then export SSL_CERT_FILE=/run/secrets/extra_ca; fi; \
+    uv sync --frozen --no-dev --no-install-project
+COPY src ./src
+RUN --mount=type=secret,id=extra_ca,required=false \
+    if [ -s /run/secrets/extra_ca ]; then export SSL_CERT_FILE=/run/secrets/extra_ca; fi; \
+    uv sync --frozen --no-dev --no-editable
+
+FROM python:3.13-slim
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="mensageiro" \
+      org.opencontainers.image.description="Fila persistente de webhooks com sobrescrita por chave" \
+      org.opencontainers.image.source="https://github.com/nailtongomes/mensageiro" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.version="${VERSION}"
+RUN useradd --uid 10001 --create-home app && mkdir -p /data && chown app:app /data
+COPY --from=build /app/.venv /app/.venv
+ENV PATH=/app/.venv/bin:$PATH \
+    PYTHONUNBUFFERED=1 \
+    MENSAGEIRO_DATA_DIR=/data \
+    MENSAGEIRO_DATABASE_URL=sqlite:////data/mensageiro.db
+USER app
+WORKDIR /data
+VOLUME ["/data"]
+EXPOSE 8080
+# Em modo "worker" não há HTTP: desative o healthcheck no compose (healthcheck: disable: true).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD ["python", "-c", "import os,urllib.request; urllib.request.urlopen(f\"http://127.0.0.1:{os.environ.get('MENSAGEIRO_PORT','8080')}/health\", timeout=4)"]
+ENTRYPOINT ["mensageiro"]
+CMD ["serve"]

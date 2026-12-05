@@ -365,7 +365,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         try:
             services.db.ping()
             current = current_revision(services.db)
-            head = head_revision(services.db)
+            if "head" not in state:
+                state["head"] = head_revision(services.db)
+            head = state["head"]
         except Exception as exc:
             log.warning("ready: banco indisponível: %s", exc)
             return JSONResponse({"status": "unavailable", "reason": "database"}, status_code=503)

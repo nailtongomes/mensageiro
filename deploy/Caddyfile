@@ -1,0 +1,23 @@
+# Caddy atrás do cloudflared: o TLS público termina na Cloudflare; aqui é HTTP interno.
+:80 {
+	encode zstd gzip
+
+	# Payloads generosos: deixe folga sobre MENSAGEIRO_MAX_BODY_BYTES (2 MiB por padrão).
+	request_body {
+		max_size 4MB
+	}
+
+	# /metrics e /dashboard exigem token, mas não precisam ser públicos.
+	# Proteja-os com Cloudflare Access ou remova estas linhas para liberar.
+	@internal path /metrics
+	respond @internal 404
+
+	reverse_proxy mensageiro:8080 {
+		header_up X-Forwarded-Proto https
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}
