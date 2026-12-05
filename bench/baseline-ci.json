@@ -27,86 +27,86 @@
     "db_pool_size": 20
   },
   "environment": {
-    "date": "2026-12-05T04:54:41Z",
+    "date": "2026-12-05T05:26:35Z",
     "python": "3.12.3",
-    "platform": "Linux-7.0.0-1018-aws-x86_64-with-glibc2.39",
-    "cpu_model": "Intel(R) Xeon(R) 6975P-C",
+    "platform": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+    "cpu_model": "AMD EPYC 7763 64-Core Processor",
     "cpu_count": 4,
-    "memory_gib": 15.3,
+    "memory_gib": 15.6,
     "sqlite": "3.45.1",
-    "commit": "4e4a6d8"
+    "commit": "9992642"
   },
   "scenarios": {
     "ingest_new_keys": {
       "ingest": {
         "requests": 2000,
-        "seconds": 5.21,
-        "requests_per_second": 383.9,
+        "seconds": 7.64,
+        "requests_per_second": 261.9,
         "latency_ms": {
-          "p50": 82.22,
-          "p95": 99.49,
-          "p99": 114.92,
-          "max": 153.06
+          "p50": 118.95,
+          "p95": 152.44,
+          "p99": 180.37,
+          "max": 218.03
         },
         "errors": {},
         "changed": 2000,
         "spooled": 0
       },
-      "drain_after_ingest_seconds": 0.02358269691467285,
-      "db_growth_mib": 5.88,
+      "drain_after_ingest_seconds": 0.31424403190612793,
+      "db_growth_mib": 5.89,
       "delivered_keys": 2000,
       "receiver_requests": 2000,
       "duplicate_messages": 0,
       "lag_ms": {
-        "p50": 75.7,
-        "p95": 90.67,
-        "p99": 110.06,
-        "max": 120.98
+        "p50": 107.98,
+        "p95": 136.84,
+        "p99": 149.69,
+        "max": 178.38
       },
       "counts": {
         "/fast": 2000
       },
       "resources": {
-        "service": {
-          "cpu_avg_pct": 78.7,
-          "rss_max_mib": 107.5
-        },
         "load_generator": {
-          "cpu_avg_pct": 6.2,
-          "rss_max_mib": 51.6
+          "cpu_avg_pct": 7.1,
+          "rss_max_mib": 51.2
         },
         "receiver": {
-          "cpu_avg_pct": 3.1,
+          "cpu_avg_pct": 3.4,
           "rss_max_mib": 33.4
+        },
+        "service": {
+          "cpu_avg_pct": 85.4,
+          "rss_max_mib": 108.6
         }
       },
-      "wall_seconds": 6.8,
+      "wall_seconds": 10.0,
       "db_size_mib": 6.03
     },
     "overwrite_same_keys": {
       "ingest": {
         "requests": 2000,
-        "seconds": 5.98,
-        "requests_per_second": 334.7,
+        "seconds": 8.58,
+        "requests_per_second": 233.2,
         "latency_ms": {
-          "p50": 96.51,
-          "p95": 114.86,
-          "p99": 128.08,
-          "max": 146.09
+          "p50": 134.41,
+          "p95": 172.19,
+          "p99": 190.1,
+          "max": 210.84
         },
         "errors": {},
         "changed": 2000,
         "spooled": 0
       },
-      "drain_seconds": 0.28750133514404297,
+      "drain_seconds": 0.30245399475097656,
       "delivered_keys": 20,
       "receiver_requests": 2000,
       "duplicate_messages": 0,
       "lag_ms": {
-        "p50": 81.03,
-        "p95": 95.82,
-        "p99": 96.81,
-        "max": 96.81
+        "p50": 108.71,
+        "p95": 121.05,
+        "p99": 131.38,
+        "max": 131.38
       },
       "counts": {
         "/fast": 2000
@@ -115,158 +115,158 @@
       "sent_per_revision": 1.0,
       "keys_final_state_delivered": "20/20",
       "resources": {
-        "service": {
-          "cpu_avg_pct": 87.0,
-          "rss_max_mib": 107.5
-        },
         "load_generator": {
-          "cpu_avg_pct": 8.5,
-          "rss_max_mib": 55.1
+          "cpu_avg_pct": 9.3,
+          "rss_max_mib": 55.6
         },
         "receiver": {
-          "cpu_avg_pct": 2.7,
+          "cpu_avg_pct": 3.5,
           "rss_max_mib": 33.4
+        },
+        "service": {
+          "cpu_avg_pct": 86.8,
+          "rss_max_mib": 108.6
         }
       },
-      "wall_seconds": 7.4,
-      "db_size_mib": 4.27
+      "wall_seconds": 10.4,
+      "db_size_mib": 4.29
     },
     "delivery_fast_receiver": {
       "backlog": 2000,
-      "ingest_requests_per_second": 926.8,
-      "startup_seconds": 0.7,
-      "drain_seconds": 4.6,
-      "deliveries_per_second": 434.7,
+      "ingest_requests_per_second": 667.8,
+      "startup_seconds": 0.89,
+      "drain_seconds": 6.68,
+      "deliveries_per_second": 299.5,
       "receiver_requests": 2000,
       "duplicate_messages": 0,
       "resources": {
-        "service": {
-          "cpu_avg_pct": 87.9,
-          "rss_max_mib": 100.8
-        },
         "load_generator": {
-          "cpu_avg_pct": 7.1,
-          "rss_max_mib": 56.4
+          "cpu_avg_pct": 8.8,
+          "rss_max_mib": 58.1
         },
         "receiver": {
-          "cpu_avg_pct": 2.4,
-          "rss_max_mib": 33.5
+          "cpu_avg_pct": 2.9,
+          "rss_max_mib": 33.4
+        },
+        "service": {
+          "cpu_avg_pct": 84.8,
+          "rss_max_mib": 103.9
         }
       },
-      "wall_seconds": 8.6,
-      "db_size_mib": 6.41
+      "wall_seconds": 11.9,
+      "db_size_mib": 5.8
     },
     "slow_receiver_isolation": {
       "slow_keys": 40,
       "slow_delay_seconds": 2.0,
       "per_host_concurrency": 8,
       "fast_keys": 300,
-      "fast_all_delivered_seconds": 0.92,
+      "fast_all_delivered_seconds": 1.22,
       "fast_lag_ms": {
-        "p50": 284.29,
-        "p95": 328.2,
-        "p99": 349.23,
-        "max": 364.77
+        "p50": 427.81,
+        "p95": 482.88,
+        "p99": 579.54,
+        "max": 588.43
       },
       "slow_lag_ms": {
-        "p50": 4277.63,
-        "p95": 8220.46,
-        "p99": 8421.17,
-        "max": 8421.17
+        "p50": 4096.6,
+        "p95": 8086.19,
+        "p99": 8232.72,
+        "max": 8232.72
       },
       "slow_expected_drain_seconds": 10.0,
-      "total_drain_seconds": 9.681784629821777,
+      "total_drain_seconds": 9.01094365119934,
       "resources": {
-        "service": {
-          "cpu_avg_pct": 9.8,
-          "rss_max_mib": 101.5
-        },
         "load_generator": {
-          "cpu_avg_pct": 6.8,
-          "rss_max_mib": 56.4
+          "cpu_avg_pct": 9.2,
+          "rss_max_mib": 58.1
         },
         "receiver": {
-          "cpu_avg_pct": 0.5,
-          "rss_max_mib": 33.5
+          "cpu_avg_pct": 0.7,
+          "rss_max_mib": 33.4
+        },
+        "service": {
+          "cpu_avg_pct": 11.3,
+          "rss_max_mib": 103.9
         }
       },
-      "wall_seconds": 11.6,
-      "db_size_mib": 2.43
+      "wall_seconds": 11.5,
+      "db_size_mib": 4.42
     },
     "errors_and_timeouts": {
       "failing_keys": 100,
       "observed_seconds": 15,
-      "attempts": 1184,
-      "attempts_failed": 684,
+      "attempts": 1224,
+      "attempts_failed": 724,
       "pending_after": 100,
-      "max_attempts_per_key": 9,
+      "max_attempts_per_key": 10,
       "healthy_probe_put_latency_ms": {
-        "p50": 85.06,
-        "p95": 112.95,
-        "p99": 118.93,
-        "max": 122.64
+        "p50": 116.57,
+        "p95": 186.1,
+        "p99": 202.21,
+        "max": 212.49
       },
       "healthy_probe_lag_ms": {
-        "p50": 80.83,
-        "p95": 100.78,
-        "p99": 105.25,
-        "max": 108.55
+        "p50": 113.46,
+        "p95": 149.65,
+        "p99": 156.59,
+        "max": 160.55
       },
       "alerts": [
         "destination_failing:127.0.0.1",
         "failure_rate"
       ],
       "resources": {
-        "service": {
-          "cpu_avg_pct": 16.3,
-          "rss_max_mib": 102.1
-        },
         "load_generator": {
-          "cpu_avg_pct": 1.9,
-          "rss_max_mib": 56.2
+          "cpu_avg_pct": 3.0,
+          "rss_max_mib": 58.1
         },
         "receiver": {
-          "cpu_avg_pct": 1.0,
-          "rss_max_mib": 36.0
+          "cpu_avg_pct": 1.3,
+          "rss_max_mib": 36.2
+        },
+        "service": {
+          "cpu_avg_pct": 20.4,
+          "rss_max_mib": 102.0
         }
       },
-      "wall_seconds": 17.6,
-      "db_size_mib": 4.73
+      "wall_seconds": 18.6,
+      "db_size_mib": 4.74
     },
     "outage_and_recovery": {
       "keys": 500,
       "all_failed_once_seconds": 0.02,
       "bulk_retry_updated": 500,
-      "drain_after_recovery_seconds": 1.44,
-      "deliveries_per_second_after_recovery": 347.5,
+      "drain_after_recovery_seconds": 2.42,
+      "deliveries_per_second_after_recovery": 206.6,
       "note": "sem bulk retry, a drenagem natural espera o próximo degrau do backoff",
       "resources": {
-        "service": {
-          "cpu_avg_pct": 34.2,
-          "rss_max_mib": 102.1
-        },
         "load_generator": {
-          "cpu_avg_pct": 4.3,
-          "rss_max_mib": 56.2
+          "cpu_avg_pct": 6.3,
+          "rss_max_mib": 58.1
         },
         "receiver": {
-          "cpu_avg_pct": 0.8,
-          "rss_max_mib": 36.1
+          "cpu_avg_pct": 0.9,
+          "rss_max_mib": 36.3
+        },
+        "service": {
+          "cpu_avg_pct": 43.3,
+          "rss_max_mib": 102.0
         }
       },
-      "wall_seconds": 7.4,
-      "db_size_mib": 4.67
+      "wall_seconds": 8.9,
+      "db_size_mib": 4.55
     },
     "prune_during_load": {
       "ingest": {
         "requests": 3000,
-        "seconds": 8.05,
-        "requests_per_second": 372.5,
+        "seconds": 11.35,
+        "requests_per_second": 264.3,
         "latency_ms": {
-          "p50": 83.37,
-          "p95": 108.9,
-          "p99": 120.06,
-          "max": 154.36
+          "p50": 116.66,
+          "p95": 156.46,
+          "p99": 179.21,
+          "max": 215.47
         },
         "errors": {},
         "changed": 3000,
@@ -275,93 +275,93 @@
       "retention": "terminal 2s, dedup 5s, manutenção a cada 1s",
       "rows_remaining": 0,
       "db_size_during_mib": {
-        "peak": 15.78,
-        "end": 8.45
+        "peak": 11.59,
+        "end": 6.35
       },
       "resources": {
-        "service": {
-          "cpu_avg_pct": 51.5,
-          "rss_max_mib": 118.7
-        },
         "load_generator": {
-          "cpu_avg_pct": 3.2,
-          "rss_max_mib": 56.2
+          "cpu_avg_pct": 4.4,
+          "rss_max_mib": 58.1
         },
         "receiver": {
-          "cpu_avg_pct": 1.8,
+          "cpu_avg_pct": 2.5,
           "rss_max_mib": 32.7
+        },
+        "service": {
+          "cpu_avg_pct": 59.1,
+          "rss_max_mib": 120.8
         }
       },
-      "wall_seconds": 17.9,
-      "db_size_mib": 8.45
+      "wall_seconds": 21.1,
+      "db_size_mib": 6.36
     },
     "restart_during_processing": {
       "keys": 300,
       "in_flight_when_killed": 64,
       "lease_seconds": 5,
-      "recovery_seconds": 5.54,
+      "recovery_seconds": 5.33,
       "receiver_requests": 332,
       "duplicate_messages": 32,
       "note": "entregas em trânsito no kill -9 são reenviadas com o mesmo webhook-id",
       "resources": {
-        "service": {
-          "cpu_avg_pct": 12.3,
-          "rss_max_mib": 118.7
-        },
         "load_generator": {
-          "cpu_avg_pct": 6.6,
-          "rss_max_mib": 56.3
+          "cpu_avg_pct": 8.6,
+          "rss_max_mib": 57.7
         },
         "receiver": {
-          "cpu_avg_pct": 0.8,
-          "rss_max_mib": 32.7
+          "cpu_avg_pct": 1.1,
+          "rss_max_mib": 32.8
+        },
+        "service": {
+          "cpu_avg_pct": 15.1,
+          "rss_max_mib": 120.8
         }
       },
-      "wall_seconds": 7.7,
-      "db_size_mib": 4.33
+      "wall_seconds": 8.1,
+      "db_size_mib": 4.34
     },
     "database_locked_during_ingest": {
       "ingest": {
         "requests": 3000,
-        "seconds": 3.35,
-        "requests_per_second": 896.6,
+        "seconds": 4.44,
+        "requests_per_second": 675.2,
         "latency_ms": {
-          "p50": 22.53,
-          "p95": 90.28,
-          "p99": 515.43,
-          "max": 578.75
+          "p50": 33.37,
+          "p95": 114.14,
+          "p99": 514.62,
+          "max": 641.07
         },
         "errors": {},
-        "changed": 388,
-        "spooled": 2612
+        "changed": 282,
+        "spooled": 2718
       },
       "lock_seconds": 5,
       "ingest_db_timeout_ms": 500,
       "accepted": 3000,
-      "spooled": 2612,
+      "spooled": 2718,
       "refused": 0,
       "delivered_keys": 3000,
-      "spool_drained_after_release_seconds": 3.5,
-      "all_delivered_after_release_seconds": 6.55,
+      "spool_drained_after_release_seconds": 4.23,
+      "all_delivered_after_release_seconds": 9.57,
       "receiver_requests": 3000,
       "duplicate_messages": 0,
       "resources": {
-        "service": {
-          "cpu_avg_pct": 54.1,
-          "rss_max_mib": 102.8
-        },
         "load_generator": {
-          "cpu_avg_pct": 12.5,
-          "rss_max_mib": 58.5
+          "cpu_avg_pct": 17.6,
+          "rss_max_mib": 62.0
         },
         "receiver": {
-          "cpu_avg_pct": 2.3,
-          "rss_max_mib": 32.9
+          "cpu_avg_pct": 3.1,
+          "rss_max_mib": 33.0
+        },
+        "service": {
+          "cpu_avg_pct": 68.2,
+          "rss_max_mib": 106.1
         }
       },
-      "wall_seconds": 13.5,
-      "db_size_mib": 6.93
+      "wall_seconds": 16.7,
+      "db_size_mib": 6.86
     }
   },
-  "note": "Baseline do release: benchmark smoke medido no runner ubuntu-24.04 do GitHub (PR #7, artefato desempenho-e-seguranca). Atualize a partir de runs/ no branch metrics; a comparação fina por PR é base × PR no mesmo runner (perf-security.yml)."
+  "note": "Baseline do release: benchmark smoke no runner ubuntu-24.04 do GitHub, na máquina mais lenta observada (AMD EPYC 7763; a Xeon 6975P-C mediu ~45% mais PUT/s). Os runners variam de hardware: por isso a comparação fina por PR é base × PR no mesmo runner (perf-security.yml). Atualize a partir de runs/ no branch metrics."
 }
