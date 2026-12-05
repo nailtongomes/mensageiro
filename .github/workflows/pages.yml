@@ -56,6 +56,10 @@ jobs:
           cp docs/*.md site/docs/
           # Links para fora de docs/ apontam para o GitHub.
           sed -i -E 's#\]\(\.\./([^)]+)\)#](https://github.com/${{ github.repository }}/blob/main/\1)#g' site/docs/*.md
+          # As docs têm exemplos com {{ }} (n8n, GitHub Actions): o Liquid não deve interpretá-los.
+          for f in site/docs/*.md; do
+            { echo '{% raw %}'; cat "$f"; echo '{% endraw %}'; } > "$f.tmp" && mv "$f.tmp" "$f"
+          done
       - uses: actions/jekyll-build-pages@v1
         with:
           source: ./site

@@ -8,3 +8,5 @@ relative_links:
   collections: false
 exclude:
   - README.md
+optional_front_matter:
+  remove_originals: true
