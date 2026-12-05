@@ -88,9 +88,8 @@ jobs:
           cache-to: type=gha,mode=max
       - run: python3 scripts/smoke.py mensageiro:ci
       - name: varredura da imagem (Trivy)
-        uses: aquasecurity/trivy-action@0.33.1
-        with:
-          image-ref: mensageiro:ci
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
-          exit-code: "1"
+        # Imagem oficial fixada por versão, lendo a imagem local pelo socket do Docker.
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy:0.58.1 image --severity CRITICAL,HIGH --ignore-unfixed \
+            --exit-code 1 --no-progress mensageiro:ci
