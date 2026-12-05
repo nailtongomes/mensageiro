@@ -98,6 +98,15 @@ def config_warnings(
                 f"MENSAGEIRO_CLIENT_IP_HEADER={proxy_header_seen}.",
             )
         )
+    if not s.block_private_destinations and not s.allowed_hosts:
+        out.append(
+            ConfigWarning(
+                "private_destinations",
+                "MENSAGEIRO_BLOCK_PRIVATE_DESTINATIONS=false e MENSAGEIRO_ALLOWED_HOSTS vazio: "
+                "qualquer cliente pode cadastrar uma URL da rede interna (banco, n8n, "
+                "metadados da nuvem) e o worker faz POST assinado nela (D-57).",
+            )
+        )
     if s.is_sqlite and s.backup_interval_seconds == 0:
         out.append(
             ConfigWarning(

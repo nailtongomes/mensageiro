@@ -13,6 +13,7 @@ from collections.abc import Callable
 import httpx
 
 from . import __version__
+from .guard import GuardedTransport
 from .headers import delivery_headers
 from .maintenance import Maintenance
 from .metrics import Metrics
@@ -94,10 +95,13 @@ class Worker:
         limits = httpx.Limits(
             max_connections=s.concurrency, max_keepalive_connections=s.concurrency
         )
+        transport = self.transport
+        if transport is None and s.block_private_destinations:
+            transport = GuardedTransport(limits)  # D-57: confere o IP resolvido no envio
         async with httpx.AsyncClient(
             limits=limits,
             follow_redirects=False,
-            transport=self.transport,
+            transport=transport,
             headers={"user-agent": user_agent(s.user_agent)},
         ) as client:
             writer = asyncio.create_task(self._result_writer())

@@ -294,6 +294,7 @@ class Bench:
             "MENSAGEIRO_PER_HOST_CONCURRENCY": "32",
             "MENSAGEIRO_POLL_INTERVAL": "0.2",
             "MENSAGEIRO_DB_POOL_SIZE": "20",
+            "MENSAGEIRO_BLOCK_PRIVATE_DESTINATIONS": "false",  # receptor em 127.0.0.1 (D-57)
         }
         full_env.update({f"MENSAGEIRO_{k.upper()}": str(v) for k, v in env.items()})
         return full_env

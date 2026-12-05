@@ -42,7 +42,8 @@ docker compose -f compose.sqlite.yml up -d
 
 - No painel da Cloudflare (Zero Trust › Networks › Tunnels), aponte o hostname público para
   `http://caddy:80`.
-- O [Caddyfile](../deploy/Caddyfile) limita o corpo a 4 MB e esconde `/metrics` do público.
+- O [Caddyfile](../deploy/Caddyfile) limita o corpo a 4 MB, esconde `/metrics` do público e
+  troca por `***` o token de `/v1/ingest/<token>` e de `/share/<token>` nos logs dele.
   Proteja `/dashboard` com Cloudflare Access se quiser uma segunda barreira além do token.
 - **SQLite: uma instância.** Use volume local; não use filesystem de rede (NFS, SMB, EFS) e não
   rode duas instâncias sobre o mesmo arquivo.
@@ -84,6 +85,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `PER_HOST_CONCURRENCY` | `8` | Envios simultâneos por destino: um destino lento não bloqueia os outros |
 | `MAX_PAYLOAD_BYTES` / `MAX_BODY_BYTES` | 1 MiB / 2 MiB | Limites de entrada |
 | `ALLOWED_HOSTS` | vazio (qualquer) | Restringe destinos (`api.x.com,.parceiro.com`) |
+| `BLOCK_PRIVATE_DESTINATIONS` | `true` | Recusa destino em rede interna (IP não público, `localhost`, nome sem domínio) no `PUT` e confere o IP resolvido no envio ([D-57](decisoes.md)) |
 | `API_WORKERS` | `1` | Processos da API no modo `api` |
 | `HTTP_LIMIT_CONCURRENCY` | `1024` | Requisições HTTP simultâneas por processo; acima disso, `503` |
 | `METRICS_PUBLIC` | `false` | `/metrics` sem token |
@@ -105,10 +107,10 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `ALERT_CLIENT_FAILING_MIN` / `_SECONDS` | `5` / `1800` | Alerta por cliente: N entregas falhando há mais de X segundos |
 | `USER_AGENT` | `mensageiro` | Sem `/`, recebe `/<versão>`; com `/`, vai exato (ex.: `Worker-Pet-N3/v1.0`) |
 | `INGEST_TOKENS` | vazio | Tokens só de ingestão para `POST /v1/ingest/{token}` (filas legadas, [D-49](decisoes.md)) |
-| `AUTH_BAN_MAX_FAILURES` | `3` | Tentativas com token errado que banem o IP (`0` desliga, [D-51](decisoes.md)) |
-| `AUTH_BAN_WINDOW_SECONDS` | `600` | Janela da contagem |
-| `AUTH_BAN_ALLOWLIST` | loopback e redes privadas | IPs ou redes CIDR nunca banidos |
-| `CLIENT_IP_HEADER` | vazio | Cabeçalho com o IP real (`CF-Connecting-IP` atrás do Cloudflare Tunnel) |
+| `AUTH_BAN_MAX_FAILURES` | `50` | Tentativas com token errado que banem o IP; antes disso o IP fica em observação (`0` só observa, [D-58](decisoes.md)) |
+| `AUTH_BAN_WINDOW_SECONDS` | `86400` | Janela da contagem e da observação (24 h) |
+| `AUTH_BAN_ALLOWLIST` | loopback e redes privadas | IPs ou redes CIDR nunca banidos (ficam só em observação) |
+| `CLIENT_IP_HEADER` | vazio | Cabeçalho com o IP real (`CF-Connecting-IP` atrás do Cloudflare Tunnel); só vale vindo de loopback ou rede privada |
 | `AUTH_BAN_REFRESH_SECONDS` | `10` | Releitura dos banimentos do banco (vários processos, `mensageiro unban`) |
 | `BACKUP_INTERVAL_SECONDS` | `86400` | Backup automático do SQLite a cada N segundos (`0` desliga, [D-54](decisoes.md)) |
 | `BACKUP_KEEP` | `7` | Cópias automáticas guardadas |
@@ -194,6 +196,8 @@ Detalhes:
 - **Volume:** o diretório precisa ser persistente (`/data` nas composições). Com várias réplicas
   da API, cada uma tem o seu.
 - `/ready` responde `200 {"status": "degraded"}` com o banco fora: o serviço continua aceitando.
+  Com o SQLite só travado por outra escrita, a leitura passa (WAL) e ele responde `ready`,
+  enquanto os `PUT` vão para o spool.
 
 O worker também não desiste: reserva e gravação de resultados entram em backoff exponencial
 (1s, 2s, 4s... até `DB_RETRY_MAX_SECONDS`). Um resultado de entrega espera o banco voltar em vez
@@ -273,7 +277,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.1.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.2.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -283,9 +287,16 @@ necessário em casos extremos; rode com o serviço parado.
 
 ## Banimento de IP
 
-Três tentativas com token errado em 10 minutos banem o IP até alguém remover
-([D-51](decisoes.md)). A aba **Bloqueios** do painel lista os banidos, com rota e user agent, e
-remove; o alerta `ip_banned` avisa. Se o seu IP foi banido e você não alcança o painel:
+Quem erra o token fica **em observação** desde a primeira tentativa ([D-58](decisoes.md)): o
+alerta `auth_failures` avisa, e a aba **Bloqueios** mostra o IP com tentativas, rota e user agent.
+Daí:
+
+- se é a origem (FlaskHub) com token trocado, corrija o token e clique em **Dispensar**;
+- se é suspeito, clique em **Banir agora** (`POST /v1/bans/{ip}`);
+- se ninguém fizer nada, 50 tentativas erradas em 24 horas banem o IP sozinhas.
+
+O banimento vale até alguém remover; o alerta `ip_banned` avisa. Se o seu IP foi banido e você
+não alcança o painel:
 
 ```bash
 docker compose exec mensageiro mensageiro bans
@@ -296,8 +307,25 @@ docker compose exec mensageiro mensageiro unban 203.0.113.7
 ```
 
 Atrás do Cloudflare Tunnel, defina `MENSAGEIRO_CLIENT_IP_HEADER=CF-Connecting-IP`. Sem ele, o IP
-visto é o do Caddy (rede privada, nunca banido), e o banimento não protege nada. Se um cliente
-legítimo foi banido por um token trocado, corrija o token na origem **antes** de remover.
+visto é o do Caddy (rede privada, nunca banido), e o banimento não protege nada. O cabeçalho só
+vale quando a conexão vem do proxy (loopback ou rede privada): quem chega direto, de IP público,
+não consegue forjá-lo. Se um cliente legítimo foi banido por um token trocado, corrija o token
+na origem **antes** de remover.
+
+## Configuração de produção recomendada
+
+Além dos tokens, da chave e do `PUBLIC_URL` (checklist abaixo):
+
+| Variável | Valor | Por quê |
+|---|---|---|
+| `CLIENT_IP_HEADER` | `CF-Connecting-IP` | O banimento vê o IP real, não o do Caddy |
+| `ALLOWED_HOSTS` | os hosts dos clientes, se conhecidos (`hooks.cliente.com,.cliente.com`) | Proteção mais forte contra destino indevido; o bloqueio de rede interna ([D-57](decisoes.md)) vale de qualquer jeito |
+| `SUCCESS_STATUS_CODES` | `200,201,202,204` | Muitos receptores respondem `201`/`202`/`204`; com o padrão (`200`) isso seria retentado até o prazo |
+| `ALERT_WEBHOOK_URL` | URL do n8n (ou ntfy) | Observar em vez de bloquear: destino falhando, token errado, disco, backup |
+| `AUTH_BAN_ALLOWLIST` | padrão + o IP fixo do FlaskHub, se ele publica pela internet | Uma rotação de token malfeita deixa a origem em observação, nunca banida |
+
+`MAX_ATTEMPTS`, `LEASE_MARGIN_SECONDS` e `PER_HOST_CONCURRENCY` ficam no padrão: para poucos
+webhooks por minuto sobram (o `410` já encerra na hora, [D-59](decisoes.md)).
 
 ## Backup
 
@@ -344,6 +372,7 @@ legítimo foi banido por um token trocado, corrija o token na origem **antes** d
   | `public_url` | Sem `PUBLIC_URL`: o link compartilhado usa o endereço da requisição |
   | `client_ip_header` | Chega `CF-Connecting-IP` (ou parecido) de rede privada e `CLIENT_IP_HEADER` está vazio: o banimento não protege nada |
   | `backup_disabled` | SQLite com `BACKUP_INTERVAL_SECONDS=0` |
+  | `private_destinations` | `BLOCK_PRIVATE_DESTINATIONS=false` sem `ALLOWED_HOSTS`: qualquer cliente aponta para a rede interna ([D-57](decisoes.md)) |
 
   Para aceitar um aviso de propósito: `MENSAGEIRO_CONFIG_WARNINGS_IGNORE=public_url`.
 

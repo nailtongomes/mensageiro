@@ -38,7 +38,14 @@ def settings_overrides() -> dict[str, object]:
         "api_readonly_tokens": [READ],
         "client_ip_header": "x-test-ip",
         "version_tie": "replace",
+        # Limite baixo para testar o mecanismo (o padrão, 50 em 24 h, em test_issue18.py).
+        "auth_ban_max_failures": 3,
+        "auth_ban_window_seconds": 600,
     }
+
+
+# A conexão vem do proxy (o cabeçalho de IP só vale assim, D-58).
+PROXY = ("127.0.0.1", 50000)
 
 
 def item(key: str, status: str, version: str, terminal: bool = False, **extra: object) -> dict:
@@ -65,7 +72,7 @@ def ingest(anon: TestClient, items: object, token: str = INGEST, ip: str = "198.
 
 @pytest.fixture
 def anon(services):  # type: ignore[no-untyped-def]
-    with TestClient(create_app(services)) as c:
+    with TestClient(create_app(services), client=PROXY) as c:
         yield c
 
 
@@ -157,7 +164,7 @@ def test_ingest_without_spool_and_database_down_is_503(services, monkeypatch):
 
     services.spool = None
     monkeypatch.setattr(services.repo, "put_many", db_down)
-    with TestClient(create_app(services)) as anon:
+    with TestClient(create_app(services), client=PROXY) as anon:
         r = ingest(anon, [item("42:1", "executando", T1)])
     assert r.status_code == 503 and r.headers["retry-after"] == "30"
     assert r.json()["results"][0]["outcome"] == "temporary"
@@ -206,7 +213,7 @@ def test_wrong_tokens_ban_the_ip_until_removed(services, anon, client, clock):
     assert anon.get("/v1/webhooks", headers=good).status_code == 403
 
     assert client.delete("/v1/bans/203.0.113.7", headers=other).status_code == 204
-    assert client.delete("/v1/bans/203.0.113.7", headers=other).status_code == 404
+    assert client.delete("/v1/bans/203.0.113.7", headers=other).status_code == 404  # nem observado
     assert anon.get("/v1/webhooks", headers=good).status_code == 200
     audit = client.get("/v1/audit", headers=other).json()["items"]
     assert {"ip_banned", "ip_unbanned"} <= {a["action"] for a in audit}
@@ -342,7 +349,9 @@ def live(backend, tmp_path):  # type: ignore[no-untyped-def]
         )
     )
     with TestClient(
-        create_app(svc, run_worker=True), headers={"authorization": f"Bearer {TOKEN}"}
+        create_app(svc, run_worker=True),
+        headers={"authorization": f"Bearer {TOKEN}"},
+        client=PROXY,
     ) as c:
         yield svc, c
     svc.db.dispose()
@@ -401,7 +410,8 @@ def test_demo_seeder_populates_everything(live, monkeypatch):
     assert "/share/shr_" in out["share"]
     users = {w["user_id"] for w in c.get("/v1/webhooks", params={"limit": 200}).json()["items"]}
     assert {"101", "102", "103", "104", "105"} <= users
-    assert [b["ip"] for b in svc.bans.list()] == ["203.0.113.7"]
+    assert [b["ip"] for b in svc.bans.list()] == ["198.51.100.23"]  # banido à mão
+    assert [w["ip"] for w in svc.bans.watching()] == ["203.0.113.7"]  # em observação
 
 
 def test_version_is_consistent_and_in_changelog():

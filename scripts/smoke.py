@@ -85,6 +85,8 @@ def main() -> None:
             f"MENSAGEIRO_PORT={API_PORT}",
             "-e",
             "MENSAGEIRO_POLL_INTERVAL=0.2",
+            "-e",
+            "MENSAGEIRO_BLOCK_PRIVATE_DESTINATIONS=false",  # o receptor é local (D-57)
             IMAGE,
             "serve",
         ],

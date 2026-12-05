@@ -34,6 +34,7 @@ from ..bans import OPEN_PATHS
 from ..crypto import is_valid_secret
 from ..csvout import to_csv
 from ..db import current_revision, head_revision
+from ..guard import host_problem
 from ..hashing import canonical_json, encode_payload, mask_urls
 from ..ingest import Ingestor, Outcome, Spooled
 from ..policy import DeliveryOverrides, validate_overrides
@@ -432,22 +433,19 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     bans = services.bans
 
     async def auth_failure(request: Request | None, route: str | None = None) -> None:
-        """Token errado (D-51): conta por IP e bane ao atingir AUTH_BAN_MAX_FAILURES."""
+        """Token errado (D-51, D-58): o IP entra em observação e é banido ao atingir
+        AUTH_BAN_MAX_FAILURES na janela."""
         services.metrics.auth_failures.labels(result="invalid").inc()
         if request is None:
             return
         ip = bans.ip_of(request.scope)
-        total = bans.count_failure(ip)
+        path = route or request.scope.get("route_path") or request.url.path
+        where = f"{request.method} {path}"
+        agent = request.headers.get("user-agent")
+        total = bans.count_failure(ip, where, agent)
         if total is not None:
             services.metrics.auth_failures.labels(result="banned").inc()
-            path = route or request.scope.get("route_path") or request.url.path
-            await anyio.to_thread.run_sync(
-                bans.persist,
-                ip,
-                total,
-                f"{request.method} {path}",
-                request.headers.get("user-agent"),
-            )
+            await anyio.to_thread.run_sync(bans.persist, ip, total, where, agent)
 
     def match_role(authorization: str | None) -> str | None:
         """``admin`` (API_TOKENS), ``read`` (API_READONLY_TOKENS), ``""`` (token errado) ou
@@ -526,6 +524,14 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             host == h or (h.startswith(".") and host.endswith(h)) for h in settings.allowed_hosts
         ):
             raise ServiceError("host de destino não permitido", host=host)
+        if settings.block_private_destinations:
+            problem = host_problem(host)
+            if problem:
+                raise ServiceError(
+                    f"destino em rede interna não permitido ({problem}); ver "
+                    "MENSAGEIRO_BLOCK_PRIVATE_DESTINATIONS",
+                    host=host,
+                )
 
     # ------------------------------------------------------------ webhooks
     def check_put(body: PutBody) -> None:
@@ -1482,14 +1488,28 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     # ------------------------------------------------------------ banimentos (D-51)
     @app.get("/v1/bans", dependencies=auth, tags=["administração"])
     def list_bans() -> dict[str, Any]:
-        """IPs banidos por token inválido; ficam até alguém remover."""
-        return {"items": bans.list(), "enabled": bans.enabled}
+        """IPs banidos por token inválido (ficam até alguém remover) e IPs em observação
+        (token errado na janela, ainda abaixo do limite; D-58)."""
+        return {
+            "items": bans.list(),
+            "watching": bans.watching(),
+            "enabled": bans.enabled,
+            "max_failures": settings.auth_ban_max_failures,
+            "window_seconds": settings.auth_ban_window_seconds,
+        }
+
+    @app.post("/v1/bans/{ip}", dependencies=admin, status_code=201, tags=["administração"])
+    def ban(ip: Annotated[str, Path(min_length=1, max_length=64)], who: Actor) -> dict[str, str]:
+        """Bane o IP agora (auditado), sem esperar o limite. Vale até alguém remover."""
+        bans.ban(ip, who)  # ValueError -> 400
+        return {"ip": ip, "status": "banned"}
 
     @app.delete("/v1/bans/{ip}", dependencies=admin, status_code=204, tags=["administração"])
     def unban(ip: Annotated[str, Path(min_length=1, max_length=64)], who: Actor) -> Response:
-        """Remove o banimento (auditado). Corrija o token do cliente antes, senão ele volta."""
+        """Remove o banimento (auditado) ou tira o IP da observação. Corrija o token do cliente
+        antes, senão ele volta."""
         if not bans.unban(ip, who):
-            raise HTTPException(404, "IP não está banido")
+            raise HTTPException(404, "IP não está banido nem em observação")
         return Response(status_code=204)
 
     # ------------------------------------------------------------ smoke de produção (D-52)

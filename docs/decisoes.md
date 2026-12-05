@@ -378,7 +378,8 @@ diferente com data **menor** vira ignorado (`terminal`, `200`), não `409`. O fe
 conferido antes da versão. Para a origem os dois encerram do mesmo jeito, e o ignorado fica
 visível no painel.
 
-**D-51. Banimento de IP por token inválido, até alguém remover.** Quem publica tem um token fixo:
+**D-51. Banimento de IP por token inválido, até alguém remover.** *Limite, observação e banimento
+manual: D-58.* Quem publica tem um token fixo:
 errar é engano grave ou ataque. `AUTH_BAN_MAX_FAILURES` (3) tentativas com token errado em
 `AUTH_BAN_WINDOW_SECONDS` (600) banem o IP. Contam o token errado em qualquer rota autenticada e
 o token de ingestão errado. Sem token não conta, porque não é adivinhação.
@@ -479,3 +480,64 @@ passam a ser avisados:
     olhar;
   - heartbeat de saída: o n8n já consulta `/health`;
   - banimento com prazo: contraria a D-51.
+
+## Teste de ponta a ponta da issue #18 (versão 1.2.0)
+
+**D-57. Destinos em rede interna são recusados (SSRF).** A URL de entrega vem do cliente. Sem
+bloqueio, `http://postgres:5432`, `http://n8n:5678` ou `http://169.254.169.254` recebiam um POST
+assinado de dentro da rede do servidor. Com `BLOCK_PRIVATE_DESTINATIONS` (ligado por padrão):
+
+- O `PUT` (e o lote, a ingestão e o smoke com URL) responde `400` para IP que não é público
+  (loopback, rede privada, link-local, CGNAT, reservado, inclusive nas grafias `127.1`,
+  `2130706433`, `0x7f.1` e IPv6 mapeado), `localhost`, `*.localhost`, `*.local`, `*.internal`,
+  `*.home.arpa` e nome sem domínio.
+- No envio, o worker resolve o nome, recusa se **algum** IP não for público e conecta no IP
+  conferido. O TLS continua validando o nome original. Sem isso, um nome que resolve para IP
+  público no `PUT` e para um interno depois (DNS rebinding) passaria. A tentativa recusada fica
+  com a causa no erro (`destino bloqueado: ... (D-57)`, D-40) e segue a política de retentativa,
+  como qualquer falha de conexão.
+- Com proxy de saída (`HTTPS_PROXY`), quem resolve é o proxy, e vale só o bloqueio no `PUT`.
+- `ALLOWED_HOSTS` continua valendo junto: com os hosts dos clientes conhecidos, é a proteção mais
+  forte. Destino interno legítimo exige `BLOCK_PRIVATE_DESTINATIONS=false`, de preferência com
+  `ALLOWED_HOSTS` (sem ele, aviso `private_destinations`, D-55). O webhook de alertas
+  (`ALERT_WEBHOOK_URL`) é configuração do administrador e não passa por este bloqueio.
+
+**D-58. Observar antes de banir; banimento automático só em 50 tentativas.** Substitui o limite
+da D-51 (3 tentativas em 10 minutos). O resto da D-51 continua: o banimento vale até alguém
+remover, `/health` e `/ready` ficam abertos, loopback e redes privadas nunca são banidos.
+
+- Desde a primeira tentativa com token errado, o IP fica **em observação**: alerta
+  `auth_failures` (aviso), lista na aba Bloqueios e em `GET /v1/bans` (`watching`), com
+  tentativas, primeira e última, rota e user agent. A origem com token trocado continua
+  funcionando enquanto alguém corrige; o suspeito pode ser **banido à mão** (`POST
+  /v1/bans/{ip}`, botão *Banir agora*, auditado). *Dispensar* (`DELETE /v1/bans/{ip}`) tira da
+  observação.
+- O banimento automático vem com `AUTH_BAN_MAX_FAILURES` (**50**) tentativas em
+  `AUTH_BAN_WINDOW_SECONDS` (**24 h**). Com os tokens longos (D-55), adivinhar é inviável. O
+  banimento existe para cortar ruído e abuso, e o teto evita que uma rotação de token malfeita
+  derrube a origem em segundos. Com `0`, só observa.
+- IP isento (rede privada) também aparece em observação, mas sem limite e sem botão de banir.
+- Como a contagem, a observação fica em memória, por processo. No `serve` (o deploy de exemplo),
+  o alerta é avaliado e notificado no mesmo processo. Com `api` e `worker` separados, a
+  observação aparece no painel e em `/v1/alerts` da API, mas a notificação do worker não a vê.
+- `CLIENT_IP_HEADER` só é lido quando a conexão vem de loopback, rede privada ou socket unix (o
+  proxy). Conexão direta de IP público usa o IP da conexão. Antes, quem alcançasse o serviço sem
+  passar pela Cloudflare podia forjar `CF-Connecting-IP` e banir o IP de um cliente.
+
+**D-59. `410 Gone` encerra a entrega.** O destino que responde `410` diz que o recurso não existe
+mais; insistir por 7 dias não muda isso. A revisão vira `expired` com motivo `gone` (situação
+`expired:gone`) já na primeira resposta, e o `/retry` continua valendo. `404` continua sendo
+retentado: costuma ser deploy ou rota errada temporária do cliente. Se o cliente puser `410` nos
+`success_status_codes` (D-07), vale a política dele.
+
+Também da issue #18, sem mudar comportamento:
+
+- Caddyfiles de deploy: o token de `/v1/ingest/<token>` (D-49) e de `/share/<token>` (D-37) sai
+  como `***` nos logs de acesso e de erro do Caddy. O mensageiro já mascarava os dele.
+- `/ready` responde `degraded` com o banco **fora** (conexão recusada). Com o SQLite só
+  **travado** por outra escrita, a leitura em WAL passa e ele responde `ready`, enquanto os `PUT`
+  vão para o spool (D-04): o serviço continua aceitando, que é o que o `/ready` informa.
+- Avaliado e não adotado: retentar menos por padrão (`MAX_ATTEMPTS`), lease menor e mais envios
+  por destino. Para ~2 webhooks por minuto, os padrões sobram. Teste de ponta a ponta com
+  `kill -9` no CI: a recuperação por lease já é coberta por testes, e o teste real seria lento e
+  instável.

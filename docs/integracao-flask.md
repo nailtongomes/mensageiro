@@ -94,9 +94,10 @@ perde. O próximo estado do pedido corrige, porque só o último importa. O circ
 opcional: atrás do túnel, um mensageiro fora do ar responde rápido (`502`/`530`), e o pior caso é
 o timeout de conexão de 1 s.
 
-**Banimento de IP ([D-51](decisoes.md)):** 3 tentativas com token errado em 10 minutos banem o IP
-do FlaskHub até alguém remover pelo painel (aba Bloqueios). Ao trocar o token, troque nos dois
-lados antes de reiniciar. Enquanto o IP estiver banido, o helper recebe `403` e o aviso vai para
+**Banimento de IP ([D-51 e D-58](decisoes.md)):** token errado deixa o IP do FlaskHub em
+observação (alerta `auth_failures`, aba Bloqueios); 50 tentativas erradas em 24 horas banem o IP
+até alguém remover pelo painel. Ao trocar o token, troque nos dois lados antes de reiniciar. Se o
+FlaskHub publica pela internet com IP fixo, ponha esse IP em `MENSAGEIRO_AUTH_BAN_ALLOWLIST`. Enquanto o IP estiver banido, o helper recebe `403` e o aviso vai para
 a fila legada, que drena quando o banimento sai.
 
 ### Conferir antes de mexer no FlaskHub: adequação e smoke
@@ -106,7 +107,7 @@ destinos `test://` sob o `user_id` de teste. Ele não depende do código do Flas
 própria imagem:
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.1.0 adequacy \
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.2.0 adequacy \
   --url https://mensageiro.exemplo.com --token "$MENSAGEIRO_TOKEN" \
   --ingest-token "$MENSAGEIRO_INGEST_TOKEN"
 ```

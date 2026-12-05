@@ -500,15 +500,43 @@ class Alerts:
             )
         ]
 
+    def watch_alerts(self) -> list[Alert]:
+        """IPs com token inválido em observação (D-58), ainda sem banimento."""
+        assert self.bans is not None
+        watching = self.bans.watching()
+        if not watching:
+            return []
+
+        def one(w: dict[str, Any]) -> str:
+            limit = f"/{w['ban_at']}" if w["ban_at"] else " (isento)"
+            return f"{w['ip']} ({w['failures']}{limit})"
+
+        ips = ", ".join(one(w) for w in watching[:5]) + (" ..." if len(watching) > 5 else "")
+        top = watching[0]["failures"]
+        return [
+            Alert(
+                "auth_failures",
+                "warning",
+                "Tentativas com token inválido",
+                f"{len(watching)} IP(s) erraram o token: {ips}. Em observação na aba Bloqueios: "
+                "se for a origem com token trocado, corrija o token; se for suspeito, bana à mão. "
+                "O banimento automático só vem no limite.",
+                value=top,
+                threshold=1,
+            )
+        ]
+
     def ban_alerts(self) -> list[Alert]:
         """IPs banidos por token inválido (D-51): ficam até alguém revisar e remover."""
         if self.bans is None:
             return []
+        out = self.watch_alerts()
         items = self.bans.list()
         if not items:
-            return []
+            return out
         ips = ", ".join(b["ip"] for b in items[:5]) + (" ..." if len(items) > 5 else "")
         return [
+            *out,
             Alert(
                 "ip_banned",
                 "warning",
@@ -518,7 +546,7 @@ class Alerts:
                 "corrija o token e remova o banimento.",
                 value=len(items),
                 threshold=1,
-            )
+            ),
         ]
 
     def _attach_since(self, alerts: list[Alert]) -> None:

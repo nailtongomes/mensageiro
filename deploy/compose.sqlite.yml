@@ -11,7 +11,7 @@ services:
   mensageiro:
     logging: *logging
     # Versão fixa: atualize trocando a tag (veja CHANGELOG.md e docs/release.md).
-    image: ghcr.io/nailtongomes/mensageiro:1.1.0
+    image: ghcr.io/nailtongomes/mensageiro:1.2.0
     command: ["serve"]
     restart: unless-stopped
     env_file: .env

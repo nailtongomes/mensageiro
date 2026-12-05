@@ -114,13 +114,14 @@ Kuma procurando `"status":"ok"`).
 | `destination_failing:<host>` | aviso | Destino com pendentes que já falharam 3+ vezes | `ALERT_DESTINATION_MIN_ATTEMPTS` |
 | `client_failing:<user_id>` | aviso | Cliente com 5+ entregas falhando há mais de 30 min; a mensagem aponta o relatório de falhas com o texto pronto ([D-48](decisoes.md)) | `ALERT_CLIENT_FAILING_MIN`, `ALERT_CLIENT_FAILING_SECONDS` |
 | `canary` | crítico | O canário `test://ok` não foi entregue a tempo (só com `TEST_CANARY_INTERVAL`) | `TEST_CANARY_MAX_SECONDS` (120) |
+| `auth_failures` | aviso | IP errou o token nas últimas 24 h e está em observação, ainda sem banimento; corrija o token na origem, dispense ou bana à mão na aba Bloqueios ([D-58](decisoes.md)). Em memória, por processo da API | `AUTH_BAN_WINDOW_SECONDS` |
 | `ip_banned` | aviso | Há IP banido por token inválido; revise na aba Bloqueios ([D-51](decisoes.md)) | `AUTH_BAN_MAX_FAILURES`, `AUTH_BAN_WINDOW_SECONDS` |
 | `ingest_invalid` | aviso | Itens inválidos na rota de ingestão nas últimas 24 h (a fila de origem não repete) ([D-49](decisoes.md)) | — |
 | `db_size` | aviso | Banco acima de 5 GiB | `ALERT_DB_SIZE_BYTES` |
 | `disk_low` | aviso/crítico | Menos de 10% livre no volume de `DATA_DIR` (crítico abaixo de 5%) ([D-55](decisoes.md)) | `ALERT_DISK_FREE_PERCENT` |
 | `backup_failed` | aviso | A última tentativa de backup automático do SQLite falhou; nova tentativa em até 1 h ([D-54](decisoes.md)) | — |
 | `backup_stale` | crítico | Sem backup automático bom há mais de 2 intervalos | `BACKUP_INTERVAL_SECONDS` |
-| `config_warning` | aviso | Configuração que quebra algo em silêncio (token fraco, chave só no volume, `PUBLIC_URL` ou `CLIENT_IP_HEADER` faltando, backup desligado); `labels.codes` lista os códigos ([D-55](decisoes.md)) | `CONFIG_WARNINGS_IGNORE` |
+| `config_warning` | aviso | Configuração que quebra algo em silêncio (token fraco, chave só no volume, `PUBLIC_URL` ou `CLIENT_IP_HEADER` faltando, backup desligado, destinos internos liberados); `labels.codes` lista os códigos ([D-55](decisoes.md)) | `CONFIG_WARNINGS_IGNORE` |
 | `database_unavailable` | crítico | O banco principal não respondeu; pedidos novos vão para o spool | — |
 | `spool_backlog` | aviso/crítico | Pedidos no spool local há mais de 60s (crítico com 600s) | `ALERT_SPOOL_AGE_SECONDS` |
 | `spool_ignored` | aviso | Pedidos aceitos pelo spool (202) que viraram ignorados na consolidação nas últimas 24h (versão antiga ou obsoletos); revise em `GET /v1/ignored` | — |

@@ -133,7 +133,7 @@ ordem de chegada seja respeitada.
 
 | Código | Quando |
 |---|---|
-| `400`/`422` | Corpo inválido, URL não permitida, limites excedidos. Nunca vai para o spool. |
+| `400`/`422` | Corpo inválido, URL não permitida (inclusive destino em rede interna, [D-57](decisoes.md)), limites excedidos. Nunca vai para o spool. |
 | `401` | Token ausente ou inválido. |
 | `409` | Regra de `source_version` (ver abaixo), com `current_source_version`. |
 | `413` | Corpo maior que `MENSAGEIRO_MAX_BODY_BYTES`. |
@@ -235,13 +235,14 @@ valem.
 `GET /v1/webhooks/{key}?attempts=20` devolve o estado atual, o payload, a política efetiva, as
 últimas tentativas e o histórico resumido de revisões. Secrets nunca aparecem aqui.
 
-Estados: `pending`, `delivered`, `expired` (`finish_reason`: `ttl` ou `max_attempts`) e
+Estados: `pending`, `delivered`, `expired` (`finish_reason`: `ttl`, `max_attempts` ou `gone`,
+quando o destino respondeu `410`, [D-59](decisoes.md)) e
 `cancelled` (`finish_reason`: `cancelled`, `aborted` ou `exported`). `in_flight: true` indica um
 envio em andamento.
 
 `situation` resume status e motivo para filtrar e agrupar: `pending` (aguardando o primeiro
 envio), `retrying` (pendente com falha), `delivered`, `expired:ttl`, `expired:max_attempts`,
-`cancelled`, `aborted` e `exported`.
+`expired:gone`, `cancelled`, `aborted` e `exported`.
 
 ## Listar com filtros
 
@@ -480,7 +481,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.1.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.2.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -521,20 +522,25 @@ descarte depois de revisar. O alerta `ingest_invalid` acende enquanto houver inv
 
 ## Banimento de IP
 
-Três tentativas com token errado em 10 minutos (`MENSAGEIRO_AUTH_BAN_MAX_FAILURES`,
-`MENSAGEIRO_AUTH_BAN_WINDOW_SECONDS`) banem o IP **até alguém remover** ([D-51](decisoes.md)).
-O IP banido recebe `403` com `{"error": "ip_banned"}` em tudo, menos `/health` e `/ready`.
-Contam o token errado em qualquer rota e o token de ingestão errado; a falta de token não conta.
+Quem erra o token fica **em observação** desde a primeira tentativa: alerta `auth_failures` e
+lista na aba Bloqueios. O banimento automático só vem com 50 tentativas erradas em 24 horas
+(`MENSAGEIRO_AUTH_BAN_MAX_FAILURES`, `MENSAGEIRO_AUTH_BAN_WINDOW_SECONDS`; `0` só observa) e
+vale **até alguém remover** ([D-51 e D-58](decisoes.md)). Antes disso dá para corrigir o token
+na origem, dispensar ou banir à mão. O IP banido recebe `403` com `{"error": "ip_banned"}` em
+tudo, menos `/health` e `/ready`. Contam o token errado em qualquer rota e o token de ingestão
+errado; a falta de token não conta.
 
 | Rota | Efeito |
 |---|---|
-| `GET /v1/bans` | IPs banidos: `ip`, `banned_at`, `failures`, `last_route`, `user_agent`, `reason` |
-| `DELETE /v1/bans/{ip}` | remove o banimento (token completo, auditado como `ip_unbanned`) |
+| `GET /v1/bans` | `items`: IPs banidos (`ip`, `banned_at`, `failures`, `last_route`, `user_agent`, `reason`). `watching`: IPs em observação (`ip`, `failures`, `ban_at`, `exempt`, `first_at`, `last_at`, `last_route`, `user_agent`). Mais `enabled`, `max_failures` e `window_seconds`. |
+| `POST /v1/bans/{ip}` | bane agora (token completo, auditado como `ip_banned`). `400` para IP inválido ou isento. |
+| `DELETE /v1/bans/{ip}` | remove o banimento ou tira da observação (token completo, auditado como `ip_unbanned` quando havia banimento). `404` se não estava em nenhum dos dois. |
 
 Pela linha de comando, no servidor (útil se o seu próprio IP foi banido):
 `mensageiro bans` e `mensageiro unban <ip>`. Loopback e redes privadas nunca são banidos
-(`MENSAGEIRO_AUTH_BAN_ALLOWLIST`). Atrás do Cloudflare Tunnel, defina
-`MENSAGEIRO_CLIENT_IP_HEADER=CF-Connecting-IP`.
+(`MENSAGEIRO_AUTH_BAN_ALLOWLIST`); aparecem em observação, sem limite. Atrás do Cloudflare
+Tunnel, defina `MENSAGEIRO_CLIENT_IP_HEADER=CF-Connecting-IP`. O cabeçalho só vale quando a
+conexão vem de loopback ou rede privada (o proxy); de IP público, vale o IP da conexão.
 
 ## Secrets
 
