@@ -3,7 +3,7 @@
 # Mais vazão de entrega: docker compose -f compose.postgres.yml up -d --scale worker=3
 services:
   postgres:
-    image: postgres:17
+    image: postgres:17.12
     restart: unless-stopped
     environment:
       POSTGRES_USER: mensageiro
@@ -15,9 +15,12 @@ services:
       test: ["CMD-SHELL", "pg_isready -U mensageiro"]
       interval: 5s
       retries: 10
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512M}
 
   api:
-    image: ghcr.io/nailtongomes/mensageiro:latest
+    image: ghcr.io/nailtongomes/mensageiro:1.0.0
     command: ["api"]
     restart: unless-stopped
     env_file: .env
@@ -25,6 +28,9 @@ services:
       MENSAGEIRO_DATABASE_URL: postgresql+psycopg://mensageiro:${POSTGRES_PASSWORD}@postgres/mensageiro
     deploy:
       replicas: 2
+      resources:
+        limits: {cpus: "1.0", memory: 256M}
+        reservations: {cpus: "0.25", memory: 128M}
     volumes:
       # Spool local: pedidos aceitos com o PostgreSQL fora ficam aqui até a consolidação.
       # As réplicas compartilham o volume; cada processo usa o seu arquivo (flock) e qualquer
@@ -34,7 +40,7 @@ services:
       postgres: {condition: service_healthy}
 
   worker:
-    image: ghcr.io/nailtongomes/mensageiro:latest
+    image: ghcr.io/nailtongomes/mensageiro:1.0.0
     command: ["worker"]
     restart: unless-stopped
     env_file: .env
@@ -42,18 +48,22 @@ services:
     healthcheck:
       disable: true
     stop_grace_period: 30s
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 256M}
+        reservations: {cpus: "0.25", memory: 128M}
     depends_on:
       postgres: {condition: service_healthy}
 
   caddy:
-    image: caddy:2
+    image: caddy:2.11.9
     restart: unless-stopped
     volumes:
       - ./Caddyfile.postgres:/etc/caddy/Caddyfile:ro
     depends_on: [api]
 
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.0
     restart: unless-stopped
     command: tunnel --no-autoupdate run
     environment:

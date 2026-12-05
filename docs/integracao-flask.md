@@ -10,6 +10,126 @@
 Código de referência, testado contra a API real em todo PR
 (`tests/test_flaskhub_client.py`): [`examples/flaskhub/mensageiro_client.py`](../examples/flaskhub/mensageiro_client.py).
 
+## Helper mínimo (recomendado: sem migração, sem job novo)
+
+Decisão final da [issue #15](https://github.com/nailtongomes/mensageiro/issues/15): no FlaskHub
+entra **só uma função helper**, chamada depois do commit nas rotas que mudam o status. Não há
+coluna, tabela ou job novo. O fallback usa a fila que já existe (`TempData(webhook-request)` e o
+`api_watchdog`) pela rota de ingestão ([D-49](decisoes.md)).
+
+```text
+publicar_status_pedido(order):                       # chamado depois do COMMIT
+  se não houver client_prefs.webhook_url → retorna
+  corpo = montar(order)                               # função pura do pedido persistido
+  PUT {MENSAGEIRO_URL}/v1/webhooks/{user_id}:{order_id}   (conexão 1 s, total 3 s; nunca levanta)
+    2xx ou 409 → fim                                  # 409 = o serviço já tem algo mais novo
+    qualquer outra coisa (timeout, rede, 401, 403, 5xx...) →
+      TempData(category='webhook-request', data={
+        'webhook_url': MENSAGEIRO_URL + '/v1/ingest/' + MENSAGEIRO_INGEST_TOKEN,
+        'method': 'POST', 'status': 'pending',
+        'payload': {'items': [{'key': '{user_id}:{order_id}', **corpo}]}})
+      # o api_watchdog que já roda entrega isso a cada 60 s
+
+publicar_status_pedidos(orders):                     # lotes: POST /v1/webhooks:batch,
+                                                     # mesma regra por item (status_code)
+```
+
+**Regra:** `2xx` ou `409` encerra. O resto vai para a fila legada, que entrega pela rota de
+ingestão. Lá a resposta é `200` para tudo o que foi resolvido (inclusive item inválido, registrado
+em `/v1/ignored?reason=invalid` e com alerta) e `503` só para condição temporária, então o job
+apaga o que não deve repetir.
+
+Montagem do corpo:
+
+| Campo | Regra |
+|---|---|
+| chave | `{user_id}:{order_id}` |
+| `source_version` | `order.updated_at` (hora local sem fuso no MySQL) com `-03:00`, ex. `"2026-12-05T10:00:07-03:00"` |
+| `terminal` | `true` só em `entregue` e `cancelado`; `falhou` é reativável, então não é final |
+| `event` | `order.{task_status}` |
+| `payload` | formato legado + `data.updated_at`; no `entregue`, mais `data.order = Order.serialize` |
+| `message` | sai de `task_status` e `last_result_msg`, nunca de quem chamou |
+| `sensitive_paths` | `["verify_code", "data.signer_adv_cpf", "data.order"]` |
+
+Configuração **no servidor** do mensageiro, para o corpo ficar mínimo (já em
+`deploy/.env.example`):
+
+```text
+MENSAGEIRO_VERSION_TIE=replace
+MENSAGEIRO_SUCCESS_STATUS_CODES=200,201,202,204
+MENSAGEIRO_USER_AGENT=Worker-Pet-N3/v1.0
+MENSAGEIRO_INGEST_TOKENS=<token longo, diferente do token da API>
+MENSAGEIRO_CLIENT_IP_HEADER=CF-Connecting-IP
+```
+
+Exemplo, `executando` → `entregue` com o pedido serializado (os exemplos completos de cada
+transição estão na issue #15, seção 5):
+
+```json
+{"key": "42:123", "source_version": "2026-12-05T10:21:05-03:00", "terminal": true,
+ "event": "order.entregue", "url": "https://cliente.exemplo/callback", "user_id": "42",
+ "labels": {"court": "TJRN-1G-PJE"},
+ "sensitive_paths": ["verify_code", "data.signer_adv_cpf", "data.order"],
+ "payload": {"status": "success", "message": "Petição entregue com sucesso.",
+             "verify_code": "…",
+             "data": {"id": 123, "task_status": "entregue", "img_url": "https://…/123.png",
+                      "updated_at": "2026-12-05T10:21:05-03:00", "order": {"…": "…"}}}}
+```
+
+O que o serviço faz com isso:
+
+| A origem manda | O serviço |
+|---|---|
+| vários estados seguidos sem esperar a entrega | envia só o mais novo; os anteriores ficam `superseded` |
+| `entregue` com o `executando` ainda em voo | espera o envio em voo terminar e envia o `entregue` (D-47) |
+| `executando` atrasado depois do `entregue` | não muda a chave: ignorado (`terminal`, mesmo segundo ou data menor) |
+| `pendente` no mesmo segundo do `executando` | nova revisão, vence o último a chegar (`replace`, auditado) |
+| `entregue` com o recibo em PDF depois | complemento aceito com data igual ou maior (D-39) |
+| `falhou` e depois `pendente` reativado | nova revisão: `falhou` não fecha a chave |
+| `cancelado` com `pendente` não entregue | só o `cancelado` é enviado |
+| o mesmo PUT de novo (fallback, duplicidade) | sem efeito, nada reenviado |
+
+**Risco aceito sem migração:** se o webworker morrer entre o commit e o PUT, aquele aviso se
+perde. O próximo estado do pedido corrige, porque só o último importa. O circuit breaker vira
+opcional: atrás do túnel, um mensageiro fora do ar responde rápido (`502`/`530`), e o pior caso é
+o timeout de conexão de 1 s.
+
+**Banimento de IP ([D-51](decisoes.md)):** 3 tentativas com token errado em 10 minutos banem o IP
+do FlaskHub até alguém remover pelo painel (aba Bloqueios). Ao trocar o token, troque nos dois
+lados antes de reiniciar. Enquanto o IP estiver banido, o helper recebe `403` e o aviso vai para
+a fila legada, que drena quando o banimento sai.
+
+### Conferir antes de mexer no FlaskHub: adequação e smoke
+
+O roteiro de adequação ([D-50](decisoes.md)) roda as sequências que o helper usa (A a L), com
+destinos `test://` sob o `user_id` de teste. Ele não depende do código do FlaskHub e roda da
+própria imagem:
+
+```bash
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.0.0 adequacy \
+  --url https://mensageiro.exemplo.com --token "$MENSAGEIRO_TOKEN" \
+  --ingest-token "$MENSAGEIRO_INGEST_TOKEN"
+```
+
+Ele sai com `0` (conforme) ou `1`, e avisa se a configuração do servidor não é a esperada (com
+`--strict`, o aviso também falha). No CI do FlaskHub, rode a imagem como sidecar e acrescente
+`--check-bad-token`: de uma rede privada ele não conta para o banimento.
+
+Para um teste rápido de ponta a ponta em produção (gravar, reservar, enviar e gravar o
+resultado), use `POST /v1/smoke`. A resposta é `200` com os tempos, ou `503` com o passo que
+falhou:
+
+```bash
+curl -fsS -X POST -H "Authorization: Bearer $MENSAGEIRO_TOKEN" https://mensageiro.exemplo.com/v1/smoke
+```
+
+## Cliente completo (alternativa com outbox próprio)
+
+O restante deste guia descreve o cliente completo de
+[`examples/flaskhub/mensageiro_client.py`](../examples/flaskhub/mensageiro_client.py), com outbox
+próprio, job e circuit breaker. Ele continua válido para outras origens que podem ter um job
+novo.
+
 ## Fluxo
 
 ```text

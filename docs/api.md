@@ -435,6 +435,7 @@ Destinos `test://` são resolvidos pelo worker **sem rede**, pelo mesmo caminho 
 | `test://status/500` | o código do caminho (100 a 599) |
 | `test://flaky/2` | `503` nas 2 primeiras tentativas, depois `200` |
 | `test://timeout` | estoura o `timeout_seconds` da política (sem esperar de verdade) |
+| `test://delay/2000` | espera 2.000 ms **de verdade** e responde `200` (até 60.000; acima do timeout, vira timeout) ([D-50](decisoes.md)) |
 
 `POST /v1/test-run` (token completo, auditado como `test_run`) cria uma execução de cenários sob o
 `user_id` de teste (`MENSAGEIRO_TEST_USER_ID`, padrão `teste-mensageiro`, ou
@@ -457,6 +458,83 @@ desliga `test://` e a rota.
 Canário: com `MENSAGEIRO_TEST_CANARY_INTERVAL=300`, a manutenção cria um `test://ok` a cada 5 min
 na chave `{user_id de teste}:canario`; o alerta crítico `canary` acende se ele não for entregue em
 `MENSAGEIRO_TEST_CANARY_MAX_SECONDS` (120 s).
+
+### Smoke de ponta a ponta: `POST /v1/smoke`
+
+Grava um `test://ok` sob o `user_id` de teste e espera a entrega ([D-52](decisoes.md)). Aceita
+token só de leitura. Corpo opcional: `{"timeout_seconds": 15}` (1 a 60) e `{"url": "https://..."}`
+para uma entrega real (exige token completo).
+
+```json
+200 {"ok": true, "status": "delivered", "attempts": 1, "accepted_ms": 1.3, "total_ms": 109.6,
+     "key": "teste-mensageiro:smoke-20261205T173835-ed426d", "version": "1.0.0", "url": "test://ok"}
+503 {"ok": false, "failed": "worker", "message": "nenhuma tentativa no prazo: worker parado ou atrasado", ...}
+```
+
+`failed` diz o passo: `database` (não gravou), `worker` (nenhuma tentativa no prazo) ou
+`destination` (tentou e o destino não confirmou).
+
+### Roteiro de adequação: `mensageiro adequacy`
+
+Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensageiro/issues/15)
+contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
+
+```bash
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.0.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+```
+
+Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
+banimento do seu IP), `--json`, `--strict` (avisos de configuração também falham) e `--wait 30`.
+
+## Informações do servidor: `GET /v1/info`
+
+Versão, `demo`, banco, `version_tie`, `ordered_delivery`, `success_status_codes`, `user_agent`,
+`timeout_seconds`, limites, `spool_enabled`, `test_destinations`, `test_user_id`,
+`ingest_enabled` e a configuração do banimento. Não traz segredos. Aceita qualquer token.
+
+## Ingestão de filas legadas: `POST /v1/ingest/{token}`
+
+Para filas que não mandam `Authorization` e só apagam o item com 2xx, como o
+`TempData(webhook-request)` + `api_watchdog` do FlaskHub ([D-49](decisoes.md)). O token vem de
+`MENSAGEIRO_INGEST_TOKENS` (16+ caracteres, diferente dos tokens da API). Ele só cria e atualiza
+webhooks, e no log de acesso aparece como `/v1/ingest/***`.
+
+O corpo é igual ao do lote: `{"items": [{"key": "42:123", ...corpo do PUT...}]}`.
+
+| Item | `outcome` | Conta como resolvido |
+|---|---|---|
+| aplicado / repetição | `applied` / `unchanged` | sim |
+| aceito pelo spool (banco fora) | `queued` | sim |
+| versão menor | `stale` | sim |
+| chave fechada (terminal) | `ignored` | sim |
+| inválido (formato, URL, tamanho...) | `invalid`, com `ignored_id` e `message` | sim: registrado em `/v1/ignored?reason=invalid` |
+| banco fora sem spool, erro inesperado | `temporary` | não |
+
+A resposta é `200` com `{"total", "resolved", "counts", "results"}` quando tudo foi resolvido, e
+`503` com `Retry-After: 30` (mesmo corpo) se algum item for `temporary`. Repetir a chamada inteira
+é seguro. Um corpo que não é `{"items": [...]}` também responde `200` (`invalid_body: true`) e
+fica registrado. Token errado: `401`, que conta para o banimento.
+
+O item inválido **não pode ser liberado** (`400`): corrija na origem e envie de novo, ou
+descarte depois de revisar. O alerta `ingest_invalid` acende enquanto houver inválidos das
+últimas 24 h aguardando revisão (o `user_id` de teste fica de fora).
+
+## Banimento de IP
+
+Três tentativas com token errado em 10 minutos (`MENSAGEIRO_AUTH_BAN_MAX_FAILURES`,
+`MENSAGEIRO_AUTH_BAN_WINDOW_SECONDS`) banem o IP **até alguém remover** ([D-51](decisoes.md)).
+O IP banido recebe `403` com `{"error": "ip_banned"}` em tudo, menos `/health` e `/ready`.
+Contam o token errado em qualquer rota e o token de ingestão errado; a falta de token não conta.
+
+| Rota | Efeito |
+|---|---|
+| `GET /v1/bans` | IPs banidos: `ip`, `banned_at`, `failures`, `last_route`, `user_agent`, `reason` |
+| `DELETE /v1/bans/{ip}` | remove o banimento (token completo, auditado como `ip_unbanned`) |
+
+Pela linha de comando, no servidor (útil se o seu próprio IP foi banido):
+`mensageiro bans` e `mensageiro unban <ip>`. Loopback e redes privadas nunca são banidos
+(`MENSAGEIRO_AUTH_BAN_ALLOWLIST`). Atrás do Cloudflare Tunnel, defina
+`MENSAGEIRO_CLIENT_IP_HEADER=CF-Connecting-IP`.
 
 ## Secrets
 

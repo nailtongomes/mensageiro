@@ -9,9 +9,12 @@ A mesma imagem roda em três modos:
 | `serve` | API e worker no mesmo processo. Instalação simples (SQLite). |
 | `api` | Somente API. Com `MENSAGEIRO_API_WORKERS=N`, sobe N processos (PostgreSQL). |
 | `worker` | Somente entregas e manutenção. Rode quantos quiser com PostgreSQL. |
+| `demo` | `serve` com dados fictícios e destinos `test://`, num banco descartável. |
 
-Outros comandos: `migrate`, `maintenance` (uma rodada de prune agora), `gen-token`, `gen-key` e
-`reencrypt-secrets` (recifra os secrets após trocar a chave mestra).
+Outros comandos: `migrate`, `maintenance` (uma rodada de prune agora), `gen-token`, `gen-key`,
+`reencrypt-secrets` (recifra os secrets após trocar a chave mestra), `test-run`, `backup`,
+`adequacy` (roteiro de adequação contra uma URL), `bans` e `unban <ip>`. Versões e atualização:
+[`release.md`](release.md).
 
 ## Experimentar localmente (compose de exemplo)
 
@@ -101,12 +104,43 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `VERSION_TIE` | `reject` | Mesma `source_version` com conteúdo diferente: `reject` (`409`) ou `replace` (vence o último, [D-46](decisoes.md)) |
 | `ALERT_CLIENT_FAILING_MIN` / `_SECONDS` | `5` / `1800` | Alerta por cliente: N entregas falhando há mais de X segundos |
 | `USER_AGENT` | `mensageiro` | Sem `/`, recebe `/<versão>`; com `/`, vai exato (ex.: `Worker-Pet-N3/v1.0`) |
+| `INGEST_TOKENS` | vazio | Tokens só de ingestão para `POST /v1/ingest/{token}` (filas legadas, [D-49](decisoes.md)) |
+| `AUTH_BAN_MAX_FAILURES` | `3` | Tentativas com token errado que banem o IP (`0` desliga, [D-51](decisoes.md)) |
+| `AUTH_BAN_WINDOW_SECONDS` | `600` | Janela da contagem |
+| `AUTH_BAN_ALLOWLIST` | loopback e redes privadas | IPs ou redes CIDR nunca banidos |
+| `CLIENT_IP_HEADER` | vazio | Cabeçalho com o IP real (`CF-Connecting-IP` atrás do Cloudflare Tunnel) |
+| `AUTH_BAN_REFRESH_SECONDS` | `10` | Releitura dos banimentos do banco (vários processos, `mensageiro unban`) |
 
 Política de entrega, retenção e alertas: ver as seções abaixo e
 [`config.py`](../src/mensageiro/config.py), que lista todas as opções.
 
 Não há pausa automática por falhas prolongadas: uma chave só sai de `pending` por entrega,
 cancelamento ou prazo.
+
+### CPU e memória
+
+Medido em 2026-12-05 com a imagem `1.0.0` em `serve` (SQLite), com `--cpus 1 --memory 256m`
+numa máquina de 4 vCPU:
+
+| Situação | CPU | Memória (RSS do container) |
+|---|---|---|
+| parado | ~0% | ~70 MiB |
+| perfil FlaskHub: ~10 PUT/s por 2 min + um lote de 500 a cada 30 s | média 11%, pico 30% | até 90 MiB |
+| saturado, ~250 PUT/s ([benchmarks](benchmarks.md)) | ~1 núcleo | até 112 MiB |
+
+Cada lote de 500 levou ~0,2 s, e o roteiro de adequação passou inteiro dentro desses limites. Os
+compose trazem a recomendação:
+
+| Serviço | Limite | Reserva |
+|---|---|---|
+| `mensageiro` (`serve`, SQLite) | 1 CPU, 256 MiB | 0,25 CPU, 128 MiB |
+| `api` e `worker` (PostgreSQL), por processo | 1 CPU, 256 MiB | 0,25 CPU, 128 MiB |
+| `postgres` | 1 CPU, 512 MiB | — |
+| `caddy` / `cloudflared` | 0,5 CPU, 128 / 256 MiB (folga, não medido) | — |
+
+Mais de 1 CPU não ajuda o `serve`: é um processo Python, que usa ~1 núcleo. Para mais vazão, use
+a topologia com PostgreSQL. Na VPS, deixe ~512 MiB livres para o sistema e o cache de disco do
+SQLite.
 
 ### Rajadas e topologia
 
@@ -229,6 +263,35 @@ Apagar linhas não reduz o arquivo na hora. O serviço:
 
 `mensageiro maintenance` força uma rodada completa. Um `VACUUM` completo (bloqueante) só é
 necessário em casos extremos; rode com o serviço parado.
+
+## Demo, smoke e adequação
+
+- **Demo** (dados fictícios, sem rede):
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.0.0 demo`. O painel fica em
+  `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
+  a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
+- **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
+  entregue de ponta a ponta. Serve para o n8n também (token só de leitura).
+- **Adequação** contra produção: `mensageiro adequacy --url ... --token ...` (ver
+  [integração Flask](integracao-flask.md#conferir-antes-de-mexer-no-flaskhub-adequação-e-smoke)).
+
+## Banimento de IP
+
+Três tentativas com token errado em 10 minutos banem o IP até alguém remover
+([D-51](decisoes.md)). A aba **Bloqueios** do painel lista os banidos, com rota e user agent, e
+remove; o alerta `ip_banned` avisa. Se o seu IP foi banido e você não alcança o painel:
+
+```bash
+docker compose exec mensageiro mensageiro bans
+```
+
+```bash
+docker compose exec mensageiro mensageiro unban 203.0.113.7
+```
+
+Atrás do Cloudflare Tunnel, defina `MENSAGEIRO_CLIENT_IP_HEADER=CF-Connecting-IP`. Sem ele, o IP
+visto é o do Caddy (rede privada, nunca banido), e o banimento não protege nada. Se um cliente
+legítimo foi banido por um token trocado, corrija o token na origem **antes** de remover.
 
 ## Backup
 

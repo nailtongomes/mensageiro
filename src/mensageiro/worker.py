@@ -18,7 +18,7 @@ from .maintenance import Maintenance
 from .metrics import Metrics
 from .repository import AttemptResult, Claim, Repository
 from .spool import DB_ERRORS
-from .testrun import is_test_url, simulate
+from .testrun import delay_seconds, is_test_url, simulate
 
 log = logging.getLogger(__name__)
 
@@ -295,7 +295,11 @@ class Worker:
 
     async def send(self, client: httpx.AsyncClient, claim: Claim) -> AttemptResult:
         if self.settings.test_destinations and is_test_url(claim.url):
-            return simulate(claim, self.repo.clock.now_ms())  # D-45: sem rede
+            started = self.repo.clock.now_ms()
+            wait = delay_seconds(claim.url)  # test://delay/<ms>: espera de verdade
+            if wait:
+                await asyncio.sleep(min(wait, claim.policy.timeout_seconds))
+            return simulate(claim, started)  # D-45: sem rede
         headers = delivery_headers(
             secrets=claim.secrets,
             message_id=claim.message_id,

@@ -1,0 +1,48 @@
+# Histórico de versões
+
+Formato baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/), com versões
+[SemVer](https://semver.org/lang/pt-BR/). O processo de release está em
+[`docs/release.md`](docs/release.md). Cada versão publica a imagem
+`ghcr.io/nailtongomes/mensageiro:<versão>`.
+
+Compatibilidade (D-53): dentro de uma versão maior, as rotas `/v1`, os cabeçalhos de entrega e
+as variáveis de ambiente só ganham campos e opções novos. As migrations só avançam; voltar para
+uma versão anterior exige o backup feito antes da atualização.
+
+## [Não lançado]
+
+## [1.0.0] - 2026-12-05
+
+Primeira versão para produção (caso FlaskHub). Reúne os PRs #7 a #14 e a issue #15.
+
+### Adicionado
+
+- **Rota de ingestão para filas legadas** (`POST /v1/ingest/{token}`, D-49): token só de
+  ingestão no caminho (`MENSAGEIRO_INGEST_TOKENS`, mascarado no log), corpo igual ao lote e `200`
+  para tudo o que foi resolvido. Itens inválidos ficam em `/v1/ignored?reason=invalid` e acendem o
+  alerta `ingest_invalid`. `503` com `Retry-After` só para condição temporária.
+- **Destino `test://delay/<ms>`** com espera real e **roteiro de adequação**
+  (`mensageiro adequacy --url ... --token ...`, sequências A a L, saída 0 ou 1) contra o
+  container sidecar ou a URL de produção (D-50).
+- **Banimento de IP por token inválido** (D-51): 3 tentativas erradas em 10 min banem o IP até
+  alguém remover (aba Bloqueios do painel, `DELETE /v1/bans/{ip}` ou `mensageiro unban <ip>`).
+  Alerta `ip_banned`. IP real atrás do Cloudflare com `MENSAGEIRO_CLIENT_IP_HEADER`.
+- **Smoke de produção** `POST /v1/smoke` (D-52): grava um `test://ok` e espera a entrega;
+  `200` ou `503` com o passo que falhou.
+- `GET /v1/info`: versão e configuração relevante para integrações (sem segredos).
+- **Demo** com dados fictícios: `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.0.0 demo`.
+- Controle de versão: este arquivo, `docs/release.md`, imagens base e de exemplo com versão
+  exata e limites de CPU e memória medidos nos arquivos compose.
+- Já presentes antes desta versão: sobrescrita por chave com entrega da versão mais recente,
+  spool local, estado terminal e ignorados auditáveis, lote (`/v1/webhooks:batch`), campos
+  protegidos, versão por data RFC 3339 e empate (`VERSION_TIE`), entrega ordenada por chave,
+  painel interno e compartilhado por cliente, destinos `test://`, canário, alertas, métricas
+  Prometheus, CSV, backup e benchmarks.
+
+### Alterado
+
+- Imagem base `python:3.13.18-slim-trixie` e `uv 0.11.33` fixados; compose de exemplo e de
+  deploy usam `ghcr.io/nailtongomes/mensageiro:1.0.0` em vez de `latest`.
+
+[Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.0.0

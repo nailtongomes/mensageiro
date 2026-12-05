@@ -200,6 +200,7 @@ def test_rate_limiter_window():
 def test_dashboard_has_share_controls(client):
     html = client.get("/dashboard").text
     assert 'id="a-share"' in html and 'data-tab="shares"' in html
+    assert 'data-tab="bans"' in html and 'id="demo"' in html
 
 
 # ---------------------------------------------------------------- 8. backup

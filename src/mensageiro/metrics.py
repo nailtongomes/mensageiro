@@ -61,6 +61,13 @@ class Metrics:
             buckets=(0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5),
             registry=self.registry,
         )
+        self.auth_failures = Counter(
+            "mensageiro_auth_failures_total",
+            "Tentativas com token inválido (invalid), IPs banidos (banned) e requisições "
+            "recusadas de IP banido (blocked)",
+            ["result"],
+            registry=self.registry,
+        )
         self.maintenance_runs = Counter(
             "mensageiro_maintenance_items_total",
             "Itens processados pela manutenção",

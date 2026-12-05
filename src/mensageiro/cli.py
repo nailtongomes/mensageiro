@@ -122,7 +122,48 @@ def main(argv: list[str] | None = None) -> None:
     )
     bkp.add_argument("arquivo", help="arquivo de destino (ex.: /backup/mensageiro-2026-12-05.db)")
     bkp.add_argument("--force", action="store_true", help="sobrescreve o arquivo se existir")
+    adq = sub.add_parser(
+        "adequacy",
+        help="roteiro de adequação (sequências A a L) contra uma URL: sidecar ou produção",
+    )
+    adq.add_argument("--url", required=True, help="ex.: https://mensageiro.exemplo.com")
+    adq.add_argument("--token", default=os.environ.get("MENSAGEIRO_TOKEN"), help="token completo")
+    adq.add_argument(
+        "--ingest-token",
+        default=os.environ.get("MENSAGEIRO_INGEST_TOKEN"),
+        help="token de ingestão (sequência K)",
+    )
+    adq.add_argument(
+        "--check-bad-token",
+        action="store_true",
+        help="testa também token de ingestão errado (conta para o banimento do seu IP)",
+    )
+    adq.add_argument("--wait", type=float, default=30.0, help="espera máxima por entrega (s)")
+    adq.add_argument("--json", action="store_true", help="saída em JSON")
+    adq.add_argument("--strict", action="store_true", help="avisos de configuração também falham")
+    sub.add_parser("bans", help="lista os IPs banidos por token inválido")
+    unb = sub.add_parser("unban", help="remove o banimento de um IP (auditado como cli)")
+    unb.add_argument("ip")
+    demo = sub.add_parser(
+        "demo", help="servidor de demonstração com dados fictícios (sem rede, banco descartável)"
+    )
+    demo.add_argument("--token", default="demo", help="token do painel (padrão: demo)")
+    demo.add_argument(
+        "--keep", action="store_true", help="reaproveita o banco de uma demo anterior"
+    )
     args = parser.parse_args(argv)
+
+    if args.command == "adequacy":
+        from .adequacy import main as adequacy_main
+
+        if not args.token:
+            sys.exit("informe --token (ou MENSAGEIRO_TOKEN)")
+        sys.exit(adequacy_main(args))
+    if args.command == "demo":
+        from .demo import run_demo
+
+        run_demo(token=args.token, keep=args.keep)
+        return
 
     if args.command == "gen-key":
         from cryptography.fernet import Fernet
@@ -172,6 +213,17 @@ def main(argv: list[str] | None = None) -> None:
                 raise SystemExit(f"falha ao criar cenário: {outcome}")
         services.repo.audit("cli", "test_run", user_id, len(requests), run)
         print(json.dumps(summary(user_id, run, requests), indent=2, ensure_ascii=False))
+    elif args.command in ("bans", "unban"):
+        from .services import build_services
+
+        services = build_services(settings)
+        if args.command == "bans":
+            print(json.dumps(services.bans.list(), indent=2, ensure_ascii=False))
+        elif services.bans.unban(args.ip, "cli"):
+            wait = settings.auth_ban_refresh_seconds
+            print(f"banimento de {args.ip} removido (vale em até {wait:g}s no servidor)")
+        else:
+            sys.exit(f"{args.ip} não está banido")
     elif args.command == "backup":
         from pathlib import Path
 

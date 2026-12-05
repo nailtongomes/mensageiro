@@ -93,7 +93,7 @@ jobs:
 
             `painel.png`, `filtro-usuario.png`, `detalhe.png`, `ignorados.png`, `auditoria.png`,
             `painel-escuro.png`, `somente-leitura.png`, `compartilhado.png`, `compartilhado-iframe.png`,
-            `compartilhar.png`, `links-compartilhados.png`.
+            `compartilhar.png`, `links-compartilhados.png`, `bloqueios.png`.
             Artefato guardado por 14 dias.
 
   deploy:

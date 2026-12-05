@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -49,12 +50,37 @@ class Settings(BaseSettings):
     # Tokens só de leitura (painel de consulta, monitoramento, n8n): GETs e /metrics, sem ações,
     # sem exportação e sem secrets (D-28).
     api_readonly_tokens: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Tokens só de ingestão, no caminho de POST /v1/ingest/{token} (D-49): para filas legadas
+    # que não mandam Authorization. Só criam e atualizam webhooks; não leem nada.
+    ingest_tokens: Annotated[list[str], NoDecode] = Field(default_factory=list)
     encryption_keys: Annotated[list[str], NoDecode] = Field(default_factory=list)
     metrics_public: bool = False
     allowed_url_schemes: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["https", "http"]
     )
     allowed_hosts: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    # Banimento de IP por token inválido (D-51): N tentativas com token errado em
+    # AUTH_BAN_WINDOW_SECONDS banem o IP até alguém remover (painel, API ou CLI). 0 desliga.
+    auth_ban_max_failures: int = Field(default=3, ge=0)
+    auth_ban_window_seconds: int = Field(default=600, ge=1)
+    # Nunca banidos (IPs ou redes CIDR). Padrão: loopback e redes privadas, para um proxy
+    # interno sem cabeçalho de IP real não virar "o IP de todo mundo".
+    auth_ban_allowlist: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "127.0.0.0/8",
+            "::1/128",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fc00::/7",
+        ]
+    )
+    # Cabeçalho com o IP real do cliente, definido pelo proxy de borda (ex.: CF-Connecting-IP
+    # atrás do Cloudflare Tunnel). Vazio: o IP da conexão (ou X-Forwarded-For via uvicorn).
+    # Só use se TODO o tráfego passa por esse proxy: senão o cabeçalho pode ser forjado.
+    client_ip_header: str | None = None
+    # Releitura dos banimentos do banco (vale entre processos e após remover pela CLI).
+    auth_ban_refresh_seconds: float = Field(default=10.0, ge=0.5)
 
     # --- Limites de entrada ----------------------------------------------
     max_body_bytes: int = 2 * 1024 * 1024
@@ -118,6 +144,8 @@ class Settings(BaseSettings):
     # Destinos de teste test:// resolvidos pelo worker sem rede (D-45).
     test_destinations: bool = True
     test_user_id: str = "teste-mensageiro"
+    # Modo demonstração (``mensageiro demo``): selo DEMO no painel e em /v1/info.
+    demo: bool = False
     # O user_id de teste fica fora dos alertas de expiração, taxa de falha e por cliente.
     alerts_ignore_test_user: bool = True
     # Retenção curta para o user_id de teste (entregues, expiradas e ignorados): 1 dia.
@@ -173,6 +201,8 @@ class Settings(BaseSettings):
     @field_validator(
         "api_tokens",
         "api_readonly_tokens",
+        "ingest_tokens",
+        "auth_ban_allowlist",
         "encryption_keys",
         "allowed_url_schemes",
         "allowed_hosts",
@@ -217,6 +247,15 @@ class Settings(BaseSettings):
             raise ValueError("success_status_codes não pode ser vazio")
         if set(self.api_tokens) & set(self.api_readonly_tokens):
             raise ValueError("um token não pode estar em api_tokens e api_readonly_tokens")
+        if set(self.ingest_tokens) & (set(self.api_tokens) | set(self.api_readonly_tokens)):
+            raise ValueError("um token de ingestão não pode ser também token da API")
+        if any(len(t) < 16 for t in self.ingest_tokens):
+            raise ValueError("ingest_tokens: use tokens com 16 caracteres ou mais (gen-token)")
+        for net in self.auth_ban_allowlist:
+            try:
+                ipaddress.ip_network(net, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"auth_ban_allowlist: rede inválida {net!r}") from exc
         longest = max(self.retention_delivered_seconds, self.retention_failed_seconds)
         if self.dedup_window_seconds < longest:
             raise ValueError(

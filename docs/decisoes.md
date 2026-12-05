@@ -338,3 +338,81 @@ chega por último; um `executando` lento chegava depois do `entregue`. Complemen
   caminho do relatório de falhas, que traz o texto pronto para o cliente (D-33).
 - `mensageiro backup <arquivo>`: cópia online do SQLite (API de backup), `integrity_check` na
   cópia e lembrete de guardar `MENSAGEIRO_ENCRYPTION_KEYS` à parte. No PostgreSQL, `pg_dump`.
+
+## Helper mínimo do FlaskHub e preparação para produção (issue #15, versão 1.0.0)
+
+**D-49. Rota de ingestão para filas legadas: `POST /v1/ingest/{token}`.** A origem guarda o
+aviso que não conseguiu entregar na fila que já tem (FlaskHub: `TempData(webhook-request)` e o
+job `api_watchdog`), que faz `POST` sem `Authorization` e só apaga o item com 2xx. Por isso:
+
+- **Token só de ingestão no caminho** (`MENSAGEIRO_INGEST_TOKENS`, 16+ caracteres, fora das
+  listas da API). Ele só cria e atualiza webhooks e não lê nada. No log de acesso aparece como
+  `/v1/ingest/***`. O segredo compartilhado da fila legada (`X-N3W-*`) não serve de credencial:
+  tem valor padrão no código da origem e é o mesmo para destinos de terceiros.
+- Corpo igual ao lote (`{"items": [...]}`, D-37). Resposta **`200` sempre que cada item foi
+  resolvido**: aplicado, repetido, versão menor (`stale`), ignorado por terminal, ou **inválido**.
+  O inválido fica registrado como ignorado com motivo `invalid` (detalhe sem os valores
+  recebidos, payload com os `sensitive_paths` declarados mascarados), é auditado
+  (`ingest_invalid`, ator `ingest:<impressão>`) e acende o alerta `ingest_invalid`. Ele **nunca
+  é liberável**: corrige-se na origem e reenvia-se.
+- **`503` com `Retry-After` só para condição temporária**: banco fora sem spool, spool cheio,
+  erro inesperado. A fila repete o item inteiro, e repetir é seguro (conteúdo igual não cria
+  revisão).
+
+Motivo: o job legado repetiria por 7 dias qualquer `401`, `409` ou `422`. Assim ele apaga o que
+não deve ser repetido e só repete o que pode dar certo depois.
+
+**D-50. Adequação executável: `test://delay/<ms>` e `mensageiro adequacy`.**
+`test://delay/<ms>` espera de verdade (até 60 s; acima do timeout da política vira timeout) e
+responde 200: com ele dá para provar a entrega ordenada (D-47) com um envio em voo.
+`mensageiro adequacy --url --token [--ingest-token] [--check-bad-token] [--strict]` roda as
+sequências A a L da issue #15 sob o `user_id` de teste, confere pela API pública e sai com 0 ou 1.
+Também avisa quando a configuração do servidor não é a esperada pelo helper mínimo
+(`VERSION_TIE`, códigos de sucesso, ingestão). Roda da própria imagem, contra o container como
+sidecar (no CI deste repositório também) ou contra produção. O teste de token de ingestão errado é
+opcional (`--check-bad-token`), porque conta para o banimento do IP de quem roda (D-51).
+`GET /v1/info` expõe a configuração conferida, sem segredos.
+
+Esclarecimento de D-10 e D-46, sem mudar comportamento: numa chave **terminal**, um estado
+diferente com data **menor** vira ignorado (`terminal`, `200`), não `409`. O fechamento é
+conferido antes da versão. Para a origem os dois encerram do mesmo jeito, e o ignorado fica
+visível no painel.
+
+**D-51. Banimento de IP por token inválido, até alguém remover.** Quem publica tem um token fixo:
+errar é engano grave ou ataque. `AUTH_BAN_MAX_FAILURES` (3) tentativas com token errado em
+`AUTH_BAN_WINDOW_SECONDS` (600) banem o IP. Contam o token errado em qualquer rota autenticada e
+o token de ingestão errado. Sem token não conta, porque não é adivinhação.
+
+- O IP banido recebe `403` (`ip_banned`) em tudo, menos `/health` e `/ready`, até alguém remover
+  o banimento pela aba **Bloqueios** do painel, por `DELETE /v1/bans/{ip}` ou por
+  `mensageiro unban <ip>` (o caminho para quando o próprio administrador se bane). O banimento
+  não expira sozinho. Banir e remover são auditados, e o alerta `ip_banned` fica aceso enquanto
+  houver algum.
+- A contagem fica em memória, por processo. O banimento vai para o banco (`ip_bans`) e é relido
+  a cada `AUTH_BAN_REFRESH_SECONDS`, o que cobre vários processos e a remoção pela CLI.
+- O IP vem da conexão (ou do `X-Forwarded-For`, via uvicorn) ou de `CLIENT_IP_HEADER`
+  (`CF-Connecting-IP` atrás do Cloudflare Tunnel). Esse cabeçalho só vale se todo o tráfego passa
+  pelo proxy de borda, senão pode ser forjado.
+- **Loopback e redes privadas nunca são banidos** (`AUTH_BAN_ALLOWLIST`). Atrás de um proxy
+  interno sem o cabeçalho de IP real, o IP visto é o do proxy, e banir esse IP derrubaria todos
+  os clientes de uma vez.
+
+Complementa D-27 e D-28.
+
+**D-52. Smoke de produção: `POST /v1/smoke`.** Grava um `test://ok` sob o `user_id` de teste e
+espera a entrega (até `timeout_seconds`, padrão 15). Responde `200` com os tempos, ou `503` com
+o passo que falhou: `database` (não gravou), `worker` (nenhuma tentativa no prazo) ou
+`destination` (tentou e não confirmou). Aceita token só de leitura, para monitores como o n8n.
+Uma URL real no corpo faz uma entrega de verdade e exige token completo. É o canário
+(D-48) sob demanda: a origem confere o caminho inteiro antes de publicar ou depois de um deploy.
+
+**D-53. Versões e release.** SemVer com tag `vX.Y.Z`. A primeira versão para produção é a
+**1.0.0**, porque o contrato `/v1` passa a valer para clientes. A partir dela:
+
+- `CHANGELOG.md` (Keep a Changelog) e `docs/release.md` registram o processo.
+- Versão igual em `pyproject.toml`, `__version__` e no topo do changelog (há teste).
+- Imagens base e de exemplo têm versão exata: `python:3.13.18-slim-trixie`, `uv 0.11.33`,
+  `caddy:2.11.9`, `postgres:17.12`, `cloudflared:2026.12.0`. A imagem do mensageiro nos compose é
+  `:1.0.0`, não `latest`. O Dependabot propõe as atualizações.
+- Os compose trazem limites de CPU e memória medidos: 1 CPU e 256 MiB no `serve`.
+- Há uma demo com dados fictícios (`mensageiro demo`) para avaliar a imagem antes da produção.

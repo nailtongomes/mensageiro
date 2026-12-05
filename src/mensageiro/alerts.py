@@ -17,6 +17,7 @@ from .schema import alert_state, attempts, webhooks
 from .stats import Stats
 
 if TYPE_CHECKING:
+    from .bans import Bans
     from .spool import Spool
 
 log = logging.getLogger(__name__)
@@ -45,9 +46,10 @@ class Alert:
 
 
 class Alerts:
-    def __init__(self, stats: Stats, spool: Spool | None = None) -> None:
+    def __init__(self, stats: Stats, spool: Spool | None = None, bans: Bans | None = None) -> None:
         self.stats = stats
         self.spool = spool
+        self.bans = bans
         self.settings = stats.settings
         self.db = stats.db
         self.clock = stats.clock
@@ -191,6 +193,7 @@ class Alerts:
 
         alerts += self.client_alerts(now, excluded)
         alerts += self.canary_alerts(now)
+        alerts += self.ban_alerts()
 
         size = summary.get("db_size_bytes")
         if size is not None and size > s.alert_db_size_bytes:
@@ -202,6 +205,22 @@ class Alerts:
                     f"O banco ocupa {size / 1024**2:.0f} MiB. Revise a retenção.",
                     value=size,
                     threshold=s.alert_db_size_bytes,
+                )
+            )
+
+        invalid = summary.get("ignored", {}).get("invalid_last_24h", 0)
+        if invalid:
+            alerts.append(
+                Alert(
+                    "ingest_invalid",
+                    "warning",
+                    "Itens inválidos na rota de ingestão",
+                    f"{invalid} itens recebidos por POST /v1/ingest nas últimas 24h eram "
+                    "inválidos: a fila de origem recebeu 200 e não vai repetir. Revise em "
+                    "GET /v1/ignored?reason=invalid (o motivo está em detail), corrija a "
+                    "origem e descarte os revisados.",
+                    value=invalid,
+                    threshold=0,
                 )
             )
 
@@ -413,6 +432,27 @@ class Alerts:
                 "travado ou muito atrasado.",
                 value=round(took / 1000, 1),
                 threshold=s.test_canary_max_seconds,
+            )
+        ]
+
+    def ban_alerts(self) -> list[Alert]:
+        """IPs banidos por token inválido (D-51): ficam até alguém revisar e remover."""
+        if self.bans is None:
+            return []
+        items = self.bans.list()
+        if not items:
+            return []
+        ips = ", ".join(b["ip"] for b in items[:5]) + (" ..." if len(items) > 5 else "")
+        return [
+            Alert(
+                "ip_banned",
+                "warning",
+                "IP banido por token inválido",
+                f"{len(items)} IP(s) banido(s) por tentativas com token inválido: {ips}. "
+                "Revise na aba Bloqueios do painel; se for um cliente legítimo (token trocado), "
+                "corrija o token e remova o banimento.",
+                value=len(items),
+                threshold=1,
             )
         ]
 
