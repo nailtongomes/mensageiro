@@ -94,20 +94,3 @@ jobs:
           severity: CRITICAL,HIGH
           ignore-unfixed: true
           exit-code: "1"
-
-  bench-smoke:
-    name: benchmark rápido (detecção de falhas grosseiras)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-      - run: uv sync --frozen
-      - run: uv run python -m bench.run --backend sqlite --profile smoke --out bench-smoke.json
-      - run: uv run python -m bench.compare bench-smoke.json --baseline bench/baseline-ci.json --tolerance 0.6
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: bench-smoke
-          path: bench-smoke.json

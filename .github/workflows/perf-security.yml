@@ -1,0 +1,171 @@
+name: desempenho-e-seguranca
+
+# O que cada PR muda em desempenho e segurança, medido base × PR no mesmo runner, com um
+# comentário fixo no PR. Na main, registra uma linha por merge no branch `metrics`
+# (history.jsonl + HISTORY.md), para acompanhar a tendência sem poluir a main.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: perf-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  measure:
+    name: medir base × PR
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: head
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: head/uv.lock
+      - name: preparar PR
+        working-directory: head
+        run: uv sync --frozen
+
+      - name: preparar base
+        if: github.event_name == 'pull_request'
+        run: |
+          git -C head worktree add ../base "${{ github.event.pull_request.base.sha }}"
+          if [ -f base/uv.lock ]; then (cd base && uv sync --frozen); fi
+
+      # Base primeiro e PR depois, no mesmo runner: a comparação é justa.
+      - name: benchmark da base
+        if: github.event_name == 'pull_request'
+        run: |
+          if [ -f base/bench/run.py ]; then
+            (cd base && uv run python -m bench.run --backend sqlite --profile smoke \
+              --out "$GITHUB_WORKSPACE/bench-base.json") || echo "benchmark da base falhou"
+          else
+            echo "a base não tem benchmark; o relatório mostra só o PR"
+          fi
+      - name: benchmark do PR
+        working-directory: head
+        run: uv run python -m bench.run --backend sqlite --profile smoke --out "$GITHUB_WORKSPACE/bench-head.json"
+
+      - name: segurança (pip-audit e regras S do ruff)
+        working-directory: head
+        run: |
+          uv run python -m bench.pr_report security --root . --out "$GITHUB_WORKSPACE/sec-head.json"
+          if [ -d ../base ]; then
+            uv run python -m bench.pr_report security --root ../base --out "$GITHUB_WORKSPACE/sec-base.json"
+          fi
+
+      - name: segredos nos commits novos (gitleaks)
+        if: github.event_name == 'pull_request'
+        run: |
+          docker run --rm -v "$PWD/head:/repo" ghcr.io/gitleaks/gitleaks:v8.24.2 \
+            git /repo --redact --no-banner \
+            --log-opts="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+
+      - name: histórico da main (para a tendência)
+        run: |
+          git -C head fetch origin metrics:metrics 2>/dev/null \
+            && git -C head show metrics:history.jsonl > history.jsonl \
+            || touch history.jsonl
+
+      - name: relatório
+        id: report
+        working-directory: head
+        run: |
+          set +e
+          args=(--head-bench "$GITHUB_WORKSPACE/bench-head.json" --head-sec "$GITHUB_WORKSPACE/sec-head.json"
+                --history "$GITHUB_WORKSPACE/history.jsonl" --out "$GITHUB_WORKSPACE/report.md")
+          [ -f "$GITHUB_WORKSPACE/bench-base.json" ] && args+=(--base-bench "$GITHUB_WORKSPACE/bench-base.json")
+          [ -f "$GITHUB_WORKSPACE/sec-base.json" ] && args+=(--base-sec "$GITHUB_WORKSPACE/sec-base.json")
+          uv run python -m bench.pr_report render "${args[@]}" > /dev/null
+          echo "status=$?" >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_WORKSPACE/report.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desempenho-e-seguranca
+          path: |
+            bench-*.json
+            sec-*.json
+            report.md
+
+      - name: falhar em regressão grosseira ou problema de segurança novo
+        if: steps.report.outputs.status != '0'
+        run: |
+          echo "::error::regressão grosseira de desempenho ou problema de segurança novo; veja o resumo"
+          exit 1
+
+  comment:
+    name: comentar no PR
+    needs: measure
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: desempenho-e-seguranca
+      - uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: desempenho-e-seguranca
+          path: report.md
+
+  history:
+    name: registrar na main
+    needs: measure
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: desempenho-e-seguranca
+          path: results
+      - name: anexar ao branch metrics
+        run: |
+          uv run --no-project python -m bench.pr_report history-line \
+            --bench results/bench-head.json --sec results/sec-head.json --sha "$GITHUB_SHA" > line.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git fetch origin metrics 2>/dev/null; then
+            git worktree add metrics origin/metrics
+            git -C metrics checkout -B metrics
+          else
+            git worktree add --orphan -b metrics metrics
+          fi
+          cat line.json >> metrics/history.jsonl
+          mkdir -p "metrics/runs"
+          cp results/bench-head.json "metrics/runs/${GITHUB_SHA::7}-bench.json"
+          cp results/sec-head.json "metrics/runs/${GITHUB_SHA::7}-security.json"
+          python3 - <<'PY'
+          import json, pathlib
+          rows = [json.loads(l) for l in pathlib.Path("metrics/history.jsonl").read_text().splitlines() if l.strip()]
+          out = ["# Histórico de desempenho e segurança da main", "",
+                 "Uma linha por merge (benchmark smoke em SQLite no runner do GitHub; ruído alto).", "",
+                 "| commit | data | PUT/s | PUT p95 ms | envio→entrega p95 ms | entregas/s | banco travado: recusados | vulns | achados S | noqa S | deps |",
+                 "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+          for r in reversed(rows):
+              out.append("| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+                  r["sha"][:7], (r.get("date") or "")[:10], r.get("ingest_rps"), r.get("ingest_p95_ms"),
+                  r.get("lag_p95_ms"), r.get("deliveries_per_second"), r.get("locked_refused"),
+                  r.get("vulnerabilities"), r.get("code_findings"), r.get("code_suppressed"),
+                  r.get("dependency_count")))
+          pathlib.Path("metrics/HISTORY.md").write_text("\n".join(out) + "\n")
+          PY
+          git -C metrics add -A
+          git -C metrics commit -m "métricas de ${GITHUB_SHA::7}"
+          git -C metrics push origin metrics
