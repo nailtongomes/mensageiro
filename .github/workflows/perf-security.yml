@@ -108,7 +108,8 @@ jobs:
   comment:
     name: comentar no PR
     needs: measure
-    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    # Não roda se a medição foi cancelada (push novo no PR): não haveria relatório.
+    if: ${{ !cancelled() && needs.measure.result != 'skipped' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: write
