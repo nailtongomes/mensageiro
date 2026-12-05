@@ -14,14 +14,21 @@ externos (Grafana, Metabase, Uptime Kuma, planilhas) sem depender do `/dashboard
   qualquer label, ordenável e com a opção "só com problemas". Os grupos respeitam os filtros da
   lista; clicar num grupo filtra a lista.
 - Aba **Webhooks**: lista paginada (25 por página, com total) e filtros por período, status,
-  situação, `user_id`, prefixo de URL, chave, evento, host, label e flag terminal. Ações para o
-  filtro atual: tentar pendentes agora, abortar pendentes (conta antes e pede uma nota),
-  exportar NDJSON e exportar assumindo o envio.
+  situação, `user_id`, prefixo de URL, chave, evento, host, label e flag terminal. Para o
+  filtro atual: baixar CSV, relatório de falhas dos últimos 7 dias em CSV, tentar pendentes
+  agora, abortar pendentes (conta antes e pede uma nota), exportar NDJSON e exportar assumindo o
+  envio.
 - Detalhe por chave: payload, tentativas (código, erro, trecho da resposta), revisões (com a
   marca de terminal) e botões de tentar agora, reativar (expirado/cancelado), replay e cancelar.
 - Aba **Ignorados**: pedidos não aplicados, com motivo, detalhe e repetições; liberar (falso
-  positivo) ou descartar.
-- Aba **Auditoria**: quem fez cada ação administrativa, quando, sobre o quê e com qual nota.
+  positivo) ou descartar um a um ou todos os do filtro (conta antes e pede uma nota); CSV.
+- Aba **Auditoria**: quem fez cada ação administrativa (token ou `cli`), quando, sobre o quê e
+  com qual nota; CSV.
+- **Links com filtros:** aba, filtros e agrupamento ficam no fragmento da URL
+  (`/dashboard#tab=webhooks&user=42&situation=retrying&gby=host`). Salve ou compartilhe o
+  endereço; o fragmento não vai ao servidor e o token nunca entra na URL.
+- **Somente leitura:** com um token de `MENSAGEIRO_API_READONLY_TOKENS`, o painel mostra o selo
+  "somente leitura" e esconde as ações; consulta e CSV continuam.
 
 Prints atualizados automaticamente: [GitHub Pages do projeto](https://nailtongomes.github.io/mensageiro/).
 
@@ -147,6 +154,13 @@ cache de 5 s, e valem para o serviço inteiro. Os contadores são do processo.
 | `mensageiro_db_errors_total{operation}` (`put`, `claim`, `record_attempts`, `spool_consolidate`, ...) | counter |
 | `mensageiro_spool_pending`, `mensageiro_spool_oldest_age_seconds`, `mensageiro_spool_rejected_24h` | gauge |
 | `mensageiro_spool_consolidated_total{result}` (`applied`, `unchanged`, `stale`, `rejected`) | counter |
+| `mensageiro_ignored_awaiting_review{reason}` (`terminal`, `spool_conflict`, `spool_stale`) | gauge |
+| `mensageiro_admin_actions_total{action}`, `mensageiro_admin_items_total{action}` (ações auditadas e itens afetados) | counter |
+
+Exemplo de regra: avisar quando há ignorados esperando revisão há mais de um dia
+(`max_over_time(sum(mensageiro_ignored_awaiting_review)[1d:]) > 0 and
+sum(mensageiro_ignored_awaiting_review) > 0`), ou quando alguém abortou ou transferiu envios
+(`increase(mensageiro_admin_items_total{action=~"bulk_abort|export_handoff"}[1h]) > 0`).
 
 ### Saúde
 

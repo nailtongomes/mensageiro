@@ -44,6 +44,12 @@ repetições e os botões para liberar (falso positivo) ou descartar.
 
 ![Auditoria](prints/auditoria.png)
 
+**Somente leitura, aberto por um link com filtros:** os filtros ficam no endereço
+(`/dashboard#tab=webhooks&user=102&gby=user_id`), e um token de
+`MENSAGEIRO_API_READONLY_TOKENS` vê tudo e baixa CSV, sem botões de ação.
+
+![Somente leitura](prints/somente-leitura.png)
+
 **Tema escuro** (segue o sistema operacional):
 
 ![Painel escuro](prints/painel-escuro.png)
@@ -57,5 +63,6 @@ repetições e os botões para liberar (falso positivo) ou descartar.
 | [Observabilidade](docs/observabilidade.md) | Painel, filtros, agrupamentos, relatórios, alertas |
 | [Integração com n8n](docs/integracao-n8n.md) | Relatório semanal de falhas por cliente |
 | [Decisões](docs/decisoes.md) | Decisões já tomadas e o porquê |
+| [Proposta: SQLite por cliente](docs/proposta-sqlite-por-cliente.md) | Avaliação de bancos auxiliares por cliente |
 | [Benchmarks](docs/benchmarks.md) | Metodologia e limites medidos |
 | [Desenvolvimento](docs/desenvolvimento.md) | Testes, CI, relatório por PR, release |

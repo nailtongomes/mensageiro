@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from sqlalchemy import case, func, or_, select, text
@@ -19,6 +20,75 @@ from .repository import (
 from .schema import attempts, ignored, labels, webhooks, workers
 
 REPORT_KINDS = ("expired", "aborted", "exported", "ignored")
+# Quantos itens o texto pronto lista antes de resumir com "e mais N".
+SUMMARY_TEXT_MAX_ITEMS = 20
+
+_KIND_LABEL = {
+    "expired": ("não entregue", "não entregues"),
+    "aborted": ("envio interrompido", "envios interrompidos"),
+    "exported": ("envio transferido", "envios transferidos"),
+    "ignored": ("atualização ignorada", "atualizações ignoradas"),
+}
+_IGNORED_TEXT = {
+    "terminal": "chegou depois de um estado final do pedido e foi ignorada",
+    "spool_conflict": "era mais antiga que a versão já registrada e foi ignorada",
+    "spool_stale": "era mais antiga que a versão já registrada e foi ignorada",
+}
+
+
+def _fmt_time(ms: int, tz: timezone, with_year: bool = False) -> str:
+    dt = datetime.fromtimestamp(ms / 1000, tz)
+    return dt.strftime("%d/%m/%Y %H:%M" if with_year else "%d/%m %H:%M")
+
+
+def _plural(n: int, kind: str) -> str:
+    one, many = _KIND_LABEL.get(kind, (kind, kind))
+    return f"{n} {one if n == 1 else many}"
+
+
+def _item_text(item: dict[str, Any], tz: timezone) -> str:
+    ref = item["key"] + (f" ({item['event']})" if item.get("event") else "")
+    when = _fmt_time(item["at"], tz)
+    kind = item["kind"]
+    if kind == "expired":
+        attempts = item.get("attempts") or 0
+        what = (
+            f"não confirmado pelo seu endpoint após {attempts} "
+            f"{'tentativa' if attempts == 1 else 'tentativas'}"
+        )
+        if item.get("last_status_code"):
+            what += f" (última resposta HTTP {item['last_status_code']})"
+        elif item.get("detail"):
+            what += f" (último erro: {str(item['detail'])[:120]})"
+    elif kind == "aborted":
+        what = "envio interrompido pela nossa equipe"
+    elif kind == "exported":
+        what = "envio transferido para outro processo da nossa equipe"
+    else:
+        what = "atualização " + _IGNORED_TEXT.get(item.get("reason") or "", "foi ignorada")
+    return f"- {when} · {ref}: {what}"
+
+
+def summary_text(group: dict[str, Any], since: int, until: int, tz_offset_minutes: int) -> str:
+    """Texto pronto (pt-BR) para avisar um cliente, sem dados internos (payload, secret)."""
+    tz = timezone(timedelta(minutes=tz_offset_minutes))
+    sign = "-" if tz_offset_minutes < 0 else "+"
+    hh, mm = divmod(abs(tz_offset_minutes), 60)
+    zone = f"UTC{sign}{hh:02d}:{mm:02d}"
+    counts = ", ".join(_plural(n, k) for k, n in group["counts"].items())
+    lines = [
+        f"Entre {_fmt_time(since, tz, True)} e {_fmt_time(until, tz, True)} ({zone}), "
+        f"{group['total']} {'notificação teve' if group['total'] == 1 else 'notificações tiveram'}"
+        f" problema: {counts}.",
+        "",
+    ]
+    shown = group["items"][:SUMMARY_TEXT_MAX_ITEMS]
+    lines.extend(_item_text(item, tz) for item in shown)
+    if len(group["items"]) > len(shown):
+        lines.append(f"- e mais {len(group['items']) - len(shown)}.")
+    return "\n".join(lines)
+
+
 GROUP_SORTS = ("pending", "failing", "expired", "total", "oldest_pending_age", "delivered")
 
 
@@ -388,8 +458,12 @@ class Stats:
         kinds: list[str] | None = None,
         limit: int = 1_000,
         include_payload: bool = False,
+        tz_offset_minutes: int = -180,
     ) -> dict[str, Any]:
         """Falhas do período agrupadas por ``user_id`` (para avisar cada cliente).
+
+        Cada grupo traz ``summary_text``: um texto pronto em português, com horários no fuso
+        ``tz_offset_minutes`` (padrão -180, Brasília), para colar no e-mail ao cliente.
 
         ``expired``: o destino não confirmou dentro do prazo. ``aborted``/``exported``: ações
         administrativas. ``ignored``: pedidos não aplicados (ex.: chave fechada por estado
@@ -499,10 +573,13 @@ class Stats:
             group["total"] += 1
             group["counts"][item["kind"]] = group["counts"].get(item["kind"], 0) + 1
             group["items"].append(item)
+        for group in users.values():
+            group["summary_text"] = summary_text(group, since, until, tz_offset_minutes)
         return {
             "since": since,
             "until": until,
             "kinds": kinds,
+            "tz_offset_minutes": tz_offset_minutes,
             "total": len(items),
             "truncated": truncated,
             "users": sorted(users.values(), key=lambda g: (-g["total"], str(g["user_id"]))),

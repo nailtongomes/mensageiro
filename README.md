@@ -23,7 +23,10 @@ estava pendente quando chegou `entregue`, só `entregue` é entregue.
   configurável; auditoria de ações administrativas.
 - **Operação em lote:** abortar por `user_id` ou prefixo de URL, exportar requisições assinadas
   para envio externo (com ou sem transferir a responsabilidade), reativar e reenviar.
-- **API primeiro:** relatório de falhas por cliente para automações (ex.: n8n toda segunda).
+- **API primeiro:** relatório de falhas por cliente para automações (ex.: n8n toda segunda), com
+  texto pronto em português por cliente; CSV nas listagens, na auditoria e no relatório.
+- **Token só de leitura** para consulta, monitoramento e automações; links do painel com os
+  filtros na URL.
 - Cada PR recebe um relatório de desempenho (base × PR) e segurança; a `main` guarda o
   histórico no branch `metrics`.
 
@@ -75,6 +78,7 @@ Abra `http://localhost:8080/dashboard` e informe o token.
 | [docs/benchmarks.md](docs/benchmarks.md) | Metodologia, resultados medidos e limites publicados |
 | [docs/desenvolvimento.md](docs/desenvolvimento.md) | Testes, CI, quality gate e processo de release |
 | [docs/integracao-n8n.md](docs/integracao-n8n.md) | Aviso semanal de falhas por cliente com n8n |
+| [docs/proposta-sqlite-por-cliente.md](docs/proposta-sqlite-por-cliente.md) | Avaliação: SQLite por cliente (segregação, backup, saúde); não implementado |
 | [docs/integracao-flask.md](docs/integracao-flask.md) | Sugestão de uso a partir de um app Flask (exemplo, não requisito) |
 
 ## Garantias em uma página
@@ -105,4 +109,4 @@ Abra `http://localhost:8080/dashboard` e informe o token.
 
 ## Licença
 
-Ainda não definida pelo proprietário do repositório.
+[MIT](LICENSE).

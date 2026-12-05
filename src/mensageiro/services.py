@@ -53,6 +53,7 @@ def build_services(
     )
     alerts = Alerts(stats, spool)
     metrics = Metrics()
+    repo.on_audit = metrics.record_admin
     metrics.attach_db(stats, alerts)
     if spool is not None:
         metrics.attach_spool(spool)

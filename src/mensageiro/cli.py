@@ -146,6 +146,8 @@ def main(argv: list[str] | None = None) -> None:
         result["sqlite"] = (
             services.maintenance.sqlite_maintenance(force=True) if services.db.is_sqlite else None
         )
+        affected = sum(v for v in result.values() if isinstance(v, int) and not isinstance(v, bool))
+        services.repo.audit("cli", "maintenance", None, affected, json.dumps(result, default=str))
         print(json.dumps(result, indent=2))
     elif args.command == "reencrypt-secrets":
         from sqlalchemy import select, update
@@ -169,6 +171,7 @@ def main(argv: list[str] | None = None) -> None:
                     )
                 )
                 count += 1
+        services.repo.audit("cli", "reencrypt_secrets", None, count, None)
         print(f"{count} secrets recifrados")
 
 

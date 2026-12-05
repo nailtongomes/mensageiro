@@ -16,6 +16,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
          background: var(--bg); color: var(--text); }
   header { display: flex; align-items: center; gap: 12px; padding: 12px 20px;
@@ -75,6 +76,7 @@
   td.actions-cell { white-space: nowrap; }
   td.actions-cell button { padding: 2px 8px; font-size: 12px; }
   .sit { white-space: nowrap; }
+  body.readonly .write { display: none !important; }
 </style>
 </head>
 <body>
@@ -82,6 +84,7 @@
   <h1>mensageiro</h1>
   <span id="overall" class="pill ok">carregando</span>
   <span id="meta" class="muted"></span>
+  <span id="role" class="pill warning" hidden title="Token de MENSAGEIRO_API_READONLY_TOKENS: consulta e CSV, sem ações">somente leitura</span>
   <span class="grow"></span>
   <label class="muted"><input type="checkbox" id="auto" checked> atualizar a cada 10s</label>
   <button id="refresh">Atualizar</button>
@@ -91,7 +94,8 @@
 <div id="login" hidden>
   <section>
     <h2>Acesso</h2>
-    <p class="muted">Informe um token de <code>MENSAGEIRO_API_TOKENS</code>. Ele fica só neste navegador.</p>
+    <p class="muted">Informe um token de <code>MENSAGEIRO_API_TOKENS</code> (ou de <code>MENSAGEIRO_API_READONLY_TOKENS</code>,
+      só consulta). Ele fica só neste navegador.</p>
     <div class="row"><input id="token" type="password" placeholder="token" style="flex:1">
       <button class="primary" id="enter">Entrar</button></div>
     <p id="loginerr" class="critical"></p>
@@ -189,11 +193,13 @@
         <button id="f-clear">Limpar</button>
       </div>
       <div class="actions">
-        <span class="muted">Ações para o filtro atual:</span>
-        <button id="a-retry" title="Antecipa para agora as pendentes filtradas">Tentar pendentes agora</button>
-        <button id="a-abort" class="danger" title="Exige filtro de usuário, URL, host, chave, evento ou label">Abortar pendentes…</button>
-        <button id="a-export" title="Baixa as requisições assinadas (NDJSON), sem mudar nada">Exportar NDJSON</button>
-        <button id="a-handoff" class="danger" title="Exporta e tira da fila: o envio passa para o processo externo">Exportar e assumir envio…</button>
+        <span class="muted">Para o filtro atual:</span>
+        <button id="a-csv" title="Baixa a lista filtrada em CSV (até 5.000 linhas)">Baixar CSV</button>
+        <button id="a-report" title="Expirados, abortados, exportados e ignorados dos últimos 7 dias (respeita o user_id do filtro)">Relatório de falhas 7d (CSV)</button>
+        <button id="a-retry" class="write" title="Antecipa para agora as pendentes filtradas">Tentar pendentes agora</button>
+        <button id="a-abort" class="danger write" title="Exige filtro de usuário, URL, host, chave, evento ou label">Abortar pendentes…</button>
+        <button id="a-export" class="write" title="Baixa as requisições assinadas (NDJSON), sem mudar nada">Exportar NDJSON</button>
+        <button id="a-handoff" class="danger write" title="Exporta e tira da fila: o envio passa para o processo externo">Exportar e assumir envio…</button>
         <span id="a-msg" class="muted"></span>
       </div>
       <table><thead><tr><th>chave</th><th>user_id</th><th>situação</th><th class="num">rev</th><th class="num">tent.</th>
@@ -222,6 +228,13 @@
         <input id="i-key" placeholder="prefixo da chave">
         <button class="primary" id="i-apply">Filtrar</button>
       </div>
+      <div class="actions">
+        <span class="muted">Para o filtro atual:</span>
+        <button id="i-csv">Baixar CSV</button>
+        <button id="i-release-all" class="write" title="Exige filtro de user_id, motivo ou chave; só os que aguardam revisão">Liberar todos…</button>
+        <button id="i-dismiss-all" class="write" title="Exige filtro de user_id, motivo ou chave; só os que aguardam revisão">Descartar todos…</button>
+        <span id="i-msg" class="muted"></span>
+      </div>
       <table><thead><tr><th>visto por último</th><th>chave</th><th>user_id</th><th>motivo</th><th>detalhe</th>
         <th class="num">repetições</th><th>estado</th><th></th></tr></thead>
         <tbody id="ignored"></tbody></table>
@@ -229,7 +242,8 @@
     </div>
 
     <div id="tab-audit" hidden>
-      <p class="muted" style="margin-top:0">Ações administrativas feitas pelo painel ou pela API (quem = impressão digital do token).</p>
+      <p class="muted" style="margin-top:0">Ações administrativas feitas pelo painel, pela API (quem = impressão digital do token) ou pela
+        linha de comando (quem = <code>cli</code>). <button id="u-csv">Baixar CSV</button></p>
       <table><thead><tr><th>quando</th><th>quem</th><th>ação</th><th>alvo</th><th class="num">itens</th><th>nota</th></tr></thead>
         <tbody id="audit"></tbody></table>
       <div class="pager"><button id="u-prev">← Anterior</button><span id="u-page" class="muted"></span><button id="u-next">Próxima →</button></div>
@@ -365,11 +379,32 @@ function filterByGroup(by, value) {
 // ------------------------------------------------------------------ webhooks
 const FIELDS = { period: "f-period", status: "f-status", situation: "f-situation", user: "f-user", url: "f-url",
   key: "f-key", event: "f-event", host: "f-host", label: "f-label", terminal: "f-terminal" };
+// Estado na URL (#tab=...&user=42...): links salvos e compartilháveis. Fica no fragmento, que o
+// navegador não envia ao servidor nem a logs.
+const URL_FIELDS = { ...FIELDS, gby: "g-by", gsort: "g-sort", glabel: "g-label",
+  istatus: "i-status", ireason: "i-reason", iuser: "i-user", ikey: "i-key" };
+const DEFAULTS = Object.fromEntries(Object.values(URL_FIELDS).map((id) => [id, $(id).value]));
+let currentTab = "webhooks";
+function saveState() {
+  const q = new URLSearchParams({ tab: currentTab });
+  for (const [k, id] of Object.entries(URL_FIELDS)) { const v = $(id).value.trim(); if (v !== DEFAULTS[id]) q.set(k, v); }
+  if ($("g-problems").checked) q.set("gproblems", "1");
+  const hash = "#" + q;
+  if (location.hash !== hash) history.replaceState(null, "", hash);
+}
+function loadState() {
+  const raw = location.hash.slice(1);
+  if (!raw.includes("=")) return raw || "webhooks";  // links antigos: #ignored, #audit
+  const q = new URLSearchParams(raw);
+  for (const [k, id] of Object.entries(URL_FIELDS)) if (q.has(k)) $(id).value = q.get(k);
+  $("g-problems").checked = q.get("gproblems") === "1";
+  return q.get("tab") || "webhooks";
+}
 let pages = [null];
 function setList(values, keep) {
   if (!keep) Object.values(FIELDS).forEach((id) => $(id).value = "");
   for (const [k, v] of Object.entries(values)) $(FIELDS[k]).value = v;
-  showTab("webhooks"); loadList(true); loadGroups();
+  showTab("webhooks"); loadList(true); loadGroups(); saveState();
   $("list").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 function filterQuery() {
@@ -438,6 +473,17 @@ async function download(path, opts, name) {
   return { lines: (await blob.text()).split("\n").filter(Boolean).length, next: res.headers.get("x-next-cursor") };
 }
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
+async function downloadCsv(path, name, out) {
+  try { const r = await download(path, {}, `mensageiro-${name}-${stamp()}.csv`);
+    out(`${Math.max(0, r.lines - 1)} linha(s) em CSV` + (r.next ? " (há mais: refine o filtro ou use a API com cursor)." : ".")); }
+  catch (e) { out("erro: " + e.message); }
+}
+$("a-csv").onclick = () => { const q = filterQuery(); q.set("format", "csv"); q.set("limit", 5000); downloadCsv("/v1/webhooks?" + q, "webhooks", msg); };
+$("a-report").onclick = () => {
+  const q = new URLSearchParams({ since: Date.now() - 7 * 86400000, kinds: "expired,aborted,exported,ignored", format: "csv", limit: 10000 });
+  if ($("f-user").value.trim()) q.set("user_id", $("f-user").value.trim());
+  downloadCsv("/v1/reports/failures?" + q, "falhas-7d", msg);
+};
 $("a-export").onclick = async () => {
   try { const r = await download("/v1/export?" + filterQuery() + "&limit=5000", {}, `mensageiro-export-${stamp()}.ndjson`);
     msg(`${r.lines} requisição(ões) exportada(s)` + (r.next ? " (há mais: refine o filtro ou use a API com cursor)." : ".")); }
@@ -463,7 +509,7 @@ async function openDetail(key) {
   const reopen = (d.status === "expired" || d.status === "cancelled") && d.payload !== null;
   drawer.replaceChildren(
     h("div", { class: "row" }, h("h2", { style: "margin:0;flex:1" }, d.key), h("button", { onclick: () => drawer.classList.remove("open") }, "Fechar")),
-    h("div", { class: "row", style: "margin:12px 0" },
+    h("div", { class: "row write", style: "margin:12px 0" },
       d.status === "pending" ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST") }, "Tentar agora") : null,
       reopen ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST", "Reativar com o mesmo webhook-id e prazo novo?") }, "Reativar") : null,
       d.status === "delivered" && d.payload !== null ? h("button", { onclick: () => act(d.key, "/replay", "POST", "Reenviar a revisão entregue com nova identidade de mensagem?") }, "Reenviar (replay)") : null,
@@ -497,11 +543,8 @@ async function openDetail(key) {
 let ipages = [null];
 async function loadIgnored(reset) {
   if (reset) ipages = [null];
-  const q = new URLSearchParams({ limit: 25, include_total: true });
-  if ($("i-status").value) q.set("status", $("i-status").value);
-  if ($("i-reason").value) q.set("reason", $("i-reason").value);
-  if ($("i-user").value.trim()) q.set("user_id", $("i-user").value.trim());
-  if ($("i-key").value.trim()) q.set("key_prefix", $("i-key").value.trim());
+  const q = ignoredQuery(true);
+  q.set("limit", 25); q.set("include_total", true);
   const cur = ipages[ipages.length - 1]; if (cur) q.set("cursor", cur);
   const r = await api("/v1/ignored?" + q);
   const rows = r.items.map((x) => h("tr", {},
@@ -509,7 +552,7 @@ async function loadIgnored(reset) {
     h("td", {}, REASON[x.reason] || x.reason), h("td", { class: "err", title: x.detail || "" }, x.detail || ""),
     h("td", { class: "num" }, x.repeat_count),
     h("td", { class: x.status === "ignored" ? "warning" : "muted" }, { ignored: "aguardando", released: "liberado (rev " + x.release_revision + ")", dismissed: "descartado" }[x.status]),
-    h("td", { class: "actions-cell" }, x.status === "ignored" ? [
+    h("td", { class: "actions-cell write" }, x.status === "ignored" ? [
       h("button", { class: "primary", onclick: () => resolveIgnored(x, "release") }, "Liberar"), " ",
       h("button", { onclick: () => resolveIgnored(x, "dismiss") }, "Descartar")] : null)));
   $("ignored").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 8, class: "empty" }, "Nenhum pedido ignorado com esses filtros."))]));
@@ -518,6 +561,32 @@ async function loadIgnored(reset) {
   $("i-next").onclick = () => { ipages.push(r.next_cursor); loadIgnored(false); };
 }
 $("i-prev").onclick = () => { if (ipages.length > 1) { ipages.pop(); loadIgnored(false); } };
+function ignoredQuery(withStatus) {
+  const q = new URLSearchParams();
+  if (withStatus && $("i-status").value) q.set("status", $("i-status").value);
+  if ($("i-reason").value) q.set("reason", $("i-reason").value);
+  if ($("i-user").value.trim()) q.set("user_id", $("i-user").value.trim());
+  if ($("i-key").value.trim()) q.set("key_prefix", $("i-key").value.trim());
+  return q;
+}
+const imsg = (text) => { $("i-msg").textContent = text; };
+$("i-csv").onclick = () => { const q = ignoredQuery(true); q.set("format", "csv"); q.set("limit", 5000); downloadCsv("/v1/ignored?" + q, "ignorados", imsg); };
+async function resolveAll(action) {
+  const q = ignoredQuery(false);
+  if (![...q.keys()].length) { imsg("Filtre por user_id, motivo ou prefixo da chave antes de agir em lote."); return; }
+  try {
+    const dry = await post(`/v1/ignored/${action}?${q}&dry_run=true`);
+    if (!dry.matched) { imsg("Nenhum pedido aguardando revisão com esse filtro."); return; }
+    const what = action === "release" ? "LIBERAR (viram novas revisões e serão enviados, do mais antigo para o mais novo)" : "DESCARTAR (ignorar estava certo)";
+    const note = prompt(`${what} ${dry.matched} pedido(s) do filtro ${q.toString().replaceAll("&", ", ").replaceAll("=", ": ")}?\nNota para a auditoria (opcional):`, "");
+    if (note === null) return;
+    const r = await post(`/v1/ignored/${action}?${q}`, { note: note || null });
+    imsg(action === "release" ? `${r.released} liberado(s), ${r.changed} com nova revisão.` : `${r.dismissed} descartado(s).`);
+    loadIgnored(true); refresh();
+  } catch (e) { imsg("erro: " + e.message); }
+}
+$("i-release-all").onclick = () => resolveAll("release");
+$("i-dismiss-all").onclick = () => resolveAll("dismiss");
 async function resolveIgnored(x, action) {
   const text = action === "release"
     ? `Liberar o pedido ignorado de ${x.key}? Ele vira uma nova revisão e será enviado.\nNota (opcional):`
@@ -554,13 +623,14 @@ async function loadAudit(reset) {
   $("u-next").onclick = () => { upages.push(r.next_cursor); loadAudit(false); };
 }
 $("u-prev").onclick = () => { if (upages.length > 1) { upages.pop(); loadAudit(false); } };
+$("u-csv").onclick = () => downloadCsv("/v1/audit?format=csv&limit=5000", "auditoria", () => {});
 // ------------------------------------------------------------------ abas e ciclo
 function showTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   ["webhooks", "ignored", "audit"].forEach((t) => $("tab-" + t).hidden = t !== name);
   if (name === "ignored") loadIgnored(true).catch(() => {});
   if (name === "audit") loadAudit(true).catch(() => {});
-  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  currentTab = name; saveState();
 }
 document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => showTab(b.dataset.tab));
 async function refresh() {
@@ -568,9 +638,13 @@ async function refresh() {
 }
 async function start() {
   $("login").hidden = true; $("app").hidden = false;
+  const tab = loadState();
+  try {
+    const me = await api("/v1/whoami");
+    document.body.classList.toggle("readonly", !me.can_write); $("role").hidden = me.can_write;
+  } catch (e) { if (e.message === "401") return; }
   await refresh(); await loadList(true).catch(() => {});
-  const tab = location.hash.slice(1);
-  if (tab === "ignored" || tab === "audit") showTab(tab);
+  showTab(["ignored", "audit"].includes(tab) ? tab : "webhooks");
   if (timer) clearInterval(timer);
   timer = setInterval(() => { if ($("auto").checked) refresh(); }, 10000);
 }
@@ -578,12 +652,14 @@ $("enter").onclick = () => { token = $("token").value.trim(); store.setItem("men
 $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("enter").click(); });
 $("logout").onclick = () => { store.removeItem("mensageiro.token"); token = ""; showLogin(); };
 $("refresh").onclick = () => { refresh(); loadList(true); };
-$("f-apply").onclick = () => { loadList(true); loadGroups(); };
+$("f-apply").onclick = () => { loadList(true); loadGroups(); saveState(); };
 $("f-clear").onclick = () => setList({});
-$("i-apply").onclick = () => loadIgnored(true);
+$("i-apply").onclick = () => { loadIgnored(true); saveState(); };
 Object.values(FIELDS).forEach((id) => $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("f-apply").click(); }));
-["g-by", "g-sort", "g-problems"].forEach((id) => $(id).addEventListener("change", loadGroups));
-$("g-label").addEventListener("change", loadGroups);
+["g-by", "g-sort", "g-problems", "g-label"].forEach((id) => $(id).addEventListener("change", () => { loadGroups(); saveState(); }));
+["i-status", "i-reason"].forEach((id) => $(id).addEventListener("change", () => { loadIgnored(true); saveState(); }));
+["i-user", "i-key"].forEach((id) => $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("i-apply").click(); }));
+window.addEventListener("hashchange", () => { if (!$("app").hidden) { const t = loadState(); loadList(true); loadGroups(); showTab(t); } });
 if (token) start(); else showLogin();
 </script>
 </body>

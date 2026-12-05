@@ -10,7 +10,7 @@ from __future__ import annotations
 import builtins
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -318,6 +318,8 @@ class Repository:
         self.settings = settings
         self.box = box
         self.clock = clock
+        # Chamado a cada ação auditada (ação, itens afetados): alimenta as métricas.
+        self.on_audit: Callable[[str, int], None] | None = None
 
     # ------------------------------------------------------------------ PUT
     def put(self, req: PutRequest) -> PutResult:
@@ -1235,7 +1237,7 @@ class Repository:
         now: int,
     ) -> None:
         if actor is None:
-            return  # chamada interna (testes, CLI): só ações vindas da API são auditadas
+            return  # chamada interna (testes): API e CLI sempre informam quem fez
         conn.execute(
             insert(audit_log),
             {
@@ -1247,13 +1249,28 @@ class Repository:
                 "note": note,
             },
         )
+        if self.on_audit is not None:
+            self.on_audit(action, count)
+
+    def audit(
+        self, actor: str, action: str, target: str | None, count: int, note: str | None
+    ) -> None:
+        """Registra uma ação feita fora das rotas da API (ex.: CLI, com ``actor="cli"``)."""
+        with self.db.write() as conn:
+            self._audit(conn, actor, action, target, count, note, self.clock.now_ms())
 
     def list_audit(
-        self, limit: int = 50, cursor: int | None = None, action: str | None = None
+        self,
+        limit: int = 50,
+        cursor: int | None = None,
+        action: str | None = None,
+        actor: str | None = None,
     ) -> dict[str, Any]:
         conds: list[Any] = []
         if action:
             conds.append(audit_log.c.action == action)
+        if actor:
+            conds.append(audit_log.c.actor == actor)
         if cursor is not None:
             conds.append(audit_log.c.id < cursor)
         with self.db.read() as conn:
@@ -1546,6 +1563,35 @@ class Repository:
             raise Conflict(f"pedido já resolvido ({row['status']})", status=row["status"])
         return row
 
+    def _release_row(self, conn: Connection, row: Any, actor: str | None, now: int) -> PutResult:
+        req = PutRequest(
+            key=row["key"],
+            url=row["url"],
+            payload=json.loads(row["payload"]),
+            source_version=row["source_version"],
+            event=row["event"],
+            labels=json.loads(row["labels"]) if row["labels"] else None,
+            delivery=DeliveryOverrides.model_validate_json(row["policy"])
+            if row["policy"]
+            else None,
+            secret=self.box.decrypt(row["secret_enc"]) if row["secret_enc"] else None,
+            user_id=row["user_id"],
+            terminal=bool(row["terminal"]),
+            force=True,
+        )
+        result = self._put(conn, req)
+        conn.execute(
+            update(ignored)
+            .where(ignored.c.id == row["id"])
+            .values(
+                status="released",
+                resolved_at=now,
+                resolved_by=actor,
+                release_revision=result.revision,
+            )
+        )
+        return result
+
     def release_ignored(
         self, ignored_id: int, actor: str | None = None, note: str | None = None
     ) -> dict[str, Any]:
@@ -1557,32 +1603,7 @@ class Repository:
         with self.db.write() as conn:
             now = self.clock.now_ms()
             row = self._load_ignored(conn, ignored_id)
-            req = PutRequest(
-                key=row["key"],
-                url=row["url"],
-                payload=json.loads(row["payload"]),
-                source_version=row["source_version"],
-                event=row["event"],
-                labels=json.loads(row["labels"]) if row["labels"] else None,
-                delivery=DeliveryOverrides.model_validate_json(row["policy"])
-                if row["policy"]
-                else None,
-                secret=self.box.decrypt(row["secret_enc"]) if row["secret_enc"] else None,
-                user_id=row["user_id"],
-                terminal=bool(row["terminal"]),
-                force=True,
-            )
-            result = self._put(conn, req)
-            conn.execute(
-                update(ignored)
-                .where(ignored.c.id == ignored_id)
-                .values(
-                    status="released",
-                    resolved_at=now,
-                    resolved_by=actor,
-                    release_revision=result.revision,
-                )
-            )
+            result = self._release_row(conn, row, actor, now)
             self._audit(conn, actor, "release_ignored", f"{ignored_id}:{row['key']}", 1, note, now)
         return {
             "id": ignored_id,
@@ -1592,6 +1613,66 @@ class Repository:
             "changed": result.changed,
             "message_id": result.message_id,
         }
+
+    def resolve_ignored_bulk(
+        self,
+        action: str,
+        conds: builtins.list[Any],
+        limit: int,
+        scope: str,
+        actor: str | None = None,
+        note: str | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Libera (``release``) ou descarta (``dismiss``) os ignorados que aguardam revisão e
+        casam com o filtro. Libera do mais antigo para o mais novo, para que o pedido mais
+        recente de uma chave seja o último aplicado. Uma transação; auditado como uma ação."""
+        if action not in ("release", "dismiss"):
+            raise ValueError("action deve ser release ou dismiss")
+        where = [*conds, ignored.c.status == "ignored"]
+        if dry_run:
+            with self.db.read() as conn:
+                n = conn.execute(
+                    select(func.count()).select_from(
+                        select(ignored.c.id).where(*where).limit(limit).subquery()
+                    )
+                ).scalar_one()
+            return {"dry_run": True, "matched": int(n)}
+        with self.db.write() as conn:
+            now = self.clock.now_ms()
+            rows = (
+                conn.execute(
+                    select(ignored)
+                    .where(*where)
+                    .order_by(ignored.c.id.asc())
+                    .limit(limit)
+                    .with_for_update()
+                )
+                .mappings()
+                .all()
+            )
+            changed = 0
+            if action == "release":
+                for row in rows:
+                    if self._release_row(conn, row, actor, now).changed:
+                        changed += 1
+            elif rows:
+                ids = [r["id"] for r in rows]
+                for chunk in range(0, len(ids), 500):
+                    conn.execute(
+                        update(ignored)
+                        .where(ignored.c.id.in_(ids[chunk : chunk + 500]))
+                        .values(status="dismissed", resolved_at=now, resolved_by=actor)
+                    )
+            if rows:
+                self._audit(conn, actor, f"bulk_{action}_ignored", scope, len(rows), note, now)
+        out: dict[str, Any] = {
+            "dry_run": False,
+            "released" if action == "release" else "dismissed": len(rows),
+        }
+        if action == "release":
+            out["changed"] = changed
+        return out
 
     def dismiss_ignored(
         self, ignored_id: int, actor: str | None = None, note: str | None = None
