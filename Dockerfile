@@ -19,7 +19,14 @@ LABEL org.opencontainers.image.title="mensageiro" \
       org.opencontainers.image.description="Fila persistente de webhooks com sobrescrita por chave" \
       org.opencontainers.image.source="https://github.com/nailtongomes/mensageiro" \
       org.opencontainers.image.version="${VERSION}"
-RUN useradd --uid 10001 --create-home app && mkdir -p /data && chown app:app /data
+# Correções de segurança do Debian já publicadas, e sem pip/ensurepip no runtime: a aplicação
+# roda do venv, e o pip do sistema (com urllib3/msgpack embutidos) só aumentaria a superfície.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip uninstall -y pip setuptools wheel 2>/dev/null; \
+    rm -rf /usr/local/lib/python3*/ensurepip /usr/local/bin/pip* \
+    && useradd --uid 10001 --create-home app && mkdir -p /data && chown app:app /data
 COPY --from=build /app/.venv /app/.venv
 ENV PATH=/app/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
