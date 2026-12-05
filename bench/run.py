@@ -20,7 +20,6 @@ import os
 import platform
 import signal
 import sqlite3
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -123,77 +122,90 @@ def summary(values: list[float], scale: float = 1.0) -> dict[str, float | None]:
 
 
 class Sampler:
-    """Amostra CPU (% de um núcleo) e RSS de processos durante o cenário."""
+    """CPU e RSS dos processos durante o cenário.
+
+    CPU = tempo de CPU acumulado (user + system, do kernel) de cada processo e seus filhos,
+    dividido pelo tempo de parede em que foi observado: robusto, ao contrário de amostrar
+    percentuais curtos. 100% = um núcleo inteiro.
+    """
 
     def __init__(self, interval: float = 0.5) -> None:
         self.interval = interval
         self.pids: dict[str, list[int]] = {}
-        self.cpu: dict[str, list[float]] = {}
+        self.no_children: set[str] = set()
         self.rss: dict[str, list[float]] = {}
+        # pid -> (nome, cpu inicial, instante inicial, cpu final, instante final)
+        self._cpu: dict[int, list[Any]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
-    def watch(self, name: str, pids: list[int]) -> None:
+    def watch(self, name: str, pids: list[int], children: bool = True) -> None:
         self.pids[name] = pids
+        if not children:
+            self.no_children.add(name)
 
     def start(self) -> None:
-        self.cpu = {}
         self.rss = {}
+        self._cpu = {}
         self._stop.clear()
-        procs: dict[int, psutil.Process] = {}
+
+        def cpu_seconds(proc: psutil.Process) -> float:
+            t = proc.cpu_times()
+            return float(t.user + t.system)
+
+        def sample() -> None:
+            now = time.monotonic()
+            for name, pids in list(self.pids.items()):
+                rss = 0.0
+                seen: set[int] = set()
+                for pid in pids:
+                    try:
+                        root = psutil.Process(pid)
+                        group = [root]
+                        if name not in self.no_children:
+                            group += root.children(recursive=True)
+                    except psutil.Error:
+                        continue
+                    for proc in group:
+                        if proc.pid in seen:
+                            continue
+                        seen.add(proc.pid)
+                        with contextlib.suppress(psutil.Error):
+                            used = cpu_seconds(proc)
+                            rss += proc.memory_info().rss
+                            entry = self._cpu.get(proc.pid)
+                            if entry is None:
+                                self._cpu[proc.pid] = [name, used, now, used, now]
+                            else:
+                                entry[3], entry[4] = used, now
+                if seen:
+                    self.rss.setdefault(name, []).append(rss / 1024**2)
 
         def loop() -> None:
+            sample()
             while not self._stop.wait(self.interval):
-                for name, pids in list(self.pids.items()):
-                    cpu = rss = 0.0
-                    sampled = False
-                    seen: set[int] = set()  # um processo pode estar na lista e ser filho de outro
-                    for pid in pids:
-                        if pid not in procs:
-                            with contextlib.suppress(psutil.Error):
-                                procs[pid] = psutil.Process(pid)
-                                procs[pid].cpu_percent(None)
-                            continue
-                        try:
-                            p = procs[pid]
-                            group = [p, *p.children(recursive=True)]
-                            for proc in group:
-                                if proc.pid in seen:
-                                    continue
-                                seen.add(proc.pid)
-                                with contextlib.suppress(psutil.Error):
-                                    if proc.pid not in procs:
-                                        procs[proc.pid] = proc
-                                        proc.cpu_percent(None)
-                                        continue
-                                    cpu += procs[proc.pid].cpu_percent(None)
-                                    rss += proc.memory_info().rss
-                            sampled = True
-                        except psutil.Error:
-                            procs.pop(pid, None)
-                    if sampled:
-                        # Amostras curtas têm ruído de contabilidade do kernel: limita ao
-                        # máximo físico. A média é o número confiável; o pico é indicativo.
-                        cpu = min(cpu, 100.0 * (psutil.cpu_count() or 1))
-                        self.cpu.setdefault(name, []).append(cpu)
-                        self.rss.setdefault(name, []).append(rss / 1024**2)
+                sample()
+            sample()
 
         self._thread = threading.Thread(target=loop, daemon=True)
         self._thread.start()
+        self._t0 = time.monotonic()
 
     def stop(self) -> dict[str, Any]:
         self._stop.set()
         if self._thread:
             self._thread.join()
+        wall = max(time.monotonic() - self._t0, 1e-6)
+        cpu: dict[str, float] = {}
+        for name, first, _t1, last, _t2 in self._cpu.values():
+            cpu[name] = cpu.get(name, 0.0) + (last - first)
+        names = set(self.rss) | set(cpu)
         return {
             name: {
-                "cpu_avg_pct": round(statistics.fmean(self.cpu[name]), 1)
-                if self.cpu[name]
-                else None,
-                "cpu_max_pct": round(max(self.cpu[name]), 1) if self.cpu[name] else None,
-                "rss_max_mib": round(max(self.rss[name]), 1) if self.rss[name] else None,
+                "cpu_avg_pct": round(cpu.get(name, 0.0) / wall * 100, 1),
+                "rss_max_mib": round(max(self.rss[name]), 1) if self.rss.get(name) else None,
             }
-            for name in self.cpu
+            for name in names
         }
 
 
@@ -220,7 +232,7 @@ class Bench:
         self.service: subprocess.Popen[bytes] | None = None
         self.receiver: subprocess.Popen[bytes] | None = None
         self.sampler = Sampler()
-        self.sampler.watch("load_generator", [os.getpid()])
+        self.sampler.watch("load_generator", [os.getpid()], children=False)
 
     # -------------------------------------------------------------- processos
     @property
@@ -281,14 +293,30 @@ class Bench:
         return full_env
 
     def _spawn(self, mode: str, env: dict[str, str]) -> subprocess.Popen[bytes]:
+        # Sessão própria: parar ou matar o grupo inteiro inclui os processos filhos da API
+        # multiprocesso (senão eles sobrevivem segurando a porta e o cenário mede o processo
+        # errado).
         proc = subprocess.Popen(
-            [sys.executable, "-m", "mensageiro", mode], env=env, cwd=self.workdir
+            [sys.executable, "-m", "mensageiro", mode],
+            env=env,
+            cwd=self.workdir,
+            start_new_session=True,
         )
         self.procs.append(proc)
         return proc
 
+    @staticmethod
+    def _port_in_use(port: int) -> bool:
+        import socket
+
+        with socket.socket() as sock:
+            sock.settimeout(0.2)
+            return sock.connect_ex(("127.0.0.1", port)) == 0
+
     def start_service(self, mode: str = "serve", **env: Any) -> None:
         """mode: serve | api. Na topologia split, "serve" vira API multiprocesso + workers."""
+        if self._port_in_use(API_PORT):
+            raise RuntimeError(f"porta {API_PORT} ocupada por outro processo: abortando")
         self.procs = []
         if mode == "serve" and self.topology == "split":
             api_env = self._env(api_workers=self.api_workers, **env)
@@ -303,14 +331,23 @@ class Bench:
         self.sampler.watch("service", [p.pid for p in self.procs])
 
     def stop_service(self, kill: bool = False) -> None:
+        sig = signal.SIGKILL if kill else signal.SIGTERM
         for proc in self.procs:
-            proc.send_signal(signal.SIGKILL if kill else signal.SIGTERM)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, sig)
         for proc in self.procs:
             try:
                 proc.wait(timeout=60)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait()
+            # Garante que nenhum filho do grupo sobreviveu.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        deadline = time.time() + 15
+        while self._port_in_use(API_PORT) and time.time() < deadline:
+            time.sleep(0.1)
         self.procs = []
         self.service = None
 

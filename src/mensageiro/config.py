@@ -28,7 +28,8 @@ class Settings(BaseSettings):
     db_pool_size: int = 10
     sqlite_busy_timeout_ms: int = 5_000
     db_connect_timeout_seconds: float = 5.0
-    db_pool_timeout_seconds: float = 5.0
+    # Curto: com o banco travado, esperar conexão do pool não pode segurar o PUT (vai ao spool).
+    db_pool_timeout_seconds: float = 1.0
     # Espera máxima de um PUT pelo banco principal antes de ir para o spool local.
     ingest_db_timeout_ms: int = 5_000
     # Spool local: aceita PUTs com o banco principal travado ou fora do ar.

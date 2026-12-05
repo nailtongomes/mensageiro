@@ -110,7 +110,7 @@ de ser reenviado.
 | `SPOOL_ENABLED` | `true` | Liga o spool local |
 | `SPOOL_DIR` | `<DATA_DIR>/spool` | Diretório dos arquivos |
 | `INGEST_DB_TIMEOUT_MS` | `5000` | Espera máxima de um PUT por locks do banco antes de ir para o spool |
-| `DB_CONNECT_TIMEOUT_SECONDS`, `DB_POOL_TIMEOUT_SECONDS` | `5` | Timeouts de conexão (PostgreSQL) e do pool |
+| `DB_CONNECT_TIMEOUT_SECONDS` / `DB_POOL_TIMEOUT_SECONDS` | `5` / `1` | Timeouts de conexão (PostgreSQL) e de espera por conexão do pool |
 | `SPOOL_MAX_BYTES` | 1 GiB | Tamanho máximo do spool por processo |
 | `SPOOL_REJECTED_RETENTION_SECONDS` | 7 dias | Retenção das entradas rejeitadas |
 | `ALERT_SPOOL_AGE_SECONDS` | `60` | Idade que dispara `spool_backlog` (crítico com 10×) |
