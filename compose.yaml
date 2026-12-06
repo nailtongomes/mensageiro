@@ -1,6 +1,6 @@
 # Exemplo para rodar localmente em um comando:
 #
-#   docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.4.0 demo   # só a demo, sem compose
+#   docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.5.0 demo   # só a demo, sem compose
 #   docker compose up -d                      # mensageiro + receptor de demonstração
 #   docker compose --profile demo run --rm seed   # (opcional) popula com dados de exemplo
 #   abra http://localhost:8080/dashboard  (token: o valor de MENSAGEIRO_TOKEN abaixo)
@@ -18,7 +18,7 @@ x-logging: &logging
 services:
   mensageiro:
     logging: *logging
-    image: ghcr.io/nailtongomes/mensageiro:1.4.0
+    image: ghcr.io/nailtongomes/mensageiro:1.5.0
     build: .                       # `docker compose up --build` usa o código local
     command: ["serve"]
     restart: unless-stopped

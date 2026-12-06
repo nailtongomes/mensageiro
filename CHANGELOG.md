@@ -11,6 +11,28 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.5.0] - 2026-12-06
+
+Isolamento por destino (D-72, issue #24). Sem migration e sem mudança de contrato.
+
+### Adicionado
+
+- **Destino que falha perde prioridade até normalizar** (D-72): falha do servidor (sem
+  resposta, `5xx`, `429`) deixa o destino degradado, com um envio por vez e um recuo que dobra a
+  cada falha seguida (5 s até 5 min; `Retry-After` alonga até o teto). As pendentes dele vão para
+  o fim do recuo, sem gastar tentativa, e as dos outros destinos passam na frente. Os degradados
+  juntos usam no máximo 25% das vagas. A primeira resposta normal devolve o destino ao normal.
+  Destino novo recebe um envio por vez até a primeira resposta. Com 50 destinos que travam, as
+  entregas saudáveis em 60 s foram de 0 para 1.198 de 1.200.
+- `HOST_DEGRADE_AFTER` (`1`; `0` desliga), `HOST_BACKOFF_SECONDS` (`5`),
+  `HOST_BACKOFF_MAX_SECONDS` (`300`) e `DEGRADED_HOSTS_SHARE` (`0.25`).
+- Métrica `mensageiro_degraded_hosts`.
+
+### Corrigido
+
+- O processo filho do supervisor (D-71) continuava atendendo depois de um `kill -9` no
+  supervisor, dono da porta e do SQLite. Agora ele percebe em ~1 s e para de forma ordenada.
+
 ## [1.4.0] - 2026-12-06
 
 Eficiência e memória (D-71). Sem migration e sem mudança de contrato.
@@ -252,7 +274,8 @@ Primeira versão para produção (caso FlaskHub). Reúne os PRs #7 a #14 e a iss
 - Imagem base `python:3.13.18-slim-trixie` e `uv 0.11.33` fixados; compose de exemplo e de
   deploy usam `ghcr.io/nailtongomes/mensageiro:1.0.0` em vez de `latest`.
 
-[Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.4.0...HEAD
+[Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/nailtongomes/mensageiro/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/nailtongomes/mensageiro/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/nailtongomes/mensageiro/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.2.1

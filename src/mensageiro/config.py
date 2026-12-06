@@ -137,6 +137,13 @@ class Settings(BaseSettings):
     # --- Worker ----------------------------------------------------------
     concurrency: int = 32
     per_host_concurrency: int = 8
+    # Destino degradado (D-72): depois de N falhas seguidas do servidor (sem resposta, 5xx,
+    # 429), um envio por vez, com recuo crescente entre eles; os degradados juntos usam no
+    # máximo esta fração das vagas. 0 desliga.
+    host_degrade_after: int = Field(default=1, ge=0)
+    host_backoff_seconds: float = Field(default=5.0, gt=0)
+    host_backoff_max_seconds: float = Field(default=300.0, gt=0)
+    degraded_hosts_share: float = Field(default=0.25, gt=0, le=1)
     poll_interval: float = 1.0
     claim_batch: int = 32
     lease_margin_seconds: float = 30.0

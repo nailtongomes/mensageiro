@@ -133,8 +133,10 @@ def test_client_defined_success_codes(services, repo):
 
 
 def test_network_errors_and_timeouts_keep_pending(services, repo):
+    # Destinos diferentes: no mesmo, a primeira falha degradaria o destino e a segunda chave
+    # esperaria o recuo dele (D-72).
     put(repo, key="a")
-    put(repo, key="b")
+    put(repo, key="b", url="https://other.example/cb")
     rx = Receiver([httpx.ConnectError("recusado"), httpx.ReadTimeout("lento")])
     run_worker(
         services,
@@ -396,6 +398,9 @@ def test_surplus_claims_wait_for_host_slot(services, repo, lease_margin, expect_
         transport=httpx.MockTransport(handler),
         run_maintenance=False,
     )
+    # Destino que já respondeu: um destino novo recebe um envio por vez e o excedente volta ao
+    # banco (D-72, testado em test_destinos_150); aqui vale a fila local de um destino conhecido.
+    worker.hosts.trust("one.example", services.repo.clock.now_ms())
 
     async def main():
         task = asyncio.create_task(worker.run())

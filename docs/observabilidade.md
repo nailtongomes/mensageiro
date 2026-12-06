@@ -191,6 +191,7 @@ do `/metrics`, o gauge de alertas pode ter até ~10 s.
 | `mensageiro_http_body_timeouts_total` (corpo que não chegou a tempo, `408`) | counter |
 | `mensageiro_process_rss_bytes` (memória do processo que respondeu, lida na coleta) | gauge |
 | `mensageiro_recycles_total{reason}` (`requests`, `deliveries`, `rss`; [D-71](decisoes.md)) | counter |
+| `mensageiro_degraded_hosts` (destinos degradados agora no worker deste processo: um envio por vez, com recuo; [D-72](decisoes.md)) | gauge |
 
 Exemplo de regra: avisar quando há ignorados esperando revisão há mais de um dia
 (`max_over_time(sum(mensageiro_ignored_awaiting_review)[1d:]) > 0 and

@@ -121,6 +121,12 @@ class Metrics:
             "Requisições cortadas com 408 por não enviarem o corpo no prazo",
             registry=self.registry,
         )
+        # Destinos degradados no worker deste processo (D-72).
+        self.degraded_hosts = Gauge(
+            "mensageiro_degraded_hosts",
+            "Destinos degradados agora no worker deste processo: um envio por vez, com recuo",
+            registry=self.registry,
+        )
         # Reciclagem do processo (D-71). Zeram com o processo: o log registra cada uma.
         self.recycles = Counter(
             "mensageiro_recycles_total",

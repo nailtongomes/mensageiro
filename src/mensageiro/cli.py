@@ -142,6 +142,7 @@ def _serve_http(
         )
         server.recycler.start_rss_watch()
         server.app_state = target.state
+        server.parent_pid = os.getppid()
     recycle.freeze_heap(settings)  # app e serviços montados: o que vem daqui é por requisição
     if sock is None:
         server.run()
@@ -183,6 +184,7 @@ def _server_class() -> type:
             self.app_state: Any = None
             self.recycle_requested = False
             self._drain_started: float | None = None
+            self.parent_pid: int | None = None
 
         def handle_exit(self, sig: int, frame: Any) -> None:
             super().handle_exit(sig, frame)
@@ -200,6 +202,21 @@ def _server_class() -> type:
         async def on_tick(self, counter: int) -> bool:
             if await super().on_tick(counter):
                 return True
+            if (
+                self.parent_pid is not None
+                and counter % 10 == 0
+                and os.getppid() != self.parent_pid
+                and not self.should_exit
+            ):
+                # O supervisor morreu (kill -9): sem ele, ninguém repassa o SIGTERM nem segura
+                # a porta, e uma nova instância acharia a porta ocupada ou abriria o mesmo
+                # SQLite junto com este processo. Para de forma ordenada (D-71).
+                logging.getLogger(__name__).warning(
+                    "supervisor [%d] terminou; encerrando o processo filho", self.parent_pid
+                )
+                self.parent_pid = None
+                self.handle_exit(signal.SIGTERM, None)
+                return self.should_exit
             limit, total = self.max_requests, self.server_state.total_requests
             if limit is not None and total >= limit and self.recycler is not None:
                 self.recycler.request("requests", f"reciclando o processo após {total} requisições")
