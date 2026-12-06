@@ -18,6 +18,7 @@ import httpx
 from . import __version__
 from .guard import GuardedTransport
 from .headers import delivery_headers
+from .hosthealth import HostHealth, parse_retry_after
 from .maintenance import Maintenance
 from .metrics import Metrics
 from .recycle import Recycler
@@ -92,6 +93,16 @@ class Worker:
         # de voltar ao banco e serem reservadas de novo no ciclo seguinte.
         self._parked: dict[str, deque[Claim]] = {}
         self._parked_count = 0
+        s = self.settings
+        # D-72: destinos com falha seguida do servidor recebem um envio por vez, com recuo.
+        self.hosts = HostHealth(
+            s.host_degrade_after,
+            s.host_backoff_seconds,
+            s.host_backoff_max_seconds,
+            s.degraded_hosts_share,
+            s.concurrency,
+            s.per_host_concurrency,
+        )
         self._stop = asyncio.Event()
         # Resultados aguardando gravação: a escritora grava tudo o que acumulou numa transação.
         self._results: list[tuple[Claim, AttemptResult, asyncio.Future[str]]] = []
@@ -110,6 +121,11 @@ class Worker:
     def notify(self) -> None:
         """Acorda o loop (chamado pela API no modo ``serve`` após um PUT)."""
         self.wake.set()
+
+    def retry_hosts(self, host: str | None = None) -> None:
+        """Retry manual (D-72): esquece a falha de ``host`` (ou de todos) para testar já."""
+        self.hosts.reset(host)
+        self.metrics.degraded_hosts.set(self.hosts.degraded_total)
 
     def stop(self) -> None:
         self._stop.set()
@@ -210,12 +226,18 @@ class Worker:
             # aceso e o loop não dorme (antes, o clear depois da reserva podia apagá-lo).
             self.wake.clear()
             if free > 0:
-                # Destino com envios e fila local cheios não entra na reserva.
+                now = self.repo.clock.now_ms()
+                if self.hosts.forget_idle(now):
+                    self.metrics.degraded_hosts.set(self.hosts.degraded_total)
+                # Destino com envios e fila local cheios não entra na reserva, nem o degradado
+                # que ainda não tem vez (D-72): as entregas dele esperam no banco, sem gastar
+                # tentativa, e as dos outros destinos passam.
                 saturated = {
                     h
                     for h, c in self._host_counts.items()
                     if c + len(self._parked.get(h, ())) >= 2 * s.per_host_concurrency
                 }
+                saturated |= self.hosts.exclusions(now, self._host_counts)
                 if idle and not await self._has_due(saturated):
                     # Nada vencido: sem a transação de escrita da reserva. Um PUT acorda o
                     # laço (wake) e a próxima volta já vê a linha nova.
@@ -240,8 +262,12 @@ class Worker:
                 overflow: list[Claim] = []
                 for claim in claims:
                     host = claim.url_host
-                    if self._host_counts[host] < s.per_host_concurrency:
+                    if s.test_destinations and is_test_url(claim.url):
+                        self.hosts.trust(host, now)  # sem rede (D-45): fora da conta
+                    if self.hosts.room(host, now, self._host_counts):
                         self._start(client, claim)
+                    elif self.hosts.restricted(host):
+                        overflow.append(claim)  # volta ao banco: destino novo ou com recuo
                     elif len(self._parked.get(host, ())) < s.per_host_concurrency:
                         self._parked.setdefault(host, deque()).append(claim)
                         self._parked_count += 1
@@ -267,12 +293,11 @@ class Worker:
         """Inicia reservas estacionadas cujo destino ganhou vaga; devolve as de reserva curta."""
         if not self._parked_count:
             return
-        s = self.settings
         now = self.repo.clock.now_ms()
         stale: list[Claim] = []
         for host in list(self._parked):
             queue = self._parked[host]
-            while queue and self._host_counts[host] < s.per_host_concurrency:
+            while queue and self.hosts.room(host, now, self._host_counts):
                 claim = queue.popleft()
                 self._parked_count -= 1
                 # Só envia se a reserva ainda cobre um envio inteiro; senão, devolve.
@@ -280,6 +305,11 @@ class Worker:
                     self._start(client, claim)
                 else:
                     stale.append(claim)
+            if queue and self.hosts.restricted(host):
+                # Destino que passou a falhar (D-72): a fila local volta ao banco.
+                stale.extend(queue)
+                self._parked_count -= len(queue)
+                queue.clear()
             if not queue:
                 del self._parked[host]
         if stale:
@@ -318,6 +348,10 @@ class Worker:
             result = await self.send(client, claim)
         finally:
             self._send_done(claim.url_host)
+        if not (self.settings.test_destinations and is_test_url(claim.url)):
+            # Antes de enfileirar o resultado: a chave ainda está reservada e o reagendamento do
+            # destino (D-72) não a alcança; ela segue a própria agenda. Só falha faz espera aqui.
+            await self._observe_host(claim, result)
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self._results.append((claim, result, future))
         self._results_ready.set()
@@ -349,6 +383,21 @@ class Worker:
                 outcome,
                 result.error or result.status_code,
             )
+
+    async def _observe_host(self, claim: Claim, result: AttemptResult) -> None:
+        """Atualiza a saúde do destino (D-72). Degradado: as pendentes dele vão para o fim do
+        recuo no banco, para não ficarem na frente das outras (nem depois de reiniciar)."""
+        now = self.repo.clock.now_ms()
+        until = self.hosts.observe(
+            claim.url_host, result.status_code, result.success, now, result.retry_after
+        )
+        self.metrics.degraded_hosts.set(self.hosts.degraded_total)
+        if until is None:
+            return
+        try:
+            await self._db(self.repo.defer_host, claim.url_host, until)
+        except Exception as exc:  # só adianta: sem ele, a reserva pula o destino em memória
+            log.warning("falha ao reagendar as entregas de %s: %s", claim.url_host, exc)
 
     async def _result_writer(self, max_batch: int = 256) -> None:
         """Grava resultados em lote: uma transação para tudo o que chegou desde a última."""
@@ -424,6 +473,7 @@ class Worker:
         error: str | None = None
         excerpt: str | None = None
         response_location: str | None = None
+        retry_after: str | None = None
         timeout = claim.policy.timeout_seconds
         try:
             async with asyncio.timeout(timeout):
@@ -432,6 +482,8 @@ class Worker:
                 ) as response:
                     status_code = response.status_code
                     response_location = response.headers.get("location")
+                    if status_code in (429, 503):
+                        retry_after = response.headers.get("retry-after")
                     excerpt = await self._read_excerpt(response)
         except TimeoutError:
             error = f"timeout após {timeout:g}s"
@@ -459,6 +511,7 @@ class Worker:
             success=success,
             error=_text(error),
             response_excerpt=_text(excerpt),
+            retry_after=parse_retry_after(retry_after, time.time()) if retry_after else None,
         )
 
     async def _read_excerpt(self, response: httpx.Response) -> str | None:

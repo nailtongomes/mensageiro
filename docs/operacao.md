@@ -159,6 +159,9 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `TIMEOUT_SECONDS` | `10` | Timeout total de cada envio |
 | `CONCURRENCY` | `32` | Envios HTTP simultâneos por worker (a gravação do resultado não ocupa vaga, D-42) |
 | `PER_HOST_CONCURRENCY` | `8` | Envios simultâneos por destino: um destino lento não bloqueia os outros |
+| `HOST_DEGRADE_AFTER` | `1` | Falhas seguidas do servidor (sem resposta, `5xx`, `429`) para o destino ficar degradado: um envio por vez, com recuo, e as pendentes dele vão para o fim do recuo ([D-72](decisoes.md)); `0` desliga |
+| `HOST_BACKOFF_SECONDS` / `HOST_BACKOFF_MAX_SECONDS` | `5` / `300` | Recuo do destino degradado: dobra a cada falha seguida até o teto; `Retry-After` alonga até o teto |
+| `DEGRADED_HOSTS_SHARE` | `0.25` | Fração de `CONCURRENCY` que os destinos degradados podem ocupar juntos |
 | `MAX_PAYLOAD_BYTES` / `MAX_BODY_BYTES` | 1 MiB / 2 MiB | Limites de entrada |
 | `ALLOWED_HOSTS` | vazio (qualquer) | Restringe destinos (`api.x.com,.parceiro.com`) |
 | `BLOCK_PRIVATE_DESTINATIONS` | `true` | Recusa destino em rede interna (IP não público, `localhost`, nome sem domínio) no `PUT` e confere o IP resolvido no envio ([D-57](decisoes.md)) |
@@ -376,7 +379,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.4.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.5.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -430,7 +433,10 @@ Além dos tokens, da chave e do `PUBLIC_URL` (checklist abaixo):
 | `AUTH_BAN_ALLOWLIST` | padrão + o IP fixo do FlaskHub, se ele publica pela internet | Uma rotação de token malfeita deixa a origem em observação, nunca banida |
 
 `MAX_ATTEMPTS`, `LEASE_MARGIN_SECONDS` e `PER_HOST_CONCURRENCY` ficam no padrão: para poucos
-webhooks por minuto sobram (o `410` já encerra na hora, [D-59](decisoes.md)).
+webhooks por minuto sobram (o `410` já encerra na hora, [D-59](decisoes.md)). Desde a 1.5.0, um
+destino que trava ou cai recebe um envio por vez, com recuo crescente, e não segura as vagas dos
+outros ([D-72](decisoes.md)): `CONCURRENCY` também pode ficar no padrão. No log, `destino
+<host> degradado` e `destino <host> normalizado` marcam o início e o fim de cada episódio.
 
 ## Backup
 

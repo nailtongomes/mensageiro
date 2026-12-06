@@ -748,9 +748,11 @@ class Bench:
         n = self.profile.outage_keys
         await self.load(n, lambda i: (f"out:{i}", {"url": FAST, "payload": {"i": i}}))
         t0 = time.time()
+        # Desde a D-72, o destino fora recebe um envio por vez: a primeira falha o degrada e as
+        # outras chaves esperam o recuo dele, sem gastar tentativa.
         while time.time() - t0 < 120:
             s = self.api("GET", "/v1/stats/summary")
-            if s["pending"]["retrying"] >= n:
+            if s["pending"]["retrying"] >= 1:
                 break
             await asyncio.sleep(0.25)
         first_fail_seconds = time.time() - t0
@@ -760,7 +762,7 @@ class Bench:
         drain = self.wait_drained(600)
         return {
             "keys": n,
-            "all_failed_once_seconds": round(first_fail_seconds, 2),
+            "first_failure_seconds": round(first_fail_seconds, 2),
             "bulk_retry_updated": bulk["updated"],
             "drain_after_recovery_seconds": round(time.time() - t_up, 2) if drain else None,
             "deliveries_per_second_after_recovery": round(n / (time.time() - t_up), 1)

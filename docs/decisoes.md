@@ -800,3 +800,67 @@ Também nesta versão, sem mudar contrato:
   melhorou (~400 para ~290 ms); o resto ficou no ruído. O `cache_size` é por conexão (até 10 no
   pool): 8 MiB custariam até ~60 MiB, contra o teto de 200 MiB. O `mmap_size` de 64 MiB somou
   ~60 MiB de RSS sem ganho.
+
+## Isolamento por destino (versão 1.5.0, issue #24)
+
+**D-72. Destino que falha perde prioridade até voltar ao normal.** O worker guarda, em memória,
+a saúde de cada destino (host da URL). Falha do servidor (sem resposta: timeout, conexão, DNS,
+TLS, destino bloqueado; ou `5xx` e `429`) deixa o destino **degradado**: um envio por vez, um
+recuo antes do seguinte que dobra a cada falha seguida (`HOST_BACKOFF_SECONDS`, 5 s, até
+`HOST_BACKOFF_MAX_SECONDS`, 5 min), e os degradados juntos ocupam no máximo
+`DEGRADED_HOSTS_SHARE` (25%) das vagas de envio. As pendentes do destino degradado são
+reagendadas no banco para o fim do recuo, sem gastar tentativa; as dos outros destinos, pedidos
+novos incluídos, passam na frente. A primeira resposta normal devolve o destino ao normal na hora
+e a fila acumulada dele volta a sair.
+
+- Motivo (B1 da issue #24): a reserva é por ordem de vencimento, e cada envio a um destino que
+  aceita a conexão e nunca responde segura uma vaga até o timeout. Com 4 destinos assim,
+  `PER_HOST_CONCURRENCY` (8) × 4 = 32 ocupava toda a concorrência padrão; com 50, só 6 de 1.200
+  entregas saudáveis saíam em 60 s. Medido em processo, com os padrões de produção (20 PUT/s para
+  10 destinos que respondem em 50 ms e, antes, 500 PUTs para 50 destinos que travam): 0 de 1.200
+  entregas saudáveis em 60 s sem a D-72 (`HOST_DEGRADE_AFTER=0`), 1.198 de 1.200 com ela (p50
+  0,08 s; o p95 de 7 s vem só da primeira leva, antes de se saber quais destinos travam), com 90
+  envios aos destinos ruins em vez de 224. Em 5 min: 5.999 de 6.000, p50 0,08 s e p95 0,11 s
+  (o relatório da issue, na 1.4.0, mediu 4.215 de 6.000 e p50 de 92 s), com 260 envios aos 50
+  destinos ruins no período.
+- Destino sem resposta neste processo recebe **um envio por vez até a primeira**: sem isso, cada
+  destino que trava ocupava 8 vagas na primeira leva, e descobrir 50 deles levava minutos. Um
+  destino saudável perde só a primeira resposta (dezenas de milissegundos).
+- `4xx` (exceto `429`) e `3xx` não degradam: dizem respeito a uma URL ou a um payload. Um `404`
+  numa rota do n8n de um cliente não pode segurar as outras rotas do mesmo servidor.
+- `Retry-After` de `429` ou `503` alonga o recuo do destino até o teto. A agenda de cada chave
+  continua a da política (D-07); o destino só é testado de novo depois do recuo.
+- Por que no destino e não só na chave: a agenda de retentativa é por chave, e 500 chaves de um
+  destino fora vencem juntas. O recuo do destino junta essas tentativas numa por vez.
+- O estado é por processo do worker e zera ao reiniciar ou reciclar (D-71). O reagendamento fica
+  no banco: depois de reiniciar, as pendentes de um destino ruim não voltam todas de uma vez, e
+  a reserva não precisa varrê-las. O destino é testado de novo e, se ainda falha, volta a recuar.
+- Retry manual (`/retry`, `/replay`, `/v1/bulk/retry`) no `serve` testa o destino de novo na
+  hora, sem esperar o recuo: o operador costuma pedir depois de o cliente corrigir o endpoint.
+  Com `api` e `worker` separados, a API não alcança a memória do worker, e o destino é testado
+  no fim do recuo (no máximo `HOST_BACKOFF_MAX_SECONDS`).
+- Destinos `test://` (D-45) ficam fora. `HOST_DEGRADE_AFTER` (1) é o número de falhas seguidas
+  para degradar; `0` desliga e volta ao comportamento da 1.4.0.
+- Fica valendo a sinalização que já existia (`destination_failing`, `client_failing`, relatório
+  por cliente); a métrica `mensageiro_degraded_hosts` e o log (`destino ... degradado` e
+  `normalizado`) mostram o estado do worker.
+
+Também desta versão:
+
+- **Filho sai quando o supervisor morre** (issue #24, R1). Com `kill -9` no supervisor (D-71), o
+  filho continuava atendendo, dono da porta e do SQLite; fora do Docker, uma nova instância
+  achava a porta ocupada ou abria o mesmo banco junto. O filho confere o processo pai a cada
+  segundo e, se ele sumiu, para de forma ordenada (D-69).
+- Avaliado e **não adotado** da issue #24:
+  - B2, retentar menos por padrão (`MAX_ATTEMPTS`) e encerrar cedo erro "permanente" (4xx, TLS,
+    NXDOMAIN, destino bloqueado): a 1.2.0 (D-59) já decidiu manter os padrões, e a D-57 manda
+    seguir a política de retentativa; o destino pode voltar. Com a D-72, um destino fora recebe
+    um envio por vez, com recuo, em vez de um por chave. Quem quiser menos tentativas usa
+    `MAX_ATTEMPTS` ou `delivery.max_attempts` por PUT.
+  - B3, slowloris de cabeçalho direto no uvicorn: a defesa continua no proxy (D-70 e os
+    Caddyfiles), e o compose não expõe a porta do app.
+  - Justiça entre `user_id` na reserva: a D-72 resolve o caso medido (destinos que travam); um
+    cliente com muitos pedidos para destinos saudáveis não segura vaga além do tempo de resposta.
+  - Recusar `user:senha@` na URL: é como se manda Basic Auth para um webhook do n8n.
+  - `CONCURRENCY` maior por padrão: as entregas que esperam gravação ficam em memória até
+    `2 × CONCURRENCY`, com o payload; o padrão segue 32.

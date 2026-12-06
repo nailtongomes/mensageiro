@@ -284,7 +284,7 @@ GET /v1/webhooks?user_id=42&status=pending&include_total=true&limit=1
 | Rota | Efeito |
 |---|---|
 | `POST /v1/webhooks/{key}/retry` | `pending`: tenta agora (sem nova revisão). `expired` ou `cancelled` (inclusive abortado e exportado): **reativa** a mesma revisão com o mesmo `message_id` e prazo novo, enquanto o payload existir. `delivered`: `409` (use `/replay`). |
-| `POST /v1/bulk/retry?<filtros>&limit=10000` | Antecipa para agora todas as pendentes filtradas (ex.: `host=...` depois que um destino voltou). Devolve `{"updated": n}`. |
+| `POST /v1/bulk/retry?<filtros>&limit=10000` | Antecipa para agora todas as pendentes filtradas (ex.: `host=...` depois que um destino voltou). Devolve `{"updated": n}`. No `serve`, este e o `/retry` de uma chave também tiram o destino do recuo ([D-72](decisoes.md)): ele é testado de novo na hora. |
 | `POST /v1/webhooks/{key}/replay` | Só para `delivered`. Reenvia a revisão entregue com **novo** `message_id` e `x-mensageiro-replay-of-revision`, para o receptor não descartar como duplicata. Uma nova revisão que chegue antes descarta o replay. |
 | `DELETE /v1/webhooks/{key}` | `pending` vira `cancelled`. Um envio já em trânsito não é desfeito, mas seu resultado é ignorado. |
 
@@ -490,7 +490,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.4.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.5.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o

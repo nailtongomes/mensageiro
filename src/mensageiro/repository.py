@@ -195,6 +195,8 @@ class AttemptResult:
     success: bool
     error: str | None = None
     response_excerpt: str | None = None
+    # Retry-After de um 429/503, em segundos: só alonga o recuo do destino (D-72), não é gravado.
+    retry_after: float | None = None
 
 
 @dataclass
@@ -1186,6 +1188,35 @@ class Repository:
                 _RELEASE_LEASE,
                 [{"r_id": c.id, "r_token": c.lease_token} for c in ordered],
             )
+
+    def defer_host(self, host: str, until: int) -> int:
+        """Destino degradado (D-72): as pendentes dele que venceriam antes de ``until`` passam
+        para ``until`` (ou para o fim do prazo, se vier antes), sem gastar tentativa. As
+        reservadas ficam como estão. Devolve quantas mudaram."""
+        with self.db.write(timed=True) as conn:
+            now = self.clock.now_ms()
+            result = conn.execute(
+                update(webhooks)
+                .where(
+                    webhooks.c.url_host == host,
+                    webhooks.c.status == PENDING,
+                    webhooks.c.next_attempt_at < until,
+                    or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now),
+                )
+                .values(
+                    next_attempt_at=case(
+                        (
+                            and_(
+                                webhooks.c.expires_at.is_not(None),
+                                webhooks.c.expires_at < until,
+                            ),
+                            webhooks.c.expires_at,
+                        ),
+                        else_=until,
+                    )
+                )
+            )
+            return int(result.rowcount or 0)
 
     # ------------------------------------------------------------ Operações
     def _load_for_update(self, conn: Connection, key: str) -> Any:

@@ -788,9 +788,14 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         str, Path(min_length=1, max_length=settings.max_key_length, pattern=KEY_PATTERN)
     ]
 
-    def notify_worker() -> None:
+    def notify_worker(retry_hosts: bool = False, host: str | None = None) -> None:
+        """Acorda o worker do ``serve``. ``retry_hosts``: um operador pediu nova tentativa; os
+        destinos degradados (ou só ``host``) são testados de novo já, sem esperar o recuo
+        (D-72)."""
         worker, loop = state["worker"], state["loop"]
         if worker is not None and loop is not None:
+            if retry_hosts:
+                loop.call_soon_threadsafe(worker.retry_hosts, host)
             loop.call_soon_threadsafe(worker.notify)
 
     def check_url(url: str) -> None:
@@ -1245,13 +1250,13 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     @app.post("/v1/webhooks/{key}/retry", dependencies=admin, tags=["webhooks"])
     def retry_webhook(key: KeyParam, who: Actor) -> dict[str, Any]:
         data = repo.retry(key, actor=who)
-        notify_worker()
+        notify_worker(retry_hosts=True, host=data.get("host"))
         return data
 
     @app.post("/v1/webhooks/{key}/replay", dependencies=admin, tags=["webhooks"])
     def replay_webhook(key: KeyParam, who: Actor) -> dict[str, Any]:
         data = repo.replay(key, actor=who)
-        notify_worker()
+        notify_worker(retry_hosts=True, host=data.get("host"))
         return data
 
     @app.post("/v1/bulk/retry", dependencies=admin, tags=["webhooks"])
@@ -1265,7 +1270,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             raise ServiceError("bulk retry só se aplica a status pending")
         updated = repo.retry_bulk(f, limit, actor=who)
         if updated:
-            notify_worker()
+            notify_worker(retry_hosts=True)
         return {"updated": updated}
 
     @app.delete("/v1/webhooks/{key}", dependencies=admin, tags=["webhooks"])
