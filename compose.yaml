@@ -32,7 +32,10 @@ services:
       MENSAGEIRO_RETENTION_IGNORED_SECONDS: "1296000"    # ignorados: 15 dias
     volumes:
       - mensageiro-data:/data      # banco, spool local e chave de criptografia gerada
-    stop_grace_period: 30s
+    # Desligar com folga: o uvicorn espera até 25 s pelas requisições em andamento e depois
+    # o worker até 20 s pelas entregas em voo, antes do checkpoint final do SQLite. O padrão
+    # do Docker (10 s) mata o processo no meio disso.
+    stop_grace_period: 60s
     # Medido (docs/operacao.md): ~70 MiB parado, ~90 MiB com 10 PUT/s + lotes de 500, ~112 MiB
     # saturado (~250 PUT/s). Um processo Python usa no máximo ~1 núcleo.
     deploy:

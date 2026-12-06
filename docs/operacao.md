@@ -48,6 +48,35 @@ docker compose -f compose.sqlite.yml up -d
 - **SQLite: uma instância.** Use volume local; não use filesystem de rede (NFS, SMB, EFS) e não
   rode duas instâncias sobre o mesmo arquivo.
 
+### Proxy reverso: obrigatório em produção
+
+Em produção, o mensageiro fica atrás do Caddy dos compose de `deploy/` (ou de outro proxy com
+os mesmos cuidados). Não publique a porta 8080: nos compose de `deploy/` ela não sai da rede do
+Docker, e nos exemplos com `docker run -p` ela fica em `127.0.0.1`. O uvicorn não tem prazo para
+receber o cabeçalho: 1.500 conexões mandando o cabeçalho aos poucos (slowloris) ocupavam as vagas
+de conexão (`HTTP_LIMIT_CONCURRENCY`) e o serviço respondia `503` para todos (issue #22). O
+Caddy só abre conexão com o mensageiro depois do cabeçalho completo, e os
+[Caddyfiles](../deploy/Caddyfile) trazem prazos:
+
+| Prazo | Valor | O que corta |
+|---|---|---|
+| `read_header` | 10 s | Cabeçalho que não chega inteiro (slowloris) |
+| `read_body` | 60 s | Requisição inteira, com o corpo; cobre a espera de até 30 s num reinício |
+| `write` | 2 min | Resposta que o cliente não lê (o `POST /v1/smoke` espera até 60 s) |
+| `idle` | 2 min | Conexão parada entre requisições |
+
+O corpo vai do Caddy para o mensageiro enquanto chega. Para o corpo lento, o mensageiro tem o
+próprio prazo: `HTTP_BODY_TIMEOUT_SECONDS` (30 s), e responde `408`.
+
+**Reinício e atualização sem `502`.** Enquanto o mensageiro reinicia, a porta fica fechada por
+alguns segundos (desligamento, migrations, cópia pré-migração). O Caddy tenta de novo a cada
+250 ms por até 30 s (`lb_try_duration`), em vez de responder `502`; o cliente só vê a demora.
+Medido com PUTs contínuos (de 50 B e de 900 KB) por três reinícios, uma recriação do container e
+uma parada de 22 s: nenhum erro. Só se repete o que não chegou a abrir conexão, por isso PUT e
+POST com corpo também são repetidos. Uma requisição que já estava no mensageiro quando o processo
+morreu (`kill -9`, falta de memória) recebe `502`, e quem envia repete (repetir um PUT igual é
+seguro). Parada de mais de 30 s: `502`.
+
 ## Para crescer (PostgreSQL)
 
 ```bash
@@ -194,8 +223,10 @@ Detalhes:
   para a lista de rejeitadas. Sem `source_version`, uma entrada mais antiga que a revisão atual
   é descartada como obsoleta. Por isso, use `source_version` sempre que puder.
 - **Limite:** `SPOOL_MAX_BYTES` (1 GiB). Acima disso, ou com o disco cheio, o PUT responde `503`.
-- **Volume:** o diretório precisa ser persistente (`/data` nas composições). Com várias réplicas
-  da API, cada uma tem o seu.
+- **Volume:** o diretório precisa ser persistente (`/data` nas composições). No compose do
+  PostgreSQL, as réplicas da API compartilham o volume `api-data`: cada processo grava no próprio
+  arquivo, e um processo vivo drena o arquivo de uma réplica que morreu. O `flock` só vale entre
+  containers do mesmo host: não ponha o spool em filesystem de rede.
 - `/ready` responde `200 {"status": "degraded"}` com o banco fora: o serviço continua aceitando.
   Com o SQLite só travado por outra escrita, a leitura passa (WAL) e ele responde `ready`,
   enquanto os `PUT` vão para o spool.

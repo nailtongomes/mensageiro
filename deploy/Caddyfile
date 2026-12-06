@@ -13,6 +13,22 @@
 	log {
 		import sem_token
 	}
+	# Prazos de leitura e escrita (issue #22): o uvicorn não tem prazo para o cabeçalho, e
+	# conexões que mandam o cabeçalho aos poucos (slowloris) esgotavam a vaga de conexões dele
+	# (503 para todos). O Caddy só abre conexão com o mensageiro depois do cabeçalho completo.
+	servers {
+		timeouts {
+			# Cabeçalho completo em até 10 s.
+			read_header 10s
+			# Requisição inteira, com o corpo, em até 60 s: cobre a espera de até 30 s pelo
+			# mensageiro num reinício (lb_try_duration) mais o envio do corpo.
+			read_body 60s
+			# Resposta inteira em até 2 min (o POST /v1/smoke pode esperar até 60 s).
+			write 2m
+			# Conexão parada entre requisições (keep-alive).
+			idle 2m
+		}
+	}
 }
 
 # Caddy atrás do cloudflared: o TLS público termina na Cloudflare; aqui é HTTP interno.
@@ -29,8 +45,15 @@
 	@internal path /metrics
 	respond @internal 404
 
+	# Num reinício ou atualização a porta do mensageiro fica fechada por alguns segundos
+	# (desligamento, migrations, cópia pré-migração). Em vez de responder 502, o Caddy tenta de
+	# novo a cada 250 ms por até 30 s. Só repete quando a conexão não abriu: o corpo ainda não
+	# foi lido, então PUT e POST também são repetidos, sem request_buffers. Uma requisição que
+	# chegou ao mensageiro e falhou no meio não é repetida (menos GET): o cliente repete.
 	reverse_proxy mensageiro:8080 {
 		header_up X-Forwarded-Proto https
+		lb_try_duration 30s
+		lb_try_interval 250ms
 	}
 
 	log {

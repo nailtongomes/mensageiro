@@ -18,6 +18,9 @@ services:
       POSTGRES_DB: mensageiro
     volumes:
       - pg-data:/var/lib/postgresql/data
+    # O desligamento do PostgreSQL faz um checkpoint; com o padrão do Docker (10 s) ele pode
+    # ser morto no meio e a próxima partida precisa recuperar pelo WAL.
+    stop_grace_period: 60s
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U mensageiro"]
       interval: 5s
@@ -37,8 +40,9 @@ services:
       # Obrigatória aqui: API e workers precisam da mesma chave. Sem ela, cada worker gerava a
       # sua no próprio container e nenhuma entrega saía ("chave de criptografia errada?").
       MENSAGEIRO_ENCRYPTION_KEYS: ${MENSAGEIRO_ENCRYPTION_KEYS:?defina MENSAGEIRO_ENCRYPTION_KEYS no .env (mensageiro gen-key)}
-    # O uvicorn espera até 25 s pelas requisições em andamento; o padrão do Docker é 10 s.
-    stop_grace_period: 30s
+    # O uvicorn espera até 25 s pelas requisições em andamento, e o spool ainda é
+    # consolidado; o padrão do Docker (10 s) mata o processo no meio disso.
+    stop_grace_period: 60s
     deploy:
       replicas: 2
       resources:
@@ -46,8 +50,8 @@ services:
         reservations: {cpus: "0.25", memory: 128M}
     volumes:
       # Spool local: pedidos aceitos com o PostgreSQL fora ficam aqui até a consolidação.
-      # As réplicas compartilham o volume; cada processo usa o seu arquivo (flock) e qualquer
-      # um drena os arquivos de processos que morreram.
+      # As réplicas compartilham o volume (mesmo host); cada processo usa o seu arquivo
+      # (flock) e qualquer um drena os arquivos de processos que morreram.
       - api-data:/data
     depends_on:
       postgres: {condition: service_healthy}
@@ -61,7 +65,15 @@ services:
     environment: *pg
     healthcheck:
       disable: true
-    stop_grace_period: 30s
+    # O worker espera até 20 s pelas entregas em voo e grava os resultados antes de sair.
+    stop_grace_period: 60s
+    # O worker não grava nada em /data (a chave vem do .env, o backup automático é só do
+    # SQLite e o spool é da API). Sem este volume, o VOLUME da imagem criava um volume anônimo
+    # por container, que se acumulava a cada --scale e a cada down. Com o da API, o alerta
+    # disk_low mede o disco certo e o worker, que é quem notifica, vê o spool da API
+    # (spool_backlog, spool_rejected).
+    volumes:
+      - api-data:/data
     deploy:
       resources:
         limits: {cpus: "1.0", memory: 256M}

@@ -64,8 +64,10 @@ Para fixar também o conteúdo (imune a uma tag republicada), use o digest que a
 - O workflow `varredura semanal` passa a imagem da última release pelo Trivy e as dependências
   travadas pelo pip-audit toda segunda. Achou algo com correção: abre (ou comenta) a issue
   "Varredura semanal: vulnerabilidades com correção disponível". Se for só pacote do Debian,
-  basta lançar uma versão patch (o build aplica o `apt-get upgrade`). Quando a varredura volta
-  a passar, a issue é fechada sozinha.
+  basta lançar uma versão patch: o build do release refaz o `apt-get upgrade` mesmo com a imagem
+  base igual (`APT_REFRESH` muda a cada execução; o CI refaz uma vez por dia). Quando a varredura
+  volta a passar, a issue é fechada sozinha. Erro do próprio Trivy ou do pip-audit (limite de
+  download da base, rede) faz o job falhar sem abrir a issue: rode de novo.
 
 ## Atualizar a produção
 
@@ -75,8 +77,10 @@ Para fixar também o conteúdo (imune a uma tag republicada), use o digest que a
 2. Troque a tag da imagem no compose e rode `docker compose pull && docker compose up -d` na
    pasta `deploy/`. O `.env` tem `COMPOSE_FILE` (a partir da 1.2.1): sem ele, o Compose sobe
    para a raiz do repositório e usa o compose de demonstração. As
-   migrations rodam na partida (`MENSAGEIRO_AUTO_MIGRATE`, ligado por padrão), e `/ready` fica
-   `503` até terminarem.
+   migrations rodam na partida (`MENSAGEIRO_AUTO_MIGRATE`, ligado por padrão), antes de a porta
+   abrir: durante a parada, as migrations e a cópia pré-migração, a conexão é recusada. O Caddy
+   segura as requisições e tenta de novo por até 30 s ([operação](operacao.md#proxy-reverso-obrigatório-em-produção));
+   uma cópia grande que passe disso vira `502` até o serviço subir.
 3. Confira: `GET /health` (versão nova), `POST /v1/smoke` (`200`) e, se quiser,
    `mensageiro adequacy` contra a URL de produção.
 4. Para voltar: pare o serviço, restaure a cópia `pre-migracao-*` (ou o `pg_dump`) e suba a tag
@@ -93,5 +97,13 @@ docker run --rm -p 8080:8080 mensageiro:dev demo
 ```
 
 O painel fica em `http://localhost:8080/dashboard` (token `demo`). Os dados são fictícios e os
-destinos são `test://`: nada sai para a rede. Uma thread cria pedidos novos a cada ~10 s. Com
-`-v $PWD/demo:/data` e `demo --keep`, os dados sobrevivem a um reinício.
+destinos são `test://`: nada sai para a rede. Uma thread cria pedidos novos a cada ~10 s. Para
+os dados sobreviverem a um reinício, use um volume nomeado e `demo --keep`:
+
+```bash
+docker run --rm -p 127.0.0.1:8080:8080 -v mensageiro-demo:/data mensageiro:dev demo --keep
+```
+
+Uma pasta do host (`-v $PWD/demo:/data`) é criada pelo Docker como root, e o container roda
+como o usuário `10001`: a demo não consegue gravar. Se quiser a pasta, rode antes
+`sudo chown 10001:10001 demo`.

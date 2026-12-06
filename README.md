@@ -74,6 +74,10 @@ docker run -d --name mensageiro -p 127.0.0.1:8080:8080 \
   ghcr.io/nailtongomes/mensageiro:1.2.1 serve
 ```
 
+A porta fica só em `127.0.0.1`. Em produção, ponha o proxy reverso na frente (os compose de
+[`deploy/`](deploy) trazem o Caddy com os prazos certos): exposto direto, o serviço cai com
+conexões lentas ([operação](docs/operacao.md#proxy-reverso-obrigatório-em-produção)).
+
 ```bash
 curl -X PUT http://localhost:8080/v1/webhooks/42:123 \
   -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \

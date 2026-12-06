@@ -14,6 +14,7 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
+from sqlalchemy.pool import NullPool
 
 from mensageiro.api.app import create_app
 from mensageiro.clock import FakeClock
@@ -37,8 +38,19 @@ def backend(request: pytest.FixtureRequest) -> str:
 
 
 def _reset_pg() -> None:
-    engine = create_engine(PG_URL)
+    """Esquema novo para cada teste. Todos os testes usam o mesmo banco: antes de recriar,
+    derruba as outras conexões a ele. Uma thread do teste anterior que ainda não terminou (ex.:
+    a consolidação do spool num ``to_thread``) perde a conexão aqui, em vez de gravar no esquema
+    do teste seguinte, e não segura o ``DROP SCHEMA`` com um lock."""
+    engine = create_engine(PG_URL, poolclass=NullPool)
     with engine.begin() as conn:
+        conn.execute(text("SET lock_timeout = '10s'"))
+        conn.execute(
+            text(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+            )
+        )
         conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
         conn.execute(text("CREATE SCHEMA public"))
     engine.dispose()
