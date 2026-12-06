@@ -1,6 +1,6 @@
 # Exemplo para rodar localmente em um comando:
 #
-#   docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.3.0 demo   # só a demo, sem compose
+#   docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.4.0 demo   # só a demo, sem compose
 #   docker compose up -d                      # mensageiro + receptor de demonstração
 #   docker compose --profile demo run --rm seed   # (opcional) popula com dados de exemplo
 #   abra http://localhost:8080/dashboard  (token: o valor de MENSAGEIRO_TOKEN abaixo)
@@ -18,7 +18,7 @@ x-logging: &logging
 services:
   mensageiro:
     logging: *logging
-    image: ghcr.io/nailtongomes/mensageiro:1.3.0
+    image: ghcr.io/nailtongomes/mensageiro:1.4.0
     build: .                       # `docker compose up --build` usa o código local
     command: ["serve"]
     restart: unless-stopped
@@ -37,7 +37,8 @@ services:
     # do Docker (10 s) mata o processo no meio disso.
     stop_grace_period: 60s
     # Medido (docs/operacao.md): ~70 MiB parado, ~90 MiB com 10 PUT/s + lotes de 500, ~112 MiB
-    # saturado (~250 PUT/s). Um processo Python usa no máximo ~1 núcleo.
+    # saturado (~250 PUT/s), +~15 MiB do supervisor da reciclagem desde a 1.4.0. Um processo
+    # Python usa no máximo ~1 núcleo.
     deploy:
       resources:
         limits: {cpus: "1.0", memory: 256M}

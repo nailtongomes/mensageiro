@@ -11,6 +11,42 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.4.0] - 2026-12-06
+
+Eficiência e memória (D-71). Sem migration e sem mudança de contrato.
+
+### Adicionado
+
+- **Reciclagem do processo** (D-71): a API recicla depois de `MAX_REQUESTS` (50 mil, mais um
+  sorteio de até `MAX_REQUESTS_JITTER`) requisições, o worker separado depois de
+  `WORKER_MAX_DELIVERIES` tentativas, e qualquer processo acima de `MAX_RSS_MIB` (200 MiB). Usa o
+  desligamento ordenado da D-69; no `serve`, um supervisor mínimo segura a porta e sobe o
+  processo seguinte só depois que o anterior saiu. Nenhum pedido é recusado na troca (~1 s de
+  espera), e a reciclagem espera o banco voltar quando ele está fora. `0` desliga cada limite.
+- Métricas `mensageiro_process_rss_bytes` e `mensageiro_recycles_total{reason}`.
+- `HTTP_KEEPALIVE_SECONDS` (75 s) e `GC_FREEZE` (`true`).
+- Benchmark: perfil `soak` (`--profile soak --soak-minutes 30`), com RSS, PSS e inclinação em
+  MiB/h.
+
+### Corrigido
+
+- **`502` esporádico atrás do Caddy**: o uvicorn fechava a conexão ociosa em 5 s, e o Caddy a
+  reusava até 2 min. Agora o uvicorn espera 75 s, e os Caddyfiles fecham em 60 s.
+
+### Alterado
+
+- Worker parado não abre transação de escrita a cada segundo: confere com uma leitura se há
+  entrega vencida (de 1,15 para 0,15 escrita por segundo).
+- Reserva de entregas resolve cada política uma vez e lê só as colunas que usa (CPU da reserva
+  no SQLite −20%).
+- Manutenção, `/metrics` e `/v1/alerts` compartilham uma avaliação dos alertas (de 67 para 29
+  consultas no SQLite quando os três coincidem).
+- Painel e link compartilhado não consultam a API em aba escondida; atualizam ao voltar.
+- Imagem com `MALLOC_ARENA_MAX=2`.
+- No `serve`, o PID 1 do container é o supervisor `python -m mensageiro.recycle` (~15 MiB); o
+  smoke do benchmark soma os dois processos em `rss_max_mib` e ganha `pss_max_mib`.
+- A demo roda sem reciclagem.
+
 ## [1.3.0] - 2026-12-06
 
 Estabilidade (D-63 a D-70) e a issue #22. Tem migration (`0006`: índice em
@@ -216,7 +252,8 @@ Primeira versão para produção (caso FlaskHub). Reúne os PRs #7 a #14 e a iss
 - Imagem base `python:3.13.18-slim-trixie` e `uv 0.11.33` fixados; compose de exemplo e de
   deploy usam `ghcr.io/nailtongomes/mensageiro:1.0.0` em vez de `latest`.
 
-[Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.3.0...HEAD
+[Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/nailtongomes/mensageiro/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/nailtongomes/mensageiro/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.2.1
 [1.2.0]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.2.0

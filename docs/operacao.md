@@ -65,6 +65,12 @@ Caddy só abre conexão com o mensageiro depois do cabeçalho completo, e os
 | `write` | 2 min | Resposta que o cliente não lê (o `POST /v1/smoke` espera até 60 s) |
 | `idle` | 2 min | Conexão parada entre requisições |
 
+**Keep-alive.** O tempo ocioso do proxy para o mensageiro precisa ficar abaixo do keep-alive do
+uvicorn (`HTTP_KEEPALIVE_SECONDS`, 75 s). Os Caddyfiles de `deploy/` usam
+`transport http { keepalive 60s }`; o padrão do Caddy (2 min) e o do Traefik (90 s) passam
+disso. Sintoma do descompasso: `502` esporádico num PUT depois de alguns segundos sem tráfego
+(até a 1.3.0, o uvicorn fechava em 5 s).
+
 O corpo vai do Caddy para o mensageiro enquanto chega. Para o corpo lento, o mensageiro tem o
 próprio prazo: `HTTP_BODY_TIMEOUT_SECONDS` (30 s), e responde `408`.
 
@@ -89,6 +95,34 @@ seguro). Parada de mais de 30 s: `502`.
 - **Worker do `serve`**: se o laço do worker cair por um bug, a API registra
   (`worker caiu (...)` no log, `mensageiro_worker_crashes_total`) e sobe outro com espera
   crescente até 60 s; enquanto isso `/ready` responde `503` (`worker_down`). Reporte o log.
+
+### Reciclagem do processo
+
+Para a memória não crescer sem limite num serviço que fica meses no ar, o processo se recicla
+([D-71](decisoes.md)): a API depois de `MAX_REQUESTS` requisições (50 mil, mais um sorteio de
+até 10 mil), o worker separado depois de `WORKER_MAX_DELIVERIES` tentativas, e qualquer um acima
+de `MAX_RSS_MIB` (200 MiB). É o mesmo desligamento ordenado do SIGTERM.
+
+- No `serve` e na `api` (um processo), o PID 1 do container passa a ser o supervisor
+  `python -m mensageiro.recycle`, que segura a porta; quem atende é o filho
+  `python -m mensageiro serve` (`docker top` mostra os dois). Ele custa ~15 MiB.
+- Cada troca segura os pedidos novos por ~1 s (mais o fim das entregas em andamento, até
+  `SHUTDOWN_GRACE_SECONDS`); nenhum é recusado. O log mostra `reciclando o processo após N
+  requisições` e `processo filho [pid] reciclado; subindo outro`.
+- Com o banco fora, a reciclagem espera o banco voltar (`reciclagem adiada (...)` no log), para
+  o processo novo não ficar parado na partida enquanto o spool poderia aceitar.
+- O worker separado sai com `0` ao reciclar e depende do `restart: unless-stopped` dos compose.
+- Com `API_WORKERS>1`, quem recicla por requisições é o uvicorn: sem a espera pelo banco.
+- Os avisos de configuração da partida se repetem no log a cada troca.
+- `MAX_REQUESTS=0` e `MAX_RSS_MIB=0` voltam ao processo único da 1.3.0.
+
+Para medir a memória numa carga longa:
+
+```bash
+uv run python -m bench.run --profile soak --soak-minutes 30 --out soak.json
+```
+
+O resultado traz RSS e PSS a cada 10 s e a inclinação em MiB/h depois do aquecimento.
 
 ## Para crescer (PostgreSQL)
 
@@ -167,7 +201,14 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `SHUTDOWN_GRACE_SECONDS` | `20` | Desligamento: prazo das conexões HTTP e da drenagem do worker, em paralelo ([D-69](decisoes.md)) |
 | `HTTP_BODY_TIMEOUT_SECONDS` | `30` | Corpo da requisição que não chega nesse prazo recebe `408` ([D-70](decisoes.md)) |
 | `ALERT_RESOLVE_SECONDS` | `300` | Alerta ausente por esse tempo antes do "resolvido" (`0` resolve na hora, [D-66](decisoes.md)) |
-| `STATS_CACHE_SECONDS` | `5` | Cache de `/v1/stats/summary` e `/v1/alerts` (`0` desliga) |
+| `STATS_CACHE_SECONDS` | `5` | Cache de `/v1/stats/summary` e `/v1/alerts`, e do instantâneo de alertas que a manutenção e o `/metrics` compartilham (`0` desliga) |
+| `HTTP_KEEPALIVE_SECONDS` | `75` | Tempo que o uvicorn mantém a conexão ociosa; precisa ficar acima do proxy (ver "Proxy reverso") |
+| `MAX_REQUESTS` | `50000` | API: recicla o processo depois de tantas requisições (`0` desliga, [D-71](decisoes.md)) |
+| `MAX_REQUESTS_JITTER` | `10000` | Sorteio somado ao limite acima, para os processos não reciclarem juntos |
+| `WORKER_MAX_DELIVERIES` | `50000` | Worker separado: recicla depois de tantas tentativas registradas (`0` desliga) |
+| `WORKER_MAX_DELIVERIES_JITTER` | `10000` | Sorteio somado ao limite acima |
+| `MAX_RSS_MIB` | `200` | Recicla o processo acima dessa memória (RSS), conferida a cada 30 s (`0` desliga; senão, 64 ou mais) |
+| `GC_FREEZE` | `true` | `gc.freeze()` depois da partida: os objetos da partida saem das coletas de lixo |
 
 Política de entrega, retenção e alertas: ver as seções abaixo e
 [`config.py`](../src/mensageiro/config.py), que lista todas as opções.
@@ -185,6 +226,9 @@ numa máquina de 4 vCPU:
 | parado | ~0% | ~70 MiB |
 | perfil FlaskHub: ~10 PUT/s por 2 min + um lote de 500 a cada 30 s | média 11%, pico 30% | até 90 MiB |
 | saturado, ~250 PUT/s ([benchmarks](benchmarks.md)) | ~1 núcleo | até 112 MiB |
+
+Desde a 1.4.0, o supervisor da reciclagem soma ~15 MiB ao container; num soak de 12 min a
+20 PUT/s, o processo que atende ficou em ~107–113 MiB, abaixo do teto de `MAX_RSS_MIB`.
 
 Cada lote de 500 levou ~0,2 s, e o roteiro de adequação passou inteiro dentro desses limites. Os
 compose trazem a recomendação:
@@ -332,7 +376,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.3.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.4.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi

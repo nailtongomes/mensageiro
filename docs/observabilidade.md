@@ -158,7 +158,11 @@ alertas do spool, e a manutenção notifica `ALERT_WEBHOOK_URL` depois de 60 s f
 ### `GET /metrics` (Prometheus)
 
 Exige token, a menos que `METRICS_PUBLIC=true`. Os gauges são lidos do banco a cada coleta, com
-cache de 5 s, e valem para o serviço inteiro. Os contadores são do processo.
+cache de 5 s, e valem para o serviço inteiro. Os contadores são do processo e zeram quando ele
+recicla ([D-71](decisoes.md)): use `increase()`/`rate()`, e para a reciclagem prefira o log
+(`reciclando o processo ...`, `reciclagem adiada (...)`). A rodada de manutenção, o `/metrics`
+e o `/v1/alerts` usam o mesmo instantâneo dos alertas por `STATS_CACHE_SECONDS`; somado ao cache
+do `/metrics`, o gauge de alertas pode ter até ~10 s.
 
 | Métrica | Tipo |
 |---|---|
@@ -185,6 +189,8 @@ cache de 5 s, e valem para o serviço inteiro. Os contadores são do processo.
 | `mensageiro_auth_failures_total{result}` (`invalid`: token errado; `banned`: IP banido; `blocked`: requisição recusada de IP banido) | counter |
 | `mensageiro_worker_running`, `mensageiro_worker_crashes_total` (worker do `serve` supervisionado, [D-67](decisoes.md)) | gauge, counter |
 | `mensageiro_http_body_timeouts_total` (corpo que não chegou a tempo, `408`) | counter |
+| `mensageiro_process_rss_bytes` (memória do processo que respondeu, lida na coleta) | gauge |
+| `mensageiro_recycles_total{reason}` (`requests`, `deliveries`, `rss`; [D-71](decisoes.md)) | counter |
 
 Exemplo de regra: avisar quando há ignorados esperando revisão há mais de um dia
 (`max_over_time(sum(mensageiro_ignored_awaiting_review)[1d:]) > 0 and
