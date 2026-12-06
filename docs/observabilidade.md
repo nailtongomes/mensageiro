@@ -110,6 +110,7 @@ Kuma procurando `"status":"ok"`).
 | `stuck_pending` | aviso | Pendentes há mais de 24h sem confirmação | `ALERT_STUCK_PENDING_SECONDS` |
 | `expiring_soon` | aviso | Pendentes que expiram nas próximas 24h | `ALERT_EXPIRING_WITHIN_SECONDS` |
 | `expired_recently` | crítico | Alguma expirou sem confirmação nas últimas 24h | — |
+| `undecryptable` | crítico | Entregas encerradas (`expired:undecryptable`) nas últimas 24 h porque o secret não decifra com `MENSAGEIRO_ENCRYPTION_KEYS`: chave removida ou trocada. Restaure a chave e use `/retry` ([D-63](decisoes.md)) | — |
 | `failure_rate` | aviso | Mais de 50% de falhas na janela (com mínimo de 20 tentativas) | `ALERT_FAILURE_RATE`, `ALERT_FAILURE_WINDOW_SECONDS` |
 | `destination_failing:<host>` | aviso | Destino com pendentes que já falharam 3+ vezes | `ALERT_DESTINATION_MIN_ATTEMPTS` |
 | `client_failing:<user_id>` | aviso | Cliente com 5+ entregas falhando há mais de 30 min; a mensagem aponta o relatório de falhas com o texto pronto ([D-48](decisoes.md)) | `ALERT_CLIENT_FAILING_MIN`, `ALERT_CLIENT_FAILING_SECONDS` |
@@ -131,10 +132,13 @@ O `user_id` de teste (`TEST_USER_ID`, D-45) fica fora de `expiring_soon`, `expir
 `failure_rate`, `destination_failing` e `client_failing` (`ALERTS_IGNORE_TEST_USER`, [D-48](decisoes.md)).
 
 O worker grava o início de cada alerta (`since`) e, se configurado, notifica por webhook (ver
-[operacao.md](operacao.md#alertas-no-celular)).
+[operacao.md](operacao.md#alertas-no-celular)). Um alerta que some só é dado como resolvido depois
+de `ALERT_RESOLVE_SECONDS` (5 min) sem aparecer, e a piora só notifica acima da gravidade já
+avisada ([D-66](decisoes.md)).
 
 Os alertas do spool, de disco, de backup e de configuração valem para o container que
-responde (cada réplica da API tem o seu spool e o seu volume). O aviso `client_ip_header`
+responde (no compose do PostgreSQL, as réplicas da API e o worker compartilham o volume
+`api-data`, e cada processo tem o seu arquivo de spool). O aviso `client_ip_header`
 depende das requisições que aquele processo recebeu. Com o banco fora, `/v1/alerts` continua respondendo com `database_unavailable` e os
 alertas do spool, e a manutenção notifica `ALERT_WEBHOOK_URL` depois de 60 s fora (a partir da
 1.2.1).
@@ -179,6 +183,8 @@ cache de 5 s, e valem para o serviço inteiro. Os contadores são do processo.
 | `mensageiro_disk_free_bytes`, `mensageiro_disk_free_ratio` (volume de `DATA_DIR`) | gauge |
 | `mensageiro_backup_last_success_timestamp_seconds` (SQLite, backup automático) | gauge |
 | `mensageiro_auth_failures_total{result}` (`invalid`: token errado; `banned`: IP banido; `blocked`: requisição recusada de IP banido) | counter |
+| `mensageiro_worker_running`, `mensageiro_worker_crashes_total` (worker do `serve` supervisionado, [D-67](decisoes.md)) | gauge, counter |
+| `mensageiro_http_body_timeouts_total` (corpo que não chegou a tempo, `408`) | counter |
 
 Exemplo de regra: avisar quando há ignorados esperando revisão há mais de um dia
 (`max_over_time(sum(mensageiro_ignored_awaiting_review)[1d:]) > 0 and
@@ -187,10 +193,15 @@ sum(mensageiro_ignored_awaiting_review) > 0`), ou quando alguém abortou ou tran
 
 ### Saúde
 
-- `GET /health`: processo vivo (liveness), com a versão. Aberto até para IP banido.
+- `GET /health`: processo vivo (liveness), com a versão. Aberto até para IP banido. Responde
+  no laço de eventos, sem esperar o pool de threads: leituras lentas não o atrasam.
 - `POST /v1/smoke`: ponta a ponta (grava um `test://ok` e espera a entrega); `200` ou `503` com
   o passo que falhou ([D-52](decisoes.md)). Aceita token só de leitura: bom para o n8n e outros
   monitores.
 - `GET /ready`: banco acessível e migrations aplicadas (readiness). Com o banco fora e o spool
   ativo, responde `200 {"status": "degraded"}` (o serviço continua aceitando pedidos); com
   migrations pendentes ou sem spool, `503`.
+  O corpo traz `worker` (no `serve`: `state`, `crashes` e o último erro), `spool_pending` e
+  `ingest_db_failure_at` (última vez que um PUT foi ao spool). Com o worker do `serve` fora (caiu
+  e espera para subir de novo), responde `503` com `reason: worker_down` ([D-67](decisoes.md)).
+  SQLite travado com spool ativo continua `ready`: os pedidos são aceitos.

@@ -77,6 +77,19 @@ POST com corpo também são repetidos. Uma requisição que já estava no mensag
 morreu (`kill -9`, falta de memória) recebe `502`, e quem envia repete (repetir um PUT igual é
 seguro). Parada de mais de 30 s: `502`.
 
+### Partida e desligamento
+
+- **Desligamento** (`docker compose stop`, atualização): no sinal, o worker para de reservar na
+  hora e drena as entregas em voo junto com as conexões HTTP, cada um com
+  `SHUTDOWN_GRACE_SECONDS` (20 s); depois o spool fecha (até 5 s). Cabe nos 30 s; os compose
+  dão 60 s de margem (`stop_grace_period`). Antes, passava de 40 s e o Docker matava o processo
+  com resultados em voo ([D-69](decisoes.md)).
+- **Partida com o banco fora** (ex.: reinício do servidor, PostgreSQL ainda subindo): tenta de
+  novo por até `STARTUP_DB_WAIT_SECONDS` (120 s), um log por tentativa, antes de sair.
+- **Worker do `serve`**: se o laço do worker cair por um bug, a API registra
+  (`worker caiu (...)` no log, `mensageiro_worker_crashes_total`) e sobe outro com espera
+  crescente até 60 s; enquanto isso `/ready` responde `503` (`worker_down`). Reporte o log.
+
 ## Para crescer (PostgreSQL)
 
 ```bash
@@ -136,7 +149,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `ALERT_CLIENT_FAILING_MIN` / `_SECONDS` | `5` / `1800` | Alerta por cliente: N entregas falhando há mais de X segundos |
 | `USER_AGENT` | `mensageiro` | Sem `/`, recebe `/<versão>`; com `/`, vai exato (ex.: `Worker-Pet-N3/v1.0`) |
 | `INGEST_TOKENS` | vazio | Tokens só de ingestão para `POST /v1/ingest/{token}` (filas legadas, [D-49](decisoes.md)) |
-| `AUTH_BAN_MAX_FAILURES` | `50` | Tentativas com token errado que banem o IP; antes disso o IP fica em observação (`0` só observa, [D-58](decisoes.md)) |
+| `AUTH_BAN_MAX_FAILURES` | `50` | Tentativas com token errado que banem o IP; antes disso o IP fica em observação (`0` desliga só o automático; o manual vale, [D-68](decisoes.md)) |
 | `AUTH_BAN_WINDOW_SECONDS` | `86400` | Janela da contagem e da observação (24 h) |
 | `AUTH_BAN_ALLOWLIST` | loopback e redes privadas | IPs ou redes CIDR nunca banidos (ficam só em observação) |
 | `CLIENT_IP_HEADER` | vazio | Cabeçalho com o IP real (`CF-Connecting-IP` atrás do Cloudflare Tunnel); só vale vindo de loopback ou rede privada |
@@ -148,6 +161,13 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `BACKUP_BEFORE_MIGRATE` | `true` | Cópia `pre-migracao-*` antes de migrar um banco SQLite com dados |
 | `ALERT_DISK_FREE_PERCENT` | `10` | Alerta `disk_low` abaixo desse percentual livre no volume de `DATA_DIR` ([D-55](decisoes.md)) |
 | `CONFIG_WARNINGS_IGNORE` | vazio | Códigos de `config_warning` aceitos (ex.: `public_url`) |
+| `SQLITE_SYNCHRONOUS` | `FULL` | `fsync` do WAL a cada commit: um `201` sobrevive a queda de energia ([D-64](decisoes.md)). `NORMAL` só por escolha explícita |
+| `DB_STATEMENT_TIMEOUT_SECONDS` | `30` | PostgreSQL: prazo de lock e de comando nas escritas do worker (`0` desliga, [D-65](decisoes.md)) |
+| `STARTUP_DB_WAIT_SECONDS` | `120` | Na partida, tenta de novo com o banco fora antes de desistir ([D-69](decisoes.md)) |
+| `SHUTDOWN_GRACE_SECONDS` | `20` | Desligamento: prazo das conexões HTTP e da drenagem do worker, em paralelo ([D-69](decisoes.md)) |
+| `HTTP_BODY_TIMEOUT_SECONDS` | `30` | Corpo da requisição que não chega nesse prazo recebe `408` ([D-70](decisoes.md)) |
+| `ALERT_RESOLVE_SECONDS` | `300` | Alerta ausente por esse tempo antes do "resolvido" (`0` resolve na hora, [D-66](decisoes.md)) |
+| `STATS_CACHE_SECONDS` | `5` | Cache de `/v1/stats/summary` e `/v1/alerts` (`0` desliga) |
 
 Política de entrega, retenção e alertas: ver as seções abaixo e
 [`config.py`](../src/mensageiro/config.py), que lista todas as opções.
@@ -240,7 +260,7 @@ de ser reenviado.
 | `SPOOL_ENABLED` | `true` | Liga o spool local |
 | `SPOOL_DIR` | `<DATA_DIR>/spool` | Diretório dos arquivos |
 | `INGEST_DB_TIMEOUT_MS` | `5000` | Espera máxima de um PUT por locks do banco antes de ir para o spool |
-| `DB_CONNECT_TIMEOUT_SECONDS` / `DB_POOL_TIMEOUT_SECONDS` | `5` / `1` | Timeouts de conexão (PostgreSQL) e de espera por conexão do pool |
+| `DB_CONNECT_TIMEOUT_SECONDS` / `DB_POOL_TIMEOUT_SECONDS` | `5` / `1` | Timeouts de conexão (PostgreSQL) e de espera por conexão do pool. O pool cobre as threads da API, os escritores, o worker e uma folga (no PostgreSQL, até ~56 conexões por processo; com `API_WORKERS>1`, confira o `max_connections` ou reduza `THREADPOOL_SIZE`) |
 | `SPOOL_MAX_BYTES` | 1 GiB | Tamanho máximo do spool por processo |
 | `SPOOL_REJECTED_RETENTION_SECONDS` | 7 dias | Retenção das entradas rejeitadas |
 | `ALERT_SPOOL_AGE_SECONDS` | `60` | Idade que dispara `spool_backlog` (crítico com 10×) |
@@ -297,11 +317,14 @@ chaves que nunca se repetem.
 
 Apagar linhas não reduz o arquivo na hora. O serviço:
 
-- usa `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout`, transações curtas e um único
-  escritor por processo;
+- usa `journal_mode=WAL`, `synchronous=FULL` (`SQLITE_SYNCHRONOUS`, [D-64](decisoes.md)),
+  `busy_timeout`, transações curtas e um único escritor por processo;
 - cria o banco com `auto_vacuum=INCREMENTAL` e, a cada `SQLITE_CHECKPOINT_INTERVAL` (5 min), roda
-  `wal_checkpoint(TRUNCATE)` (o WAL não cresce sem limite), `incremental_vacuum` (devolve páginas
-  livres ao sistema de arquivos aos poucos) e `PRAGMA optimize`.
+  `wal_checkpoint(PASSIVE)`, `incremental_vacuum` (devolve páginas livres ao sistema de arquivos
+  aos poucos) e `PRAGMA optimize`. O checkpoint `PASSIVE` não segura quem grava; o WAL só é
+  truncado (`TRUNCATE`) acima de 64 MiB, com espera de no máximo 100 ms por leitores. Antes, o
+  `TRUNCATE` a cada 5 min podia travar as gravações por até 5 s e mandar os PUTs para o spool.
+  O vacuum e o `optimize` entram na fila de escrita; se falharem, a rodada segue (aviso no log).
 
 `mensageiro maintenance` força uma rodada completa. Um `VACUUM` completo (bloqueante) só é
 necessário em casos extremos; rode com o serviço parado.
@@ -309,7 +332,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.2.1 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.3.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -327,7 +350,10 @@ Daí:
 
 - se é a origem (FlaskHub) com token trocado, corrija o token e clique em **Dispensar**;
 - se é suspeito, clique em **Banir agora** (`POST /v1/bans/{ip}`);
-- se ninguém fizer nada, 50 tentativas erradas em 24 horas banem o IP sozinhas.
+- se ninguém fizer nada, 50 tentativas erradas em 24 horas banem o IP sozinhas (com
+  `AUTH_BAN_MAX_FAILURES=0`, nunca; o banimento manual continua valendo).
+
+A observação fica em memória e guarda no máximo 10 mil IPs (sai o mais antigo).
 
 O banimento vale até alguém remover; o alerta `ip_banned` avisa. Se o seu IP foi banido e você
 não alcança o painel (na pasta `deploy/`, com o `COMPOSE_FILE` do `.env`; no compose do
@@ -417,10 +443,20 @@ webhooks por minuto sobram (o `410` já encerra na hora, [D-59](decisoes.md)).
 2. `mensageiro reencrypt-secrets`.
 3. Remova a antiga da variável e reinicie.
 
+Chave perdida ou trocada por engano (`.env` perdido, volume recriado com o banco restaurado): as
+entregas pendentes cifradas com ela viram `expired:undecryptable`, sem envio, e as outras
+seguem ([D-63](decisoes.md)). O alerta crítico `undecryptable` avisa, e o worker registra no log,
+na partida, se a amostra de pendentes não decifra. Para recuperar, ponha a chave antiga de volta
+na lista (pode ficar depois da atual), reinicie e use `/retry` em cada chave de
+`GET /v1/webhooks?situation=expired:undecryptable`.
+
 ## Alertas no celular
 
 Defina `MENSAGEIRO_ALERT_WEBHOOK_URL` para receber notificações quando um alerta começa, se
-repete (a cada 6h), piora (aviso → crítico, na hora) ou se resolve. Com o banco fora por mais de
+repete (a cada 6h), piora além do que já foi avisado (aviso → crítico, na hora) ou se resolve.
+O "resolvido" só sai depois de `ALERT_RESOLVE_SECONDS` (5 min) sem o alerta: um alerta que vai e
+volta é o mesmo incidente, sem nova notificação ([D-66](decisoes.md)). Cada rodada manda no
+máximo 10 notificações em até 15 s; o resto sai na seguinte. Com o banco fora por mais de
 60 s, a notificação `database_unavailable` sai sem depender do banco ([D-60](decisoes.md)):
 
 - `ALERT_WEBHOOK_FORMAT=text`: texto puro, por exemplo `https://ntfy.sh/<tópico-secreto>`;

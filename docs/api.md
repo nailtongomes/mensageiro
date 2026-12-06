@@ -19,7 +19,10 @@ objetos em JSON na célula; `sep=;` para o Excel em português). Até 5.000 linh
 (ex.: `current_source_version`). Os de autenticação, permissão, rota e limite (`401`, `403`,
 `404`, `429`) também trazem `detail`, o formato antigo. Erro de validação (`422`) segue o formato
 do FastAPI (`detail` com a lista). Texto com NUL (`\u0000`) em `url`, `user_id` ou `labels` é
-recusado (`422`), e corpo acima de `MAX_BODY_BYTES` responde `413`, com ou sem `Content-Length`.
+recusado (`422`), assim como `url` com espaço ou caractere de controle (`\r`, `\n`, `\t`,
+`\x7f`). Corpo acima de `MAX_BODY_BYTES` responde `413`, com ou sem `Content-Length`, e corpo que
+não chega inteiro em `HTTP_BODY_TIMEOUT_SECONDS` (30 s) responde `408 request_timeout`
+([D-70](decisoes.md)). Texto com surrogate solto (`\ud800`) responde `400` com mensagem clara.
 
 Timestamps são inteiros em **milissegundos desde a época (UTC)**. A documentação interativa
 fica em `/docs` (OpenAPI).
@@ -258,7 +261,7 @@ envio), `retrying` (pendente com falha), `delivered`, `expired:ttl`, `expired:ma
 | Filtro | Exemplo |
 |---|---|
 | `status` (repetível ou separado por vírgula) | `status=pending,expired` |
-| `situation` (repetível ou por vírgula; `expired` casa os dois motivos) | `situation=retrying,expired` |
+| `situation` (repetível ou por vírgula; `expired` casa todos os motivos: `ttl`, `max_attempts`, `gone`, `undecryptable`) | `situation=retrying,expired` |
 | `user_id` | `user_id=42` |
 | `url_prefix` (com esquema e host, também filtra pelo host indexado) | `url_prefix=https://api.cliente.com/hooks` |
 | `terminal` | `terminal=true` |
@@ -487,7 +490,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.2.1 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.3.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -531,8 +534,8 @@ descarte depois de revisar. O alerta `ingest_invalid` acende enquanto houver inv
 
 Quem erra o token fica **em observação** desde a primeira tentativa: alerta `auth_failures` e
 lista na aba Bloqueios. O banimento automático só vem com 50 tentativas erradas em 24 horas
-(`MENSAGEIRO_AUTH_BAN_MAX_FAILURES`, `MENSAGEIRO_AUTH_BAN_WINDOW_SECONDS`; `0` só observa) e
-vale **até alguém remover** ([D-51 e D-58](decisoes.md)). Antes disso dá para corrigir o token
+(`MENSAGEIRO_AUTH_BAN_MAX_FAILURES`, `MENSAGEIRO_AUTH_BAN_WINDOW_SECONDS`; `0` desliga só o
+automático) e vale **até alguém remover** ([D-51, D-58 e D-68](decisoes.md)). Antes disso dá para corrigir o token
 na origem, dispensar ou banir à mão. O IP banido recebe `403` com `{"error": "ip_banned"}` em
 tudo, menos `/health` e `/ready`. Contam o token errado em qualquer rota e o token de ingestão
 errado; a falta de token não conta.
@@ -600,6 +603,7 @@ Exemplo: [`examples/receiver_flask.py`](../examples/receiver_flask.py).
 
 Ver [observabilidade.md](observabilidade.md): `GET /v1/stats/summary`, `GET /v1/stats/groups`,
 `GET /v1/alerts`, `GET /v1/spool`, `GET /metrics`, `GET /health` e `GET /ready`.
+`/v1/stats/summary` e `/v1/alerts` podem estar até `STATS_CACHE_SECONDS` (5 s) atrasados.
 
 ## Retenção
 

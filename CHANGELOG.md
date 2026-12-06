@@ -11,6 +11,64 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.3.0] - 2026-12-06
+
+Estabilidade (D-63 a D-70) e a issue #22. Tem migration (`0006`: índice em
+`revision_created_at` e coluna `alert_state.notified_severity`), aplicada na partida.
+
+### Corrigido
+
+- **Uma entrega com secret que não decifra travava todas as outras** (D-63), inclusive as novas.
+  Agora ela vira `expired:undecryptable`, com alerta crítico `undecryptable`, e o `/retry`
+  reabre depois de restaurar a chave.
+- **Um destino com DNS lento atrasava as entregas de todos** (D-65): o worker fala com o banco
+  por threads próprias.
+- **PostgreSQL: deadlock entre o worker e a ingestão** (D-65), que mandava PUTs para o spool.
+- **Reenvio do que já tinha sido entregue** enquanto a gravação do resultado estava em backoff
+  (D-65).
+- **PostgreSQL: conexão meio aberta pendurava o worker em silêncio** (D-65): keepalive, prazo de
+  lock e de comando nas escritas do worker (`DB_STATEMENT_TIMEOUT_SECONDS`).
+- **PostgreSQL: pool de conexões menor que o de threads** fazia o banco saudável parecer fora
+  (PUTs no spool, leituras `503`).
+- **SQLite: o checkpoint a cada 5 min travava as gravações por até 5 s**; agora é `PASSIVE`.
+- **Desligamento passava de 30 s** e o Docker matava o processo com entregas em voo (D-69).
+- **Partida com o banco fora entrava em laço de reinício** (D-69): tenta de novo por até 120 s.
+- **Worker do `serve` que caía parava as entregas em silêncio** (D-67): agora é reiniciado, e
+  `/ready` responde `503 worker_down` enquanto isso.
+- **Tempestade de alertas**: alerta que oscila gerava dezenas de notificações (D-66).
+- **Memória da observação de banimentos sem limite** (D-68).
+- **Banimento manual sem efeito com `AUTH_BAN_MAX_FAILURES=0`** (D-68).
+- **`/health` esperava atrás de leituras lentas** e o healthcheck falhava com o serviço saudável.
+- **Caddy respondia `502` a cada reinício ou atualização**: agora espera até 30 s.
+- **Slowloris derrubava a API sem token** (issue #22, D-70): prazos de leitura no Caddy e `408`
+  para corpo que não chega.
+- URL com espaço ou caractere de controle era aceita (`422` agora); surrogate solto mostrava o
+  erro interno do codec.
+- Resumo e alertas varriam as tabelas inteiras a cada 10 s por aba aberta do painel.
+- Spool: erro de disco cheio aparecia no log como "no transaction is active".
+- A imagem de uma release nova podia vir sem as correções do Debian (camada em cache).
+- Testes do PostgreSQL instáveis (uma thread de um teste escrevia no seguinte).
+
+### Alterado
+
+- **SQLite com `synchronous=FULL` por padrão** (D-64): um `201` sobrevive a queda de energia.
+  `SQLITE_SYNCHRONOUS=NORMAL` volta ao comportamento antigo.
+- Alerta só é dado como resolvido depois de 5 min ausente (`ALERT_RESOLVE_SECONDS`), e a piora só
+  notifica acima da gravidade já avisada (D-66).
+- `/v1/stats/summary` e `/v1/alerts` com cache de 5 s (`STATS_CACHE_SECONDS`).
+- Compose: `stop_grace_period` de 60 s (inclusive no PostgreSQL); no PostgreSQL, o worker usa o
+  volume `api-data`. Caddyfiles com `lb_try_duration` e prazos de leitura.
+- Trivy: erro da ferramenta não conta como vulnerabilidade; `timeout-minutes` em todos os jobs.
+
+### Adicionado
+
+- Variáveis `SQLITE_SYNCHRONOUS`, `DB_STATEMENT_TIMEOUT_SECONDS`, `STARTUP_DB_WAIT_SECONDS`,
+  `HTTP_BODY_TIMEOUT_SECONDS`, `ALERT_RESOLVE_SECONDS` e `STATS_CACHE_SECONDS`.
+- Alerta `undecryptable`; situação `expired:undecryptable`.
+- Métricas `mensageiro_worker_running`, `mensageiro_worker_crashes_total` e
+  `mensageiro_http_body_timeouts_total`.
+- `/ready` com `worker`, `spool_pending` e `ingest_db_failure_at`.
+
 ## [1.2.1] - 2026-12-06
 
 Revisão do serviço (D-60 a D-62). Sem migration. A 1.2.0 não chegou a ser publicada: a 1.2.1
@@ -158,7 +216,8 @@ Primeira versão para produção (caso FlaskHub). Reúne os PRs #7 a #14 e a iss
 - Imagem base `python:3.13.18-slim-trixie` e `uv 0.11.33` fixados; compose de exemplo e de
   deploy usam `ghcr.io/nailtongomes/mensageiro:1.0.0` em vez de `latest`.
 
-[Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.2.0...HEAD
+[Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/nailtongomes/mensageiro/compare/v1.2.1...v1.3.0
 [1.2.1]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.2.1
 [1.2.0]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.2.0
 [1.1.0]: https://github.com/nailtongomes/mensageiro/compare/v1.0.0...v1.1.0

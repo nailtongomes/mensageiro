@@ -717,7 +717,7 @@ async function loadBans() {
   const r = await api("/v1/bans");
   $("ban-badge").textContent = (r.items.length + r.watching.length) || "";
   const hours = Math.round(r.window_seconds / 360) / 10;
-  $("ban-limit").textContent = r.enabled ? `${r.max_failures} tentativas em ${hours} h` : "desligado: MENSAGEIRO_AUTH_BAN_MAX_FAILURES=0";
+  $("ban-limit").textContent = r.enabled ? `${r.max_failures} tentativas em ${hours} h` : "automático desligado (MENSAGEIRO_AUTH_BAN_MAX_FAILURES=0); o manual vale";
   const watch = r.watching.map((x) => h("tr", {},
     h("td", {}, dt(x.last_at)), h("td", {}, x.ip),
     h("td", { class: "num" }, x.ban_at ? `${x.failures}/${x.ban_at}` : `${x.failures} (isento)`),
@@ -731,7 +731,7 @@ async function loadBans() {
     h("td", {}, dt(x.banned_at)), h("td", {}, x.ip), h("td", { class: "num" }, x.failures),
     h("td", {}, x.last_route || ""), h("td", { class: "muted", title: x.user_agent || "" }, x.user_agent || ""),
     h("td", { class: "actions-cell write" }, h("button", { onclick: () => unban(x.ip) }, "Remover banimento"))));
-  const empty = r.enabled ? "Nenhum IP banido." : "Banimento desligado (MENSAGEIRO_AUTH_BAN_MAX_FAILURES=0).";
+  const empty = "Nenhum IP banido.";
   $("bans").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 6, class: "empty" }, empty))]));
 }
 async function banNow(ip) {

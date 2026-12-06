@@ -599,3 +599,133 @@ Também nesta revisão, sem mudar contrato:
 - Não feito: com token errado **e** JSON inválido, a resposta é `422` (o FastAPI lê o corpo antes
   da autenticação) e não conta para o banimento. Não dá acesso a nada; mudar exigiria tirar a
   autenticação das dependências do FastAPI.
+
+## Estabilidade (versão 1.3.0)
+
+Revisão de estabilidade em três frentes (entrega e banco, processo da API, deploy e CI), mais a
+issue #22 (teste de ponta a ponta da 1.2.1). Cada achado foi reproduzido ou lido no código antes
+de corrigir.
+
+**D-63. Entrega que não decifra é encerrada; as outras seguem.** Uma revisão cujo secret ou
+campos protegidos não decifram com `MENSAGEIRO_ENCRYPTION_KEYS` (chave removida, `.env` perdido,
+volume recriado com o banco restaurado) derrubava a reserva inteira, sempre na mesma linha:
+nenhuma entrega saía, nem as novas, e `/ready` dizia `ready`. Agora a reserva encerra essa
+revisão como `expired` com motivo `undecryptable` (situação `expired:undecryptable`), sem
+tentativa e sem envio, e segue com as outras. O `last_error` explica a causa (nunca o secret), o
+alerta crítico `undecryptable` acende por 24 h e o worker avisa no log, na partida, se uma
+amostra de pendentes não decifra (sem recusar a partida). Depois de pôr a chave antiga de volta
+na lista, o `/retry` reabre. No link compartilhado e no texto do relatório (D-33), o cliente vê
+só "falha interna do serviço; nada foi enviado".
+
+**D-64. SQLite com `synchronous=FULL` por padrão.** Com `NORMAL`, o WAL resiste a uma queda do
+processo, mas numa queda de energia ou do kernel um `201` já respondido podia sumir, contrariando
+a D-03. O banco principal passa a fazer `fsync` a cada commit, como o spool. O commit em grupo
+(D-35) divide esse custo entre os PUTs: no smoke (4 vCPU, disco local), a diferença ficou dentro
+do ruído entre execuções. `MENSAGEIRO_SQLITE_SYNCHRONOUS=NORMAL` continua possível, por escolha
+explícita.
+
+**D-65. Escritas do worker: ordem da ingestão, prazo no PostgreSQL e sem reenvio no backoff.**
+Complementa a D-47 e a D-62.
+
+- O worker grava resultados e devolve reservas na ordem (chave, id), a mesma em que a ingestão
+  trava as linhas. Antes, o PostgreSQL abortava uma das transações por deadlock; quando a vítima
+  era a ingestão, o lote ia para o spool.
+- Reserva, gravação, devolução e heartbeat no PostgreSQL têm `lock_timeout` e
+  `statement_timeout` (`DB_STATEMENT_TIMEOUT_SECONDS`, 30 s), e as conexões têm keepalive de TCP
+  e `tcp_user_timeout`. Uma conexão meio aberta ou um lock esquecido pendurava o worker em
+  silêncio; agora vira "banco indisponível" com backoff. Manutenção, recifragem, backup e
+  migrations ficam sem esse prazo: podem levar mais e já trabalham em lotes.
+- O worker não reserva de novo uma entrega cujo resultado ainda espera gravação. Com a gravação
+  em backoff por mais que a reserva, ele reenviava o que o destino já tinha confirmado (3 envios
+  no teste). Outro worker ainda pode reenviar depois que a reserva expira: é o at-least-once da
+  D-06.
+- O worker fala com o banco por threads próprias, separadas das que resolvem nomes. Um destino
+  com DNS lento ocupava as threads padrão e atrasava em segundos a gravação e a reserva de todos
+  os outros destinos.
+- O pool de conexões cobre as threads da API, os escritores da ingestão, o worker e uma folga.
+  Com 10 + 10 conexões para 40 threads, o pool esgotado (com o banco saudável) parecia banco
+  fora: PUTs iam para o spool e leituras respondiam `503`.
+
+**D-66. Alerta resolvido só depois de 5 minutos ausente; piora só acima do já avisado.** Um
+alerta que sumia por uma rodada era apagado e notificado como resolvido; quando voltava, disparava
+de novo, sem respeitar `ALERT_REPEAT_SECONDS`. A regra da 1.2.1 ("piorou, avisa na hora") também
+avisava a cada vaivém entre aviso e crítico. Medimos 30 notificações em 10 minutos com repetição
+configurada para 6 h. Agora:
+
+- o "resolvido" só sai depois de `ALERT_RESOLVE_SECONDS` (300) sem o alerta. Se ele voltar antes,
+  é o mesmo incidente (mesmo `since`), sem novo "disparou";
+- a piora notifica na hora só quando passa da gravidade já avisada. Voltar a um nível já avisado
+  espera a repetição;
+- cada rodada envia no máximo 10 notificações em até 15 s e para no primeiro erro de rede; o
+  resto sai na rodada seguinte. Um webhook de alertas fora do ar segurava a rodada de manutenção
+  (prune, backup, canário) por N × 10 s.
+
+**D-67. Worker do `serve` supervisionado; `/ready` responde `503 worker_down`.** Se o laço do
+worker levantava uma exceção, as entregas paravam em silêncio, e com elas a manutenção e os
+alertas, que rodam dentro do worker. `/health` e `/ready` continuavam ok. Agora a API registra a
+queda (log, `mensageiro_worker_crashes_total`) e sobe um worker novo depois de 1 s, 2 s, 4 s...
+até 60 s. Enquanto ele está fora, `/ready` responde `503` com `reason: worker_down`. É a única
+exceção à regra de que `/ready` informa se o serviço **aceita** pedidos (nota da 1.2.0): com o
+SQLite só travado e o spool ativo, continua `ready`. O corpo do `/ready` ganhou `worker`, `spool_pending` e
+`ingest_db_failure_at`. `/health` responde no laço de eventos, sem esperar o pool de threads.
+
+**D-68. O banimento manual vale sempre; a observação tem limite.** Complementa a D-51 e a D-58.
+Com `AUTH_BAN_MAX_FAILURES=0`, `POST /v1/bans/{ip}` respondia `201` e não bloqueava nada. Agora
+`0` desliga só o banimento **automático**; o manual e a releitura do banco continuam. Um
+banimento automático que não foi gravado (banco fora) continua valendo no processo e é gravado
+na releitura seguinte; antes, sumia quando o banco voltava. A observação guarda no máximo 10 mil
+IPs (sai o mais antigo) e no máximo `AUTH_BAN_MAX_FAILURES` instantes por IP. Antes, 100 mil IPs
+ocupavam 107 MB (o limite do container é 256 MiB), e cada token errado reconstruía a tabela
+inteira no laço de eventos.
+
+**D-69. Desligamento dentro de 30 s; partida espera o banco.** O uvicorn esperava as conexões
+HTTP (até 25 s) e só depois o worker drenava (até 20 s), reservando entregas novas nesse meio
+tempo. Com 30 s de `stop_grace_period`, o Docker matava o processo (`exit 137`) com resultados em
+voo. Agora, no sinal, o worker para de reservar na hora e drena junto com as conexões, cada um
+com `SHUTDOWN_GRACE_SECONDS` (20 s). Depois fecham a ingestão e o spool, que espera até 5 s a
+consolidação em andamento. Os compose dão 60 s de margem, inclusive ao PostgreSQL. Na partida,
+com o banco fora (ex.: o Docker reinicia tudo junto depois de um reboot e ignora o
+`depends_on`), a API e o worker tentam de novo por até `STARTUP_DB_WAIT_SECONDS` (120 s), em vez
+de entrar em laço de reinício.
+
+**D-70. Proxy reverso obrigatório em produção; prazos de leitura.** Issue #22, B1: 1.500
+conexões mandando o cabeçalho aos poucos (slowloris) ocupavam as vagas do uvicorn, que não tem
+prazo de cabeçalho, e tudo respondia `503`, sem token. Os Caddyfiles de `deploy/` trazem prazos
+(`read_header` 10 s, `read_body` 60 s, `write` e `idle` 2 min), e com eles o `/health` seguiu
+respondendo durante o ataque. O `read_body` fica acima dos 30 s de espera num reinício. Os
+Caddyfiles também repetem por até 30 s o que não conseguiu conectar no mensageiro
+(`lb_try_duration`): reinício e atualização sem `502`. No próprio mensageiro, o corpo que não
+chega em `HTTP_BODY_TIMEOUT_SECONDS` (30 s) recebe `408`. A porta do mensageiro não deve ser
+publicada; os exemplos com `docker run -p` usam `127.0.0.1`. O limite de tamanho de cabeçalho
+fica com o proxy: o httptools, padrão do uvicorn, não aplica o do h11.
+
+Também nesta versão, sem mudar contrato:
+
+- O PUT, o lote, a ingestão e o smoke recusam (`422`) `url` com espaço ou caractere de controle
+  (issue #22, N2): `\r\n` chegava ao destino como parte do caminho, e o espaço falhava no DNS
+  para sempre. Surrogate solto responde `400` com mensagem clara, sem o texto interno do codec.
+- SQLite: o checkpoint de rotina é `PASSIVE`. O `TRUNCATE` a cada 5 min esperava os leitores e
+  travava as gravações por até 5 s (os PUTs iam para o spool); agora só roda com o WAL acima de
+  64 MiB, com espera de 100 ms. O vacuum incremental e o `optimize` entram na fila de escrita.
+- Resumo e alertas usam índices (migration `0006`: índice em `revision_created_at` e
+  `alert_state.notified_severity`). Antes, varriam as tabelas inteiras a cada 10 s por aba aberta
+  do painel. `/v1/stats/summary` e `/v1/alerts` têm cache de `STATS_CACHE_SECONDS` (5 s).
+- Spool: um `COMMIT` que falha (disco cheio) não é mais escondido por um `ROLLBACK` sem transação
+  no log (issue #22, N4). A consolidação roda em thread própria.
+- Imagem: o `apt-get upgrade` roda de novo a cada release (`APT_REFRESH`), em vez de vir do
+  cache, e uma falha do `apt` derruba o build. Trivy: um erro da própria ferramenta não conta
+  mais como vulnerabilidade, e o banco de vulnerabilidades vem do `mirror.gcr.io`. Todos os jobs
+  têm `timeout-minutes`.
+- Compose do PostgreSQL: o worker usa o volume `api-data`, em vez de um volume anônimo por
+  container, e os alertas de spool e de disco dele passam a ver o volume real.
+- Avaliado e **não adotado** da issue #22:
+  - B3, banimento automático desligado por padrão: a D-58 fixou 50 tentativas em 24 h de
+    propósito. Com a D-68, quem preferir `AUTH_BAN_MAX_FAILURES=0` tem o banimento manual
+    funcionando.
+  - N3, destino bloqueado no envio como falha final: a D-57 manda seguir a política de
+    retentativa, como qualquer falha de conexão; o DNS pode voltar ao normal.
+  - N7, `200` com corpo lento contando como entregue: o status chegou, e é ele que confirma (D-07).
+  - N1, `/ready` com o banco só travado: continua `ready` (ver a nota da 1.2.0 acima); entram só o
+    caso `worker_down` (D-67) e os campos informativos.
+- Fica para depois: a reserva por destino (o custo da reserva cresce com o acúmulo de um destino
+  saturado) e a release que promove a imagem já testada, em vez de construir outra.

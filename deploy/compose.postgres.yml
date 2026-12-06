@@ -31,7 +31,7 @@ services:
 
   api:
     logging: *logging
-    image: ghcr.io/nailtongomes/mensageiro:1.2.1
+    image: ghcr.io/nailtongomes/mensageiro:1.3.0
     command: ["api"]
     restart: unless-stopped
     env_file: .env
@@ -58,7 +58,7 @@ services:
 
   worker:
     logging: *logging
-    image: ghcr.io/nailtongomes/mensageiro:1.2.1
+    image: ghcr.io/nailtongomes/mensageiro:1.3.0
     command: ["worker"]
     restart: unless-stopped
     env_file: .env
