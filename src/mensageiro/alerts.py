@@ -13,7 +13,7 @@ from sqlalchemy import case, delete, func, insert, or_, select, update
 from . import __version__
 from .backup import AutoBackup
 from .hashing import canary_key, mask_urls
-from .repository import EXPIRED, PENDING, Filters
+from .repository import EXPIRED, PENDING, UNDECRYPTABLE, Filters
 from .schema import alert_state, attempts, webhooks
 from .stats import Stats
 from .upkeep import config_warnings, disk_status
@@ -155,6 +155,22 @@ class Alerts:
                     f"{expired_recent} webhooks expiraram sem confirmação nas últimas 24h. "
                     "Use /retry para reabrir se ainda fizer sentido.",
                     value=expired_recent,
+                    threshold=0,
+                )
+            )
+
+        undecryptable = self._count_undecryptable_since(now - 86_400_000)
+        if undecryptable:
+            alerts.append(
+                Alert(
+                    "undecryptable",
+                    "critical",
+                    "Entregas encerradas: segredo não decifra",
+                    f"{undecryptable} entregas encerradas nas últimas 24h: segredo não decifra "
+                    "com MENSAGEIRO_ENCRYPTION_KEYS (chave removida ou trocada). Nada foi "
+                    "enviado. Restaure a chave antiga na lista (depois da atual) e reabra com "
+                    "/retry as de GET /v1/webhooks?situation=expired:undecryptable.",
+                    value=undecryptable,
                     threshold=0,
                 )
             )
@@ -383,6 +399,19 @@ class Alerts:
             return int(
                 conn.execute(
                     select(func.sum(case((webhooks.c.status == EXPIRED, 1), else_=0))).where(*conds)
+                ).scalar()
+                or 0
+            )
+
+    def _count_undecryptable_since(self, since: int) -> int:
+        with self.db.read() as conn:
+            return int(
+                conn.execute(
+                    select(func.count()).where(
+                        webhooks.c.status == EXPIRED,
+                        webhooks.c.finish_reason == UNDECRYPTABLE,
+                        webhooks.c.finished_at >= since,
+                    )
                 ).scalar()
                 or 0
             )

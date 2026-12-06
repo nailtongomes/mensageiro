@@ -247,8 +247,15 @@ class Spool:
                     )
                     ids.append(int(cur.lastrowid or 0))
                 own.conn.execute("COMMIT")
-            except BaseException:
-                own.conn.execute("ROLLBACK")
+            except BaseException as exc:
+                # COMMIT que falha (disco cheio) já desfez a transação no SQLite: um ROLLBACK
+                # aqui levantava "no transaction is active" e escondia o erro real no log.
+                if own.conn.in_transaction:
+                    try:
+                        own.conn.execute("ROLLBACK")
+                    except sqlite3.Error as rollback_exc:
+                        log.warning("ROLLBACK do spool falhou: %s", rollback_exc)
+                log.error("gravação no spool falhou: %s", exc)
                 raise
             self._pending += len(ids)
         if self.on_spooled:

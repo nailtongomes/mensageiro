@@ -33,6 +33,14 @@ class Settings(BaseSettings):
     db_pool_timeout_seconds: float = 1.0
     # Espera máxima de um PUT pelo banco principal antes de ir para o spool local.
     ingest_db_timeout_ms: int = 5_000
+    # PostgreSQL: limite de lock e de execução das escritas do worker (reserva, resultado,
+    # devolução, heartbeat). Sem ele, uma escrita presa num lock ou numa conexão morta segurava
+    # o worker sem prazo. 0 desliga. Manutenção, recifragem e migrations não usam este limite.
+    db_statement_timeout_seconds: float = Field(default=30.0, ge=0)
+    # SQLite: FULL (padrão) faz o fsync do WAL a cada commit; o 200/201 vale mesmo com queda de
+    # energia (D-01, D-03). NORMAL é mais rápido, mas os últimos commits podem sumir numa queda
+    # do sistema (não do processo).
+    sqlite_synchronous: Literal["FULL", "NORMAL"] = "FULL"
     # Spool local: aceita PUTs com o banco principal travado ou fora do ar.
     spool_enabled: bool = True
     spool_dir: Path | None = None  # padrão: <DATA_DIR>/spool
@@ -249,6 +257,11 @@ class Settings(BaseSettings):
     def _csv(cls, value: object) -> object:
         return _split_csv(value)
 
+    @field_validator("sqlite_synchronous", mode="before")
+    @classmethod
+    def _synchronous(cls, value: object) -> object:
+        return value.strip().upper() if isinstance(value, str) else value
+
     @field_validator("alert_webhook_format")
     @classmethod
     def _fmt(cls, value: str) -> str:
@@ -307,6 +320,31 @@ class Settings(BaseSettings):
     @property
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")
+
+    @property
+    def threadpool_threads(self) -> int:
+        """Threads das rotas síncronas da API: THREADPOOL_SIZE ou 8 (SQLite) / 40 (PostgreSQL)."""
+        return self.threadpool_size or (8 if self.is_sqlite else 40)
+
+    @property
+    def ingest_writer_threads(self) -> int:
+        """Escritores da ingestão (D-35): INGEST_WRITERS ou 1 (SQLite) / 4 (PostgreSQL)."""
+        return self.ingest_writers or (1 if self.is_sqlite else 4)
+
+    @property
+    def db_pool_max_connections(self) -> int:
+        """Conexões que um processo pode precisar ao mesmo tempo: rotas síncronas, escritores
+        da ingestão, worker, consolidador do spool, releitura dos banimentos e folga.
+
+        O pool (``DB_POOL_SIZE`` fixas + excedentes) cobre esse total. Antes eram 10 + 10 com
+        40 threads: com o banco saudável, a 21ª requisição simultânea esperava conexão por
+        ``DB_POOL_TIMEOUT_SECONDS`` e o PUT ia para o spool como se o banco tivesse caído.
+        """
+        worker_threads = 6  # executor próprio do worker (worker.WORKER_DB_THREADS)
+        background = 2  # consolidador do spool e releitura dos banimentos
+        margin = 4  # manutenção com o lock de líder, alertas, chamadas aninhadas
+        needed = self.threadpool_threads + self.ingest_writer_threads + worker_threads
+        return max(2 * self.db_pool_size, needed + background + margin)
 
     @property
     def backup_path(self) -> Path:

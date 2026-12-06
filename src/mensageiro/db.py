@@ -95,19 +95,29 @@ class Database:
             yield conn
 
     @contextmanager
-    def write(self, bounded: bool = False) -> Iterator[Connection]:
+    def write(self, bounded: bool = False, timed: bool = False) -> Iterator[Connection]:
         """Transação de escrita. No SQLite usa BEGIN IMMEDIATE para evitar upgrade de lock.
 
         ``bounded=True`` (ingestão): espera no máximo ``INGEST_DB_TIMEOUT_MS`` por locks e pela
         execução; ao estourar, levanta erro e o PUT vai para o spool em vez de travar.
+
+        ``timed=True`` (escritas curtas do worker: reserva, resultado, devolução, heartbeat): no
+        PostgreSQL, ``lock_timeout`` e ``statement_timeout`` de ``DB_STATEMENT_TIMEOUT_SECONDS``.
+        Ao estourar, o worker trata como banco indisponível (backoff). No SQLite a espera já é
+        limitada pelo ``busy_timeout`` e pela fila de escrita.
         """
         timeout_ms = self.settings.ingest_db_timeout_ms
         if not self.is_sqlite:
+            limit_ms = 0
+            if bounded:
+                limit_ms = int(timeout_ms)
+            elif timed:
+                limit_ms = int(self.settings.db_statement_timeout_seconds * 1000)
             with self.engine.connect() as conn, conn.begin():
-                if bounded:
+                if limit_ms > 0:
                     conn.exec_driver_sql(
-                        f"SET LOCAL lock_timeout = {int(timeout_ms)}; "
-                        f"SET LOCAL statement_timeout = {int(timeout_ms)}"
+                        f"SET LOCAL lock_timeout = {limit_ms}; "
+                        f"SET LOCAL statement_timeout = {limit_ms}"
                     )
                 yield conn
             return
@@ -164,7 +174,7 @@ def make_engine(settings: Settings) -> Engine:
                 "timeout": settings.sqlite_busy_timeout_ms / 1000,
             },
             pool_size=settings.db_pool_size,
-            max_overflow=settings.db_pool_size,
+            max_overflow=_pool_overflow(settings),
         )
         _setup_sqlite(engine, settings)
         return engine
@@ -173,11 +183,32 @@ def make_engine(settings: Settings) -> Engine:
     return create_engine(
         url,
         pool_size=settings.db_pool_size,
-        max_overflow=settings.db_pool_size,
+        max_overflow=_pool_overflow(settings),
         pool_pre_ping=True,
         pool_timeout=settings.db_pool_timeout_seconds,
-        connect_args={"connect_timeout": max(1, int(settings.db_connect_timeout_seconds))},
+        connect_args=pg_connect_args(settings),
     )
+
+
+def _pool_overflow(settings: Settings) -> int:
+    """Excedentes do pool: com as fixas, cobrem todas as threads que usam o banco no processo
+    (``Settings.db_pool_max_connections``). Pool esgotado com o banco saudável não pode parecer
+    queda do banco (PUT no spool, 503)."""
+    return max(0, settings.db_pool_max_connections - settings.db_pool_size)
+
+
+def pg_connect_args(settings: Settings) -> dict[str, Any]:
+    """Parâmetros do libpq. Keepalive de TCP e ``tcp_user_timeout``: uma conexão que morreu sem
+    aviso (failover, NAT, firewall que derruba conexão parada) dá erro em ~30 s, em vez de
+    deixar a thread esperando a resposta pelo tempo de retransmissão do kernel (~15 min)."""
+    return {
+        "connect_timeout": max(1, int(settings.db_connect_timeout_seconds)),
+        "keepalives": 1,
+        "keepalives_idle": 30,
+        "keepalives_interval": 10,
+        "keepalives_count": 3,
+        "tcp_user_timeout": 30_000,  # ms: dado enviado e não confirmado por 30 s derruba
+    }
 
 
 def _setup_sqlite(engine: Engine, settings: Settings) -> None:
@@ -189,7 +220,9 @@ def _setup_sqlite(engine: Engine, settings: Settings) -> None:
         # auto_vacuum só tem efeito em banco recém-criado (antes da primeira tabela).
         cur.execute("PRAGMA auto_vacuum=INCREMENTAL")
         cur.execute("PRAGMA journal_mode=WAL")
-        cur.execute("PRAGMA synchronous=NORMAL")
+        # FULL (padrão): o commit só volta depois do fsync do WAL; o 200/201 sobrevive a uma
+        # queda de energia (D-01, D-03), como o spool. NORMAL só por escolha explícita.
+        cur.execute(f"PRAGMA synchronous={settings.sqlite_synchronous}")
         cur.execute("PRAGMA foreign_keys=ON")
         cur.execute(f"PRAGMA busy_timeout={int(settings.sqlite_busy_timeout_ms)}")
         cur.close()

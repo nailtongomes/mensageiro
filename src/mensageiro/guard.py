@@ -11,15 +11,20 @@ A URL de entrega vem do cliente. Sem este bloqueio, ``http://postgres:5432`` ou
   resolver para um IP público no ``PUT`` e para um interno na hora do envio).
 
 Com proxy de saída (``HTTPS_PROXY``) quem resolve o nome é o proxy; vale só o bloqueio no ``PUT``.
+
+A resolução roda num executor próprio, e consultas simultâneas ao mesmo nome compartilham uma só
+chamada. Um destino com DNS lento (servidor de nomes fora) ocupa uma thread, e não o executor
+padrão do laço inteiro, que antes também atendia as gravações do worker no banco.
 """
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-import anyio
 import httpcore
 import httpx
 
@@ -74,12 +79,37 @@ class BlockedDestination(httpcore.ConnectError):
 class GuardedBackend(httpcore.AsyncNetworkBackend):
     """Resolve, confere e conecta no IP conferido (o TLS usa o nome original)."""
 
-    def __init__(self, inner: httpcore.AsyncNetworkBackend | None = None) -> None:
+    def __init__(
+        self, inner: httpcore.AsyncNetworkBackend | None = None, resolver_threads: int = 8
+    ) -> None:
         self.inner = inner or httpcore.AnyIOBackend()
+        self._resolver = ThreadPoolExecutor(
+            max_workers=max(1, resolver_threads), thread_name_prefix="mensageiro-dns"
+        )
+        self._lookups: dict[tuple[str, int], asyncio.Future[Any]] = {}
 
     async def resolve(self, host: str, port: int) -> list[str]:
-        infos = await anyio.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        key = (host, port)
+        future = self._lookups.get(key)
+        if future is None:
+            # Uma consulta por nome, por mais envios que esperem por ele.
+            loop = asyncio.get_running_loop()
+            future = loop.run_in_executor(self._resolver, _getaddrinfo, host, port)
+            self._lookups[key] = future
+
+            def _done(f: asyncio.Future[Any]) -> None:
+                if self._lookups.get(key) is f:
+                    del self._lookups[key]
+                if not f.cancelled():
+                    f.exception()  # marca como lida mesmo se todos os envios desistiram
+
+            future.add_done_callback(_done)
+        # shield: o timeout de um envio não cancela a consulta que outros esperam.
+        infos = await asyncio.shield(future)
         return list(dict.fromkeys(str(info[4][0]) for info in infos))
+
+    def close(self) -> None:
+        self._resolver.shutdown(wait=False, cancel_futures=True)
 
     async def connect_tcp(
         self,
@@ -125,10 +155,22 @@ class GuardedTransport(httpx.AsyncHTTPTransport):
 
     def __init__(self, limits: httpx.Limits, backend: httpcore.AsyncNetworkBackend | None = None):
         super().__init__(limits=limits)
+        # Nomes diferentes resolvem em paralelo até o número de conexões; o mesmo nome, uma vez.
+        self._backend = GuardedBackend(backend, resolver_threads=limits.max_connections or 32)
         self._pool = httpcore.AsyncConnectionPool(
             ssl_context=httpx.create_ssl_context(),
             max_connections=limits.max_connections,
             max_keepalive_connections=limits.max_keepalive_connections,
             keepalive_expiry=limits.keepalive_expiry,
-            network_backend=GuardedBackend(backend),
+            network_backend=self._backend,
         )
+
+    async def aclose(self) -> None:
+        try:
+            await super().aclose()
+        finally:
+            self._backend.close()
+
+
+def _getaddrinfo(host: str, port: int) -> list[Any]:
+    return socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)

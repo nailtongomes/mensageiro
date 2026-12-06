@@ -13,6 +13,7 @@ from .repository import (
     DELIVERED,
     EXPIRED,
     PENDING,
+    UNDECRYPTABLE_ERROR,
     Filters,
     Repository,
     situation_expr,
@@ -51,7 +52,9 @@ def _item_text(item: dict[str, Any], tz: timezone) -> str:
     ref = item["key"] + (f" ({item['event']})" if item.get("event") else "")
     when = _fmt_time(item["at"], tz)
     kind = item["kind"]
-    if kind == "expired":
+    if kind == "expired" and item.get("detail") == UNDECRYPTABLE_ERROR:
+        what = "não enviado por uma falha interna do nosso serviço"  # nada de chave ou config
+    elif kind == "expired":
         attempts = item.get("attempts") or 0
         what = (
             f"não confirmado pelo seu endpoint após {attempts} "

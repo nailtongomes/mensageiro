@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import logging
 import secrets
 import time
 from collections import Counter, deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, TypeVar
 
 import httpx
 
@@ -24,6 +27,13 @@ from .testrun import delay_seconds, is_test_url, simulate
 log = logging.getLogger(__name__)
 
 HEARTBEAT_SECONDS = 10.0
+# Threads do executor próprio do worker para o banco: reserva/devolução, gravação de resultados,
+# heartbeat e manutenção rodam cada uma em sequência; o resto é folga. Fora do executor padrão
+# do laço, que a resolução de nomes do httpx/anyio usa: DNS lento de um destino ocupava todas as
+# threads e parava reserva e gravação de todos (Settings.db_pool_max_connections conta estas).
+WORKER_DB_THREADS = 6
+
+T = TypeVar("T")
 
 
 def user_agent(configured: str) -> str:
@@ -84,6 +94,10 @@ class Worker:
         self._results: list[tuple[Claim, AttemptResult, asyncio.Future[str]]] = []
         self._results_ready = asyncio.Event()
         self._claim_failures = 0
+        # Entregas com resultado ainda não gravado (id -> quantas). Ficam fora da reserva: com a
+        # gravação em backoff a reserva expira, e reservar de novo reenviaria o que já deu certo.
+        self._unrecorded: Counter[int] = Counter()
+        self._db_executor: ThreadPoolExecutor | None = None
 
     def notify(self) -> None:
         """Acorda o loop (chamado pela API no modo ``serve`` após um PUT)."""
@@ -96,6 +110,31 @@ class Worker:
     @property
     def in_flight(self) -> int:
         return len(self._inflight)
+
+    async def _db(self, fn: Callable[..., T], *args: Any) -> T:
+        """Chamada bloqueante ao banco no executor próprio do worker."""
+        if self._db_executor is None:
+            self._db_executor = ThreadPoolExecutor(
+                max_workers=WORKER_DB_THREADS, thread_name_prefix="mensageiro-worker-db"
+            )
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._db_executor, functools.partial(fn, *args))
+
+    async def _check_keys(self) -> None:
+        """Na partida: avisa se pendentes não decifram com as chaves configuradas. Não impede
+        a partida; essas entregas viram expired:undecryptable quando forem reservadas."""
+        try:
+            bad = await self._db(self.repo.undecryptable_sample)
+        except Exception as exc:
+            log.warning("conferência das chaves de criptografia não rodou: %s", exc)
+            return
+        if bad:
+            log.error(
+                "%d entregas pendentes da amostra não decifram com MENSAGEIRO_ENCRYPTION_KEYS: "
+                "a chave delas foi removida ou trocada. Elas serão encerradas como "
+                "expired:undecryptable; restaure a chave e use /retry.",
+                bad,
+            )
 
     async def run(self) -> None:
         s = self.settings
@@ -118,6 +157,7 @@ class Worker:
                 background.append(asyncio.create_task(self._maintenance_loop()))
             log.info("worker %s iniciado (concorrência %d)", self.id, s.concurrency)
             try:
+                await self._check_keys()
                 await self._loop(client)
             finally:
                 await self._drain()
@@ -130,7 +170,11 @@ class Worker:
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(self.maintenance.unregister, self.id)
+                    await self._db(self.maintenance.unregister, self.id)
+                if self._db_executor is not None:
+                    # Não espera: uma chamada presa no banco não segura o desligamento.
+                    self._db_executor.shutdown(wait=False, cancel_futures=True)
+                    self._db_executor = None
                 log.info("worker %s finalizado", self.id)
 
     async def _loop(self, client: httpx.AsyncClient) -> None:
@@ -156,8 +200,8 @@ class Worker:
                     if c + len(self._parked.get(h, ())) >= 2 * s.per_host_concurrency
                 }
                 try:
-                    claims = await asyncio.to_thread(
-                        self.repo.claim, min(free, s.claim_batch), saturated
+                    claims = await self._db(
+                        self.repo.claim, min(free, s.claim_batch), saturated, set(self._unrecorded)
                     )
                     self._claim_failures = 0
                 except Exception as exc:
@@ -211,7 +255,7 @@ class Worker:
 
     async def _release(self, claims: list[Claim]) -> None:
         try:
-            await asyncio.to_thread(self.repo.release_many, claims)
+            await self._db(self.repo.release_many, claims)
         except Exception:
             log.exception("falha ao devolver reservas")  # a reserva expira sozinha
 
@@ -245,12 +289,17 @@ class Worker:
         future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self._results.append((claim, result, future))
         self._results_ready.set()
+        self._unrecorded[claim.id] += 1
         try:
             outcome = await future
         except Exception:
             # A reserva expira sozinha e a entrega é tentada de novo (at-least-once).
             log.exception("falha ao registrar resultado de %s", claim.key)
             return
+        finally:
+            self._unrecorded[claim.id] -= 1
+            if self._unrecorded[claim.id] <= 0:
+                del self._unrecorded[claim.id]
         self.metrics.deliveries.labels(outcome=outcome).inc()
         self.metrics.delivery_duration.observe(result.duration_ms / 1000)
         if outcome != "delivered":
@@ -289,9 +338,7 @@ class Worker:
         failures = 0
         while True:
             try:
-                return await asyncio.to_thread(
-                    self.repo.record_attempts, [(c, r) for c, r, _ in batch]
-                )
+                return await self._db(self.repo.record_attempts, [(c, r) for c, r, _ in batch])
             except Exception as exc:
                 failures += 1
                 self.metrics.db_errors.labels(operation="record_attempts").inc()
@@ -408,7 +455,7 @@ class Worker:
     async def _heartbeat_loop(self) -> None:
         while True:
             try:
-                await asyncio.to_thread(
+                await self._db(
                     self.maintenance.heartbeat,
                     self.id,
                     self.mode,
@@ -424,18 +471,18 @@ class Worker:
         await asyncio.sleep(1)
         while True:
             try:
-                result = await asyncio.to_thread(self.maintenance.run_once)
+                result = await self._db(self.maintenance.run_once)
                 for kind, value in result.items():
                     if isinstance(value, int) and value:
                         self.metrics.maintenance_runs.labels(kind=kind).inc(value)
                 if self.alerts_sync is not None and not result.get("skipped"):
-                    await asyncio.to_thread(self.alerts_sync)
+                    await self._db(self.alerts_sync)
             except Exception as exc:
                 self.metrics.db_errors.labels(operation="maintenance").inc()
                 _log_db_failure("manutenção", exc, self.settings.maintenance_interval)
                 if self.alerts_outage is not None and db_down(exc):
                     try:  # notifica o banco fora sem depender do banco
-                        await asyncio.to_thread(self.alerts_outage, exc)
+                        await self._db(self.alerts_outage, exc)
                     except Exception:
                         log.exception("falha ao notificar banco indisponível")
             await asyncio.sleep(self.settings.maintenance_interval)

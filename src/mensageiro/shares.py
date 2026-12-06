@@ -25,6 +25,7 @@ from .repository import (
     DELIVERED,
     EXPIRED,
     PENDING,
+    UNDECRYPTABLE,
     NotFound,
     situation_of,
 )
@@ -291,6 +292,8 @@ class Shares:
 
 def _item(row: Any) -> dict[str, Any]:
     error = row["last_error"]
+    if row["finish_reason"] == UNDECRYPTABLE:  # detalhe de configuração do serviço, não do cliente
+        error = "falha interna do serviço; nada foi enviado"
     return {
         "key": row["key"],
         "status": row["status"],
