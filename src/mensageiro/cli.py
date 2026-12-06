@@ -70,7 +70,7 @@ def _run_http(settings: Settings, run_worker: bool) -> None:
         log_level=settings.log_level,
         limit_concurrency=limit,
         proxy_headers=True,
-        forwarded_allow_ips="*",
+        forwarded_allow_ips=",".join(settings.forwarded_allow_ips),  # D-61
         access_log=False,
         timeout_graceful_shutdown=int(settings.shutdown_grace_seconds) + 5,
     )
@@ -87,6 +87,7 @@ def _run_worker(settings: Settings) -> None:
         services.metrics,
         mode="worker",
         alerts_sync=services.alerts.sync_and_notify,
+        alerts_outage=services.alerts.database_unreachable,
     )
 
     async def main() -> None:

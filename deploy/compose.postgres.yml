@@ -28,12 +28,17 @@ services:
 
   api:
     logging: *logging
-    image: ghcr.io/nailtongomes/mensageiro:1.2.0
+    image: ghcr.io/nailtongomes/mensageiro:1.2.1
     command: ["api"]
     restart: unless-stopped
     env_file: .env
     environment: &pg
       MENSAGEIRO_DATABASE_URL: postgresql+psycopg://mensageiro:${POSTGRES_PASSWORD}@postgres/mensageiro
+      # Obrigatória aqui: API e workers precisam da mesma chave. Sem ela, cada worker gerava a
+      # sua no próprio container e nenhuma entrega saía ("chave de criptografia errada?").
+      MENSAGEIRO_ENCRYPTION_KEYS: ${MENSAGEIRO_ENCRYPTION_KEYS:?defina MENSAGEIRO_ENCRYPTION_KEYS no .env (mensageiro gen-key)}
+    # O uvicorn espera até 25 s pelas requisições em andamento; o padrão do Docker é 10 s.
+    stop_grace_period: 30s
     deploy:
       replicas: 2
       resources:
@@ -49,7 +54,7 @@ services:
 
   worker:
     logging: *logging
-    image: ghcr.io/nailtongomes/mensageiro:1.2.0
+    image: ghcr.io/nailtongomes/mensageiro:1.2.1
     command: ["worker"]
     restart: unless-stopped
     env_file: .env
@@ -71,6 +76,9 @@ services:
     volumes:
       - ./Caddyfile.postgres:/etc/caddy/Caddyfile:ro
     depends_on: [api]
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 128M}
 
   cloudflared:
     logging: *logging
@@ -80,6 +88,9 @@ services:
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
     depends_on: [caddy]
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 256M}
 
 volumes:
   pg-data:

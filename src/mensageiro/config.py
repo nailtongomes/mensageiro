@@ -85,6 +85,19 @@ class Settings(BaseSettings):
     # Só é lido quando a conexão vem de rede privada ou loopback (o proxy, D-58): conexão direta
     # de IP público usa o IP da conexão, e o cabeçalho forjado não vale.
     client_ip_header: str | None = None
+    # De quem o uvicorn aceita X-Forwarded-For (IPs ou redes CIDR; "*" = qualquer um). Padrão:
+    # loopback e redes privadas, onde ficam o Caddy e o cloudflared. Antes era "*": com a porta
+    # exposta, qualquer um trocava o próprio IP e anulava a D-58 (D-61).
+    forwarded_allow_ips: Annotated[list[str], NoDecode] = Field(
+        default_factory=lambda: [
+            "127.0.0.0/8",
+            "::1/128",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "fc00::/7",
+        ]
+    )
     # Releitura dos banimentos do banco (vale entre processos e após remover pela CLI).
     auth_ban_refresh_seconds: float = Field(default=10.0, ge=0.5)
 
@@ -223,6 +236,7 @@ class Settings(BaseSettings):
         "api_readonly_tokens",
         "ingest_tokens",
         "auth_ban_allowlist",
+        "forwarded_allow_ips",
         "encryption_keys",
         "allowed_url_schemes",
         "allowed_hosts",
@@ -272,11 +286,17 @@ class Settings(BaseSettings):
             raise ValueError("um token de ingestão não pode ser também token da API")
         if any(len(t) < 16 for t in self.ingest_tokens):
             raise ValueError("ingest_tokens: use tokens com 16 caracteres ou mais (gen-token)")
-        for net in self.auth_ban_allowlist:
-            try:
-                ipaddress.ip_network(net, strict=False)
-            except ValueError as exc:
-                raise ValueError(f"auth_ban_allowlist: rede inválida {net!r}") from exc
+        for name in ("auth_ban_allowlist", "forwarded_allow_ips"):
+            for net in getattr(self, name):
+                if name == "forwarded_allow_ips" and net == "*":
+                    continue
+                try:
+                    ipaddress.ip_network(net, strict=False)
+                except ValueError as exc:
+                    raise ValueError(f"{name}: rede inválida {net!r}") from exc
+        # Comparados em minúsculas com a URL: "HTTPS" ou "API.Cliente.com" recusavam todo PUT.
+        self.allowed_url_schemes = [v.lower() for v in self.allowed_url_schemes]
+        self.allowed_hosts = [v.lower() for v in self.allowed_hosts]
         longest = max(self.retention_delivered_seconds, self.retention_failed_seconds)
         if self.dedup_window_seconds < longest:
             raise ValueError(

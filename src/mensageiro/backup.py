@@ -43,24 +43,29 @@ def backup_sqlite(source: Path, dest: Path, overwrite: bool = False) -> dict[str
     tmp = dest.with_name(dest.name + ".parcial")
     tmp.unlink(missing_ok=True)
     started = time.monotonic()
-    src = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=30)
     try:
-        out = sqlite3.connect(tmp)
+        src = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=30)
         try:
-            # Num passo só (pages=-1): em WAL a leitura não trava quem escreve, e em vários
-            # passos qualquer escrita de outra conexão recomeçaria a cópia do zero.
-            src.backup(out, pages=-1)
-            check = [r[0] for r in out.execute("PRAGMA integrity_check").fetchall()]
-            webhooks = out.execute("SELECT count(*) FROM webhooks").fetchone()[0]
-            revision = out.execute("SELECT version_num FROM alembic_version").fetchone()
+            out = sqlite3.connect(tmp)
+            try:
+                # Num passo só (pages=-1): em WAL a leitura não trava quem escreve, e em vários
+                # passos qualquer escrita de outra conexão recomeçaria a cópia do zero.
+                src.backup(out, pages=-1)
+                check = [r[0] for r in out.execute("PRAGMA integrity_check").fetchall()]
+                webhooks = out.execute("SELECT count(*) FROM webhooks").fetchone()[0]
+                revision = out.execute("SELECT version_num FROM alembic_version").fetchone()
+            finally:
+                out.close()
         finally:
-            out.close()
-    finally:
-        src.close()
-    if check != ["ok"]:
+            src.close()
+        if check != ["ok"]:
+            raise RuntimeError("integrity_check falhou na cópia: " + "; ".join(check[:5]))
+        tmp.replace(dest)
+    except BaseException:
+        # Qualquer falha (disco cheio, banco travado...): a cópia pela metade, do tamanho do
+        # banco, não fica ocupando o disco justamente quando ele está acabando.
         tmp.unlink(missing_ok=True)
-        raise RuntimeError("integrity_check falhou na cópia: " + "; ".join(check[:5]))
-    tmp.replace(dest)
+        raise
     return {
         "file": str(dest),
         "bytes": dest.stat().st_size,
@@ -80,6 +85,11 @@ def rotate(folder: Path, prefix: str, keep: int) -> list[str]:
     """Apaga as cópias mais antigas com o prefixo, deixando as ``keep`` mais recentes."""
     files = sorted(folder.glob(f"{prefix}*.db"), key=lambda f: f.name, reverse=True)
     removed = []
+    # Sobras de um processo que morreu no meio da cópia (com folga para uma cópia em andamento).
+    for partial in folder.glob(f"{prefix}*.db.parcial"):
+        if time.time() - partial.stat().st_mtime > 3600:
+            partial.unlink(missing_ok=True)
+            removed.append(partial.name)
     for old in files[keep:]:
         old.unlink(missing_ok=True)
         removed.append(old.name)

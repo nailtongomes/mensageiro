@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from urllib.parse import quote
+
 from .crypto import signature_header
+
+_SAFE = "".join(chr(c) for c in range(0x21, 0x7F) if chr(c) != "%") + " "
 
 
 def delivery_headers(
@@ -33,5 +37,7 @@ def delivery_headers(
     if replay_of_revision is not None:
         headers["x-mensageiro-replay-of-revision"] = str(replay_of_revision)
     if event:
-        headers["x-mensageiro-event"] = event
+        # Cabeçalho HTTP só leva ASCII. O PUT já recusa (D-60); pedidos antigos com acento saem
+        # com o evento em percent-encoding em vez de falhar em todas as tentativas.
+        headers["x-mensageiro-event"] = event if event.isascii() else quote(event, safe=_SAFE)
     return headers

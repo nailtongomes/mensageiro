@@ -58,6 +58,10 @@
             border-left: 1px solid var(--line); box-shadow: -8px 0 24px rgba(0,0,0,.15); padding: 16px 20px;
             overflow: auto; transform: translateX(100%); transition: transform .15s; z-index: 5; }
   #drawer.open { transform: none; }
+  #toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: min(640px, 92%);
+           background: #b42318; color: #fff; padding: 10px 14px; border-radius: 6px; z-index: 10;
+           box-shadow: 0 4px 16px rgba(0,0,0,.25); font-size: 14px; }
+  tr.click:focus-visible, td.click:focus-visible { outline: 2px solid var(--accent, #2563eb); outline-offset: -2px; }
   pre { background: var(--chip); padding: 10px; border-radius: 6px; overflow: auto; max-height: 280px; font-size: 12px; }
   dl { display: grid; grid-template-columns: 170px 1fr; gap: 4px 12px; margin: 0; }
   dt { color: var(--muted); } dd { margin: 0; word-break: break-all; }
@@ -283,7 +287,8 @@
     </div>
   </section>
 </main>
-<aside id="drawer"></aside>
+<aside id="drawer" aria-label="Detalhe"></aside>
+<div id="toast" role="alert" hidden></div>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -294,12 +299,29 @@ const SIT = { pending: "aguardando", retrying: "em retentativa", delivered: "ent
   "expired:max_attempts": "expirado (tentativas)", "expired:gone": "expirado (410 do destino)", cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
 const SIT_CLASS = { retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", "expired:gone": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
 const REASON = { terminal: "chave já em estado terminal", spool_conflict: "spool: source_version antiga", spool_stale: "spool: mais antigo que a revisão atual", invalid: "inválido (rota de ingestão)" };
+let toastTimer = null;
+function showError(e) {
+  const text = e && e.message ? e.message : String(e);
+  if (text === "401") return;  // a tela de login já explica
+  const t = $("toast");
+  t.textContent = "Erro: " + text; t.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 6000);
+}
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
     if (k === "class") el.className = v;
-    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k.startsWith("on")) {
+      // Ação que falha (chave já compactada, filtro inválido...) aparece em vez de sumir.
+      el.addEventListener(k.slice(2), (ev) => {
+        try { const r = v(ev); if (r && typeof r.catch === "function") r.catch(showError); } catch (err) { showError(err); }
+      });
+    }
     else if (v !== undefined && v !== null && v !== false) el.setAttribute(k, v);
+  }
+  if (attrs && attrs.onclick && String(attrs.class || "").split(" ").includes("click")) {
+    el.tabIndex = 0;  // linhas clicáveis também pelo teclado (Tab e Enter)
+    el.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); el.click(); } });
   }
   for (const c of children.flat()) {
     if (c === null || c === undefined || c === false) continue;
@@ -746,10 +768,10 @@ $("u-csv").onclick = () => downloadCsv("/v1/audit?format=csv&limit=5000", "audit
 function showTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   ["webhooks", "ignored", "shares", "bans", "audit"].forEach((t) => $("tab-" + t).hidden = t !== name);
-  if (name === "ignored") loadIgnored(true).catch(() => {});
-  if (name === "shares") loadShares().catch(() => {});
-  if (name === "bans") loadBans().catch(() => {});
-  if (name === "audit") loadAudit(true).catch(() => {});
+  if (name === "ignored") loadIgnored(true).catch(showError);
+  if (name === "shares") loadShares().catch(showError);
+  if (name === "bans") loadBans().catch(showError);
+  if (name === "audit") loadAudit(true).catch(showError);
   currentTab = name; saveState();
 }
 document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => showTab(b.dataset.tab));
@@ -765,7 +787,7 @@ async function start() {
     api("/v1/info").then((i) => { $("demo").hidden = !i.demo; }).catch(() => {});
     loadBans().catch(() => {});
   } catch (e) { if (e.message === "401") return; }
-  await refresh(); await loadList(true).catch(() => {});
+  await refresh(); await loadList(true).catch(showError);
   showTab(["ignored", "shares", "bans", "audit"].includes(tab) ? tab : "webhooks");
   if (timer) clearInterval(timer);
   timer = setInterval(() => { if ($("auto").checked) refresh(); }, 10000);
@@ -773,10 +795,11 @@ async function start() {
 $("enter").onclick = () => { token = $("token").value.trim(); store.setItem("mensageiro.token", token); start(); };
 $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("enter").click(); });
 $("logout").onclick = () => { store.removeItem("mensageiro.token"); token = ""; showLogin(); };
-$("refresh").onclick = () => { refresh(); loadList(true); };
-$("f-apply").onclick = () => { loadList(true); loadGroups(); saveState(); };
+$("refresh").onclick = () => { refresh(); loadList(true).catch(showError); };
+$("f-apply").onclick = () => { loadList(true).catch(showError); loadGroups().catch(showError); saveState(); };
 $("f-clear").onclick = () => setList({});
-$("i-apply").onclick = () => { loadIgnored(true); saveState(); };
+$("i-apply").onclick = () => { loadIgnored(true).catch(showError); saveState(); };
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("drawer").classList.remove("open"); });
 Object.values(FIELDS).forEach((id) => $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("f-apply").click(); }));
 ["g-by", "g-sort", "g-problems", "g-label"].forEach((id) => $(id).addEventListener("change", () => { loadGroups(); saveState(); }));
 ["i-status", "i-reason"].forEach((id) => $(id).addEventListener("change", () => { loadIgnored(true); saveState(); }));

@@ -18,7 +18,7 @@ from .headers import delivery_headers
 from .maintenance import Maintenance
 from .metrics import Metrics
 from .repository import AttemptResult, Claim, Repository
-from .spool import DB_ERRORS
+from .spool import DB_ERRORS, db_down
 from .testrun import delay_seconds, is_test_url, simulate
 
 log = logging.getLogger(__name__)
@@ -34,6 +34,11 @@ def user_agent(configured: str) -> str:
 def backoff_delay(failures: int, maximum: float) -> float:
     """1s, 2s, 4s... até ``maximum``: falhas previsíveis do banco não viram laço apertado."""
     return float(min(maximum, 2 ** max(0, failures - 1)))
+
+
+def _text(value: str | None) -> str | None:
+    """Texto que vem do destino, pronto para o banco: o PostgreSQL recusa NUL (D-60)."""
+    return value.replace("\x00", "\ufffd") if value and "\x00" in value else value
 
 
 def _log_db_failure(what: str, exc: BaseException, delay: float) -> None:
@@ -53,6 +58,7 @@ class Worker:
         transport: httpx.AsyncBaseTransport | None = None,
         run_maintenance: bool = True,
         alerts_sync: Callable[[], object] | None = None,
+        alerts_outage: Callable[[BaseException], object] | None = None,
     ) -> None:
         self.repo = repo
         self.settings = repo.settings
@@ -62,6 +68,7 @@ class Worker:
         self.transport = transport
         self.run_maintenance = run_maintenance
         self.alerts_sync = alerts_sync
+        self.alerts_outage = alerts_outage
         self.id = f"w_{secrets.token_hex(6)}"
         self.started_at = repo.clock.now_ms()
         self.wake = asyncio.Event()
@@ -102,7 +109,8 @@ class Worker:
             limits=limits,
             follow_redirects=False,
             transport=transport,
-            headers={"user-agent": user_agent(s.user_agent)},
+            # identity: a resposta de erro fica legível no painel (gzip virava lixo e trazia NUL).
+            headers={"user-agent": user_agent(s.user_agent), "accept-encoding": "identity"},
         ) as client:
             writer = asyncio.create_task(self._result_writer())
             background = [asyncio.create_task(self._heartbeat_loop())]
@@ -287,7 +295,15 @@ class Worker:
             except Exception as exc:
                 failures += 1
                 self.metrics.db_errors.labels(operation="record_attempts").inc()
-                give_up = failures >= 3 and (self._stop.is_set() or not isinstance(exc, DB_ERRORS))
+                if not db_down(exc) and len(batch) > 1:
+                    # D-60: um resultado que o banco recusa não pode segurar os outros.
+                    log.warning("gravação de %d resultados falhou (%s); um a um", len(batch), exc)
+                    for item in batch:
+                        one = await self._write_with_backoff([item])
+                        if one is not None and not item[2].done():
+                            item[2].set_result(one[0])
+                    return None  # cada futuro já recebeu o seu resultado ou erro
+                give_up = failures >= 3 and (self._stop.is_set() or not db_down(exc))
                 if give_up:
                     for _, _, fut in batch:
                         if not fut.done():
@@ -356,8 +372,8 @@ class Worker:
             duration_ms=duration_ms,
             status_code=status_code,
             success=success,
-            error=error,
-            response_excerpt=excerpt,
+            error=_text(error),
+            response_excerpt=_text(excerpt),
         )
 
     async def _read_excerpt(self, response: httpx.Response) -> str | None:
@@ -417,4 +433,9 @@ class Worker:
             except Exception as exc:
                 self.metrics.db_errors.labels(operation="maintenance").inc()
                 _log_db_failure("manutenção", exc, self.settings.maintenance_interval)
+                if self.alerts_outage is not None and db_down(exc):
+                    try:  # notifica o banco fora sem depender do banco
+                        await asyncio.to_thread(self.alerts_outage, exc)
+                    except Exception:
+                        log.exception("falha ao notificar banco indisponível")
             await asyncio.sleep(self.settings.maintenance_interval)

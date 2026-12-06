@@ -8,7 +8,7 @@ uv run pytest                             # testes em SQLite
 MENSAGEIRO_TEST_DATABASES=sqlite,postgres \
 MENSAGEIRO_TEST_PG_URL=postgresql+psycopg://mensageiro:mensageiro@localhost/mensageiro_test \
 uv run pytest                             # mesmos testes nos dois bancos
-uv run ruff format . && uv run ruff check . && uv run mypy
+uv run ruff format src tests bench scripts && uv run ruff check src tests bench scripts && uv run mypy
 ```
 
 Servidor local:
@@ -97,7 +97,9 @@ uv run python scripts/screenshots.py /tmp/prints
 
 ## Release (`.github/workflows/release.yml`)
 
-Disparado por uma tag `vX.Y.Z` (ou `vX.Y.Z-rc.N` para pré-release):
+Disparado pela aba **Actions** (`gh workflow run release.yml --ref main`, [D-56](decisoes.md)),
+que lança a versão do `pyproject.toml`, ou por uma tag `vX.Y.Z` (`vX.Y.Z-rc.N` para
+pré-release). O passo a passo está em [release](release.md#como-lançar):
 
 1. Roda o CI completo.
 2. **Teste de atualização:** a versão anterior (tag anterior) cria e popula o banco pela API; a
@@ -110,7 +112,7 @@ Disparado por uma tag `vX.Y.Z` (ou `vX.Y.Z-rc.N` para pré-release):
 5. Cria o GitHub Release com o digest imutável.
 
 ```bash
-git tag v0.1.0 && git push origin v0.1.0
+gh workflow run release.yml --ref main
 ```
 
 Fixe a imagem por digest em produção (`ghcr.io/...@sha256:...`) e atualize de propósito.

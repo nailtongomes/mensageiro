@@ -111,6 +111,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `AUTH_BAN_WINDOW_SECONDS` | `86400` | Janela da contagem e da observação (24 h) |
 | `AUTH_BAN_ALLOWLIST` | loopback e redes privadas | IPs ou redes CIDR nunca banidos (ficam só em observação) |
 | `CLIENT_IP_HEADER` | vazio | Cabeçalho com o IP real (`CF-Connecting-IP` atrás do Cloudflare Tunnel); só vale vindo de loopback ou rede privada |
+| `FORWARDED_ALLOW_IPS` | loopback e redes privadas | De quem o `X-Forwarded-For` é aceito (IPs ou CIDR; `*` = qualquer um, como antes da 1.2.1, [D-61](decisoes.md)) |
 | `AUTH_BAN_REFRESH_SECONDS` | `10` | Releitura dos banimentos do banco (vários processos, `mensageiro unban`) |
 | `BACKUP_INTERVAL_SECONDS` | `86400` | Backup automático do SQLite a cada N segundos (`0` desliga, [D-54](decisoes.md)) |
 | `BACKUP_KEEP` | `7` | Cópias automáticas guardadas |
@@ -181,7 +182,7 @@ conexão ou do pool, banco fora do ar), o PUT:
 2. responde `202 {"spooled": true}`;
 3. um consolidador em cada processo da API aplica as entradas no banco principal, em ordem de
    chegada e com as regras normais, a cada `SPOOL_CONSOLIDATE_INTERVAL` (1s), com backoff até
-   `SPOOL_MAX_BACKOFF_SECONDS` (30s) enquanto o banco continuar fora.
+   `SPOOL_MAX_BACKOFF_SECONDS` (5s) enquanto o banco continuar fora.
 
 Detalhes:
 
@@ -277,7 +278,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.2.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.2.1 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -298,7 +299,8 @@ Daí:
 - se ninguém fizer nada, 50 tentativas erradas em 24 horas banem o IP sozinhas.
 
 O banimento vale até alguém remover; o alerta `ip_banned` avisa. Se o seu IP foi banido e você
-não alcança o painel:
+não alcança o painel (na pasta `deploy/`, com o `COMPOSE_FILE` do `.env`; no compose do
+PostgreSQL o serviço se chama `api`):
 
 ```bash
 docker compose exec mensageiro mensageiro bans
@@ -387,7 +389,8 @@ webhooks por minuto sobram (o `410` já encerra na hora, [D-59](decisoes.md)).
 ## Alertas no celular
 
 Defina `MENSAGEIRO_ALERT_WEBHOOK_URL` para receber notificações quando um alerta começa, se
-repete (a cada 6h) ou se resolve:
+repete (a cada 6h), piora (aviso → crítico, na hora) ou se resolve. Com o banco fora por mais de
+60 s, a notificação `database_unavailable` sai sem depender do banco ([D-60](decisoes.md)):
 
 - `ALERT_WEBHOOK_FORMAT=text`: texto puro, por exemplo `https://ntfy.sh/<tópico-secreto>`;
 - `slack`: `{"text": ...}` (Slack, Mattermost, Google Chat e Discord com `/slack`);

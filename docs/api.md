@@ -15,6 +15,12 @@ consulta, monitoramento e automações que só leem (ex.: o relatório do n8n). 
 objetos em JSON na célula; `sep=;` para o Excel em português). Até 5.000 linhas por página
 (em JSON, 500); a próxima página vem no cabeçalho `x-next-cursor`.
 
+**Erros** vêm como `{"error": "<código>", "message": "<texto>"}`, mais campos do caso
+(ex.: `current_source_version`). Os de autenticação, permissão, rota e limite (`401`, `403`,
+`404`, `429`) também trazem `detail`, o formato antigo. Erro de validação (`422`) segue o formato
+do FastAPI (`detail` com a lista). Texto com NUL (`\u0000`) em `url`, `user_id` ou `labels` é
+recusado (`422`), e corpo acima de `MAX_BODY_BYTES` responde `413`, com ou sem `Content-Length`.
+
 Timestamps são inteiros em **milissegundos desde a época (UTC)**. A documentação interativa
 fica em `/docs` (OpenAPI).
 
@@ -49,7 +55,7 @@ Content-Type: application/json
 | `source_version` | não | Versão da origem, para impedir sobrescrita por atualização atrasada: inteiro crescente (≥ 0) **ou** data RFC 3339 com fuso, até microssegundos (`"2026-12-05T10:00:00.123456-03:00"`), convertida para epoch em µs; a resposta traz o inteiro ([D-46](decisoes.md)). Sem fuso: `422`. Não misture inteiro e data na mesma chave. |
 | `on_version_tie` | não | Mesma `source_version` com conteúdo diferente: `"reject"` (`409`) ou `"replace"` (nova revisão, vence o último a chegar, auditado como `version_tie`). Omitido: `MENSAGEIRO_VERSION_TIE` (padrão `reject`) ([D-46](decisoes.md)). |
 | `terminal` | não | `true` quando este é um estado final do pedido (ex.: pago, entregue, cancelado). Fecha a chave: PUTs seguintes com conteúdo diferente são ignorados (ver abaixo). |
-| `event` | não | Tipo do evento, para filtros e para o cabeçalho `x-mensageiro-event`. |
+| `event` | não | Tipo do evento, para filtros e para o cabeçalho `x-mensageiro-event`. Só ASCII imprimível (sem acento): vai num cabeçalho HTTP ([D-60](decisoes.md)). |
 | `labels` | não | Até 16 pares `nome → valor` livres (ex.: `user_id`), para filtros e agrupamentos. |
 | `delivery` | não | Sobrescreve a política de entrega desta chave (ver abaixo). |
 | `secret` | não | Secret Standard Webhooks próprio (`whsec_` + base64 de 24 a 64 bytes). Sem ele, o serviço gera um no cadastro. |
@@ -481,7 +487,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.2.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.2.1 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
