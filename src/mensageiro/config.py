@@ -239,6 +239,19 @@ class Settings(BaseSettings):
     alert_client_failing_min: int = Field(default=5, ge=1)
     alert_client_failing_seconds: int = Field(default=1_800, ge=60)
 
+    # --- Estabilidade da API, alertas e partida (1.3.0) ----------------------
+    # Um alerta só é dado como resolvido (e notificado "resolvido") depois de N segundos sem
+    # aparecer: um alerta que oscila não vira uma tempestade de "disparou/resolvido". 0 = na hora.
+    alert_resolve_seconds: int = Field(default=300, ge=0)
+    # Cache curto de /v1/stats/summary e /v1/alerts: cada aba do painel pede a cada 10 s, e as
+    # agregações leem as tabelas. 0 desliga.
+    stats_cache_seconds: float = Field(default=5.0, ge=0)
+    # Na partida, espera o banco (conexão + migrations) por até N segundos, com novas tentativas,
+    # antes de desistir. Com o PostgreSQL ainda subindo, o serviço não entra em reinício em laço.
+    startup_db_wait_seconds: float = Field(default=120.0, ge=0)
+    # Prazo para receber o corpo inteiro de uma requisição (cliente lento ou parado): 408.
+    http_body_timeout_seconds: float = Field(default=30.0, gt=0)
+
     @field_validator(
         "api_tokens",
         "api_readonly_tokens",

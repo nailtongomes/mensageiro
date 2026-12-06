@@ -263,7 +263,13 @@ def test_uvicorn_only_trusts_the_configured_proxies(tmp_path, monkeypatch):
     from mensageiro import cli
 
     seen: dict[str, object] = {}
-    monkeypatch.setattr("uvicorn.run", lambda *a, **kw: seen.update(kw))
+
+    def fake_run(server, sockets=None):  # type: ignore[no-untyped-def]
+        # 1.3.0: o serve usa o Server do uvicorn direto (com o aviso de desligamento).
+        seen.update(vars(server.config))
+        server.started = True
+
+    monkeypatch.setattr("uvicorn.Server.run", fake_run)
     cli._run_http(make_settings("sqlite", tmp_path, forwarded_allow_ips="10.0.0.0/8"), True)
     assert seen["forwarded_allow_ips"] == "10.0.0.0/8" and seen["proxy_headers"] is True
 

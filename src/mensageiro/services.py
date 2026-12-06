@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
+
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from .alerts import Alerts
 from .bans import Bans
@@ -34,12 +38,57 @@ class Services:
     spool: Spool | None = None
 
 
+def _transient(exc: BaseException) -> bool:
+    """Banco ainda subindo ou fora do ar (conexão recusada, timeout, SQLite travado). Erro de
+    migration, de dado ou de backup antes da migration não melhora esperando."""
+    return isinstance(exc, (OperationalError, InterfaceError, TimeoutError, ConnectionError))
+
+
+def wait_and_migrate(
+    db: Database, settings: Settings, sleep: Callable[[float], None] = time.sleep
+) -> None:
+    """Aplica as migrations esperando o banco por até ``STARTUP_DB_WAIT_SECONDS``.
+
+    Com o PostgreSQL ainda subindo (ou reiniciando junto), a primeira conexão falha. Antes o
+    processo saía na hora e o contêiner entrava em reinício em laço; agora tenta de novo com
+    espera crescente (1 s, 2 s, 4 s... até 15 s), registrando cada tentativa, e só desiste
+    (como antes, com o erro) depois do prazo."""
+    deadline = time.monotonic() + settings.startup_db_wait_seconds
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            migrate(db)
+            if attempt > 1:
+                log.info("banco disponível após %d tentativas", attempt)
+            return
+        except Exception as exc:
+            remaining = deadline - time.monotonic()
+            if not _transient(exc) or remaining <= 0:
+                if attempt > 1:
+                    log.error(
+                        "banco indisponível na partida após %d tentativas; desistindo", attempt
+                    )
+                raise
+            delay = min(2.0 ** (attempt - 1), 15.0, remaining)
+            log.warning(
+                "banco indisponível na partida (tentativa %d: %s); nova tentativa em %.0fs "
+                "(desiste em %.0fs, MENSAGEIRO_STARTUP_DB_WAIT_SECONDS)",
+                attempt,
+                str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__,
+                delay,
+                remaining,
+            )
+            db.engine.dispose()  # conexões quebradas não voltam para o pool
+            sleep(delay)
+
+
 def build_services(
     settings: Settings, clock: Clock | None = None, run_migrations: bool | None = None
 ) -> Services:
     db = Database(settings)
     if settings.auto_migrate if run_migrations is None else run_migrations:
-        migrate(db)
+        wait_and_migrate(db, settings)
     box = SecretBox(load_encryption_keys(settings))
     repo = Repository(db, settings, box, clock or Clock())
     stats = Stats(repo)

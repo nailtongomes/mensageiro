@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import functools
 import hashlib
 import hmac
 import json
@@ -10,6 +11,7 @@ import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from importlib import resources
 from typing import Annotated, Any, Literal
@@ -55,7 +57,7 @@ from ..sensitive import split as split_sensitive
 from ..services import Services
 from ..shares import RateLimiter, Shares, install_access_log_filter
 from ..spool import DB_ERRORS, DatabaseUnavailable
-from ..stats import REPORT_KINDS
+from ..stats import REPORT_KINDS, TtlCache
 from ..testrun import check_test_url, is_test_url, run_id, scenario_requests
 from ..testrun import summary as test_run_summary
 from ..versions import parse_source_version
@@ -67,6 +69,12 @@ LABEL_NAME = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
 SENSITIVE_PATH = re.compile(r"^(?=.{1,255}$)[^.\s]+(\.[^.\s]+)*$")
 EVENT_TEXT = re.compile(r"^[\x20-\x7e]+$")
 INT64_MAX = 2**63 - 1
+# Worker do serve: reinício depois de uma queda (1 s, 2 s, 4 s... até o teto), e o tempo
+# rodando que zera a sequência de quedas.
+WORKER_RESTART_MAX_SECONDS = 60.0
+WORKER_STABLE_SECONDS = 300.0
+# Espera pela consolidação do spool em andamento ao desligar.
+SPOOL_CLOSE_SECONDS = 5.0
 HTTP_ERROR_CODES = {
     401: "unauthorized",
     403: "forbidden",
@@ -126,6 +134,30 @@ def csv_response(
     )
 
 
+URL_FORBIDDEN = re.compile(r"[\x00-\x20\x7f]")
+
+
+def url_text(value: str) -> str:
+    """URL sem espaço nem caractere de controle (\\x00-\\x1f, \\x7f). Aceitos, viravam outra
+    requisição no destino: ``https://x/a\\r\\nX: 1`` saía com o caminho adulterado. NUL também
+    não vai para o PostgreSQL (D-60)."""
+    bad = URL_FORBIDDEN.search(value)
+    if bad is not None:
+        if bad.group() == "\x00":
+            raise ValueError("caractere NUL (\\u0000) não é aceito")
+        raise ValueError(
+            f"url com espaço ou caractere de controle na posição {bad.start()}; "
+            "codifique-o (ex.: espaço como %20)"
+        )
+    return value
+
+
+SURROGATE_MESSAGE = (
+    "texto com caractere inválido: metade de um par UTF-16 sem a outra (ex.: \\ud800) não é "
+    "UTF-8 válido; corrija a codificação na origem"
+)
+
+
 @dataclass
 class IgnoredScope:
     conds: list[Any]
@@ -154,7 +186,12 @@ class PutBody(BaseModel):
     # leituras; o destino recebe o valor real (D-36). Omitido: mantém os da chave.
     sensitive_paths: list[str] | None = None
 
-    @field_validator("url", "user_id")
+    @field_validator("url")
+    @classmethod
+    def _url_text(cls, value: str) -> str:
+        return url_text(value)
+
+    @field_validator("user_id")
     @classmethod
     def _no_nul(cls, value: str | None) -> str | None:
         # D-60: o PostgreSQL não guarda NUL em texto; aceito aqui, travava o spool.
@@ -251,6 +288,10 @@ class _BodyTooLarge(Exception):
     pass
 
 
+class _BodyTimeout(Exception):
+    pass
+
+
 class _GuardAndMeasure:
     def __init__(self, app: Any, services: Services) -> None:
         self.app = app
@@ -263,7 +304,9 @@ class _GuardAndMeasure:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        if self.bans.enabled and scope["path"] not in OPEN_PATHS:
+        # Sempre: o banimento manual vale mesmo com AUTH_BAN_MAX_FAILURES=0 (antes, o POST
+        # /v1/bans respondia 201 e não bloqueava nada).
+        if scope["path"] not in OPEN_PATHS:
             ip = self.bans.ip_of(scope)
             if self.bans.is_banned(ip):
                 self.metrics.auth_failures.labels(result="blocked").inc()
@@ -291,36 +334,55 @@ class _GuardAndMeasure:
         t0 = time.perf_counter()
         # Corpo sem Content-Length (chunked) também tem limite: conta o que chega e corta.
         limit = self.settings.max_body_bytes
+        # Prazo para o corpo inteiro chegar (cliente lento ou parado, slowloris): 408.
+        body_timeout = self.settings.http_body_timeout_seconds
+        body_deadline = time.monotonic() + body_timeout
+        body_done = False
         received = 0
-        too_large = False
+        cut: int | None = None  # 413 ou 408: a requisição foi cortada
         answered = False
 
         async def receive_wrapper() -> Any:
-            nonlocal received, too_large
-            message = await receive()
+            nonlocal received, cut, body_done
+            if body_done:  # depois do corpo: só a desconexão, sem prazo
+                return await receive()
+            try:
+                async with asyncio.timeout(max(body_deadline - time.monotonic(), 0.001)):
+                    message = await receive()
+            except TimeoutError:
+                cut = 408
+                raise _BodyTimeout from None
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > limit:
-                    too_large = True
+                    cut = 413
                     raise _BodyTooLarge
+                body_done = not message.get("more_body", False)
+            else:
+                body_done = True
             return message
 
-        async def reply_too_large() -> None:
+        async def reply_cut() -> None:
             nonlocal status, answered
-            if answered:
+            if answered or cut is None:
                 return
-            answered, status = True, 413
-            response = JSONResponse(
-                {"error": "payload_too_large", "message": "corpo maior que o limite"},
-                status_code=413,
-            )
+            answered, status = True, cut
+            if cut == 408:
+                self.metrics.http_body_timeouts.inc()
+                body = {
+                    "error": "request_timeout",
+                    "message": f"o corpo da requisição não chegou em {body_timeout:g}s",
+                }
+            else:
+                body = {"error": "payload_too_large", "message": "corpo maior que o limite"}
+            response = JSONResponse(body, status_code=cut, headers={"connection": "close"})
             await response(scope, receive, send)
 
         async def send_wrapper(message: Any) -> None:
             nonlocal status
-            if too_large:  # a app transformou o corte em outro erro (ex.: 400): vale o 413
+            if cut is not None:  # a app transformou o corte em outro erro (ex.: 400): vale ele
                 if message["type"] == "http.response.start":
-                    await reply_too_large()
+                    await reply_cut()
                 return
             if message["type"] == "http.response.start":
                 status = message["status"]
@@ -328,8 +390,8 @@ class _GuardAndMeasure:
 
         try:
             await self.app(scope, receive_wrapper, send_wrapper)
-        except _BodyTooLarge:
-            await reply_too_large()
+        except (_BodyTooLarge, _BodyTimeout):
+            await reply_cut()
         finally:
             route = self._route(scope)
             self.metrics.http_requests.labels(
@@ -357,7 +419,19 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     repo = services.repo
     tokens = [t.encode() for t in settings.api_tokens]
     readonly_tokens = [t.encode() for t in settings.api_readonly_tokens]
-    state: dict[str, Any] = {"worker": None, "loop": None}
+    state: dict[str, Any] = {
+        "worker": None,
+        "loop": None,
+        # Estado do worker no serve: None (modo api), running, down (caiu, aguarda reinício),
+        # stopping, stopped.
+        "worker_state": None,
+        "worker_error": None,
+        "worker_crashes": 0,
+        "stopping": False,
+        "stop_event": None,
+        # Última vez que a ingestão não gravou no banco (foi ao spool ou falhou), em ms.
+        "ingest_db_failure_at": None,
+    }
     ingestor = Ingestor(
         repo,
         services.spool,
@@ -366,19 +440,93 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         writers=settings.ingest_writers or (1 if services.db.is_sqlite else 4),
     )
 
+    def begin_shutdown() -> None:
+        """Início do desligamento: o worker para de reservar entregas já, e termina as em voo
+        enquanto o uvicorn espera as conexões HTTP (em paralelo, não uma depois da outra).
+        Chamado pelo sinal (``cli``) e, de novo, no fim do lifespan; repetir não faz nada."""
+        if state["stopping"]:
+            return
+        state["stopping"] = True
+        if state["stop_event"] is not None:
+            state["stop_event"].set()
+        worker = state["worker"]
+        if worker is not None:
+            log.info("desligamento: o worker para de reservar entregas")
+            worker.stop()
+            state["worker_state"] = "stopping"
+
+    def begin_shutdown_threadsafe() -> None:
+        """Para o manipulador de sinal: agenda ``begin_shutdown`` no laço de eventos."""
+        loop = state["loop"]
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(begin_shutdown)
+
     @contextlib.asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         state["loop"] = asyncio.get_running_loop()
+        state["stop_event"] = asyncio.Event()
+        state["stopping"] = False
         pool = settings.threadpool_size or (8 if services.db.is_sqlite else 40)
         anyio.to_thread.current_default_thread_limiter().total_tokens = pool
-        task = None
+        supervisor = None
         consolidator = None
-        refresher = asyncio.create_task(refresh_bans()) if services.bans.enabled else None
+        # Sempre: o banimento manual e a regravação dos não gravados valem com o automático
+        # desligado (AUTH_BAN_MAX_FAILURES=0).
+        refresher = asyncio.create_task(refresh_bans())
+        # Executor próprio do spool: o padrão do asyncio também resolve DNS (worker, httpx), e uma
+        # consolidação longa não pode segurar essas threads (nem o contrário).
+        spool_executor = ThreadPoolExecutor(1, thread_name_prefix="mensageiro-spool")
         if services.spool is not None:
-            consolidator = asyncio.create_task(consolidate_spool())
+            consolidator = asyncio.create_task(consolidate_spool(spool_executor))
         if run_worker:
-            from ..worker import Worker
+            state["worker_state"] = "starting"
+            supervisor = asyncio.create_task(supervise_worker())
+        try:
+            yield
+        finally:
+            begin_shutdown()
+            # Cada passo roda mesmo se o anterior falhar: sem isso, um worker que caiu fazia o
+            # `await` levantar e pulava o fechamento da ingestão e do spool.
+            if supervisor is not None:
+                try:
+                    # O dreno do worker já começou no sinal e tem SHUTDOWN_GRACE_SECONDS.
+                    await asyncio.wait_for(supervisor, settings.shutdown_grace_seconds + 5)
+                except TimeoutError:
+                    log.error("desligamento: worker não terminou no prazo; seguindo")
+                except Exception:
+                    log.exception("desligamento: falha ao parar o worker")
+            try:
+                await ingestor.aclose()
+            except Exception:
+                log.exception("desligamento: falha ao fechar a ingestão")
+            for task in (refresher, consolidator):
+                if task is None:
+                    continue
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+            spool_executor.shutdown(wait=False, cancel_futures=True)
+            if services.spool is not None:
+                try:
+                    # Espera a consolidação em andamento (thread) terminar, com prazo.
+                    await asyncio.to_thread(services.spool.close, SPOOL_CLOSE_SECONDS)
+                except Exception:
+                    log.exception("desligamento: falha ao fechar o spool")
 
+    async def supervise_worker() -> None:
+        """Roda o worker do ``serve`` e o reinicia se ele cair.
+
+        Antes, uma exceção no worker parava as entregas, a manutenção e os alertas em silêncio,
+        com ``/health`` e ``/ready`` dizendo que estava tudo bem. Agora a queda vai para o log e
+        para as métricas, o ``/ready`` responde ``503 worker_down`` enquanto ele está fora, e um
+        worker novo sobe depois de 1 s, 2 s, 4 s... até 60 s (volta a 1 s depois de 5 minutos
+        rodando). As reservas do que caiu expiram e as entregas são retomadas (D-06)."""
+        from ..worker import Worker
+
+        stop_event = state["stop_event"]
+        assert stop_event is not None
+        streak = 0
+        while not state["stopping"]:
             worker = Worker(
                 repo,
                 services.maintenance,
@@ -388,24 +536,37 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 alerts_outage=services.alerts.database_unreachable,
             )
             state["worker"] = worker
-            task = asyncio.create_task(worker.run())
-        try:
-            yield
-        finally:
-            if task is not None:
-                state["worker"].stop()
-                await task
-            await ingestor.aclose()
-            if refresher is not None:
-                refresher.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await refresher
-            if consolidator is not None:
-                consolidator.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await consolidator
-            if services.spool is not None:
-                services.spool.close()
+            state["worker_state"] = "running"
+            services.metrics.worker_running.set(1)
+            started = time.monotonic()
+            error: BaseException | None = None
+            try:
+                await worker.run()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error = exc
+            if state["stopping"]:
+                break
+            services.metrics.worker_running.set(0)
+            services.metrics.worker_crashes.inc()
+            state["worker_crashes"] += 1
+            state["worker_state"] = "down"
+            state["worker_error"] = (
+                f"{type(error).__name__}: {error}"[:300] if error else "o laço terminou sozinho"
+            )
+            streak = 1 if time.monotonic() - started > WORKER_STABLE_SECONDS else streak + 1
+            delay = min(2.0 ** (streak - 1), WORKER_RESTART_MAX_SECONDS)
+            log.error(
+                "worker caiu (%s); entregas, manutenção e alertas parados; reinício em %.0fs",
+                state["worker_error"],
+                delay,
+                exc_info=error,
+            )
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+        services.metrics.worker_running.set(0)
+        state["worker_state"] = "stopped"
 
     async def refresh_bans() -> None:
         """Relê os banimentos do banco (outros processos, remoção pela CLI) (D-51)."""
@@ -416,10 +577,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 log.debug("banimentos: releitura falhou (%s); mantém a lista em memória", exc)
             await asyncio.sleep(settings.auth_ban_refresh_seconds)
 
-    async def consolidate_spool() -> None:
+    async def consolidate_spool(executor: ThreadPoolExecutor) -> None:
         """Aplica o spool no banco principal; com backoff enquanto o banco estiver fora."""
         spool = services.spool
         assert spool is not None
+        loop = asyncio.get_running_loop()
         interval = settings.spool_consolidate_interval
         delay = 0.0
         last_scan = 0.0
@@ -430,8 +592,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 delay = interval
                 continue
             try:
-                report = await asyncio.to_thread(
-                    spool.consolidate, repo.put_many, include_orphans=scan
+                report = await loop.run_in_executor(
+                    executor,
+                    functools.partial(spool.consolidate, repo.put_many, include_orphans=scan),
                 )
             except Exception as exc:
                 services.metrics.db_errors.labels(operation="spool_consolidate").inc()
@@ -471,6 +634,8 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         description="Fila persistente de webhooks com sobrescrita por chave.",
         lifespan=lifespan,
     )
+    # Chamado pelo servidor (cli) assim que chega o SIGTERM/SIGINT, antes da espera das conexões.
+    app.state.begin_shutdown = begin_shutdown_threadsafe
 
     # ------------------------------------------------------------ middleware
     # ASGI puro (BaseHTTPMiddleware custa caro por requisição): limite de corpo + métricas.
@@ -525,7 +690,10 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     @app.exception_handler(ValueError)
     async def value_error(_: Request, exc: ValueError) -> JSONResponse:
-        return JSONResponse({"error": "bad_request", "message": str(exc)}, status_code=400)
+        # UnicodeEncodeError (surrogate isolado, "\ud800", no JSON): o texto do codec ("'utf-8'
+        # codec can't encode...") não diz nada a quem integra; vai uma mensagem clara.
+        message = SURROGATE_MESSAGE if isinstance(exc, UnicodeError) else str(exc)
+        return JSONResponse({"error": "bad_request", "message": message}, status_code=400)
 
     # ------------------------------------------------------------ auth
     bans = services.bans
@@ -605,6 +773,8 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             loop.call_soon_threadsafe(worker.notify)
 
     def check_url(url: str) -> None:
+        if URL_FORBIDDEN.search(url):  # os modelos já recusam (422); defesa para outros caminhos
+            raise ServiceError("url com espaço ou caractere de controle")
         if settings.test_destinations and is_test_url(url):
             problem = check_test_url(url)  # D-45: resolvido pelo worker, sem rede
             if problem:
@@ -705,6 +875,10 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         outcomes = await ingestor.submit(items)
         for outcome in outcomes:
             count_outcome(outcome)
+            if isinstance(outcome, Spooled) or (
+                isinstance(outcome, Exception) and not isinstance(outcome, ServiceError)
+            ):
+                state["ingest_db_failure_at"] = repo.clock.now_ms()  # informado no /ready
         if any(isinstance(o, PutResult) and o.changed for o in outcomes):
             notify_worker()
         return outcomes
@@ -1357,9 +1531,16 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return repo.rotate_secret(key, body.secret, grace)
 
     # ------------------------------------------------------------ observabilidade
+    # Cache curto do resumo e dos alertas (STATS_CACHE_SECONDS): cada aba do painel pede os dois
+    # a cada 10 s, e cada pedido agrega as tabelas.
+    stats_cache = TtlCache(settings.stats_cache_seconds)
+
     @app.get("/v1/stats/summary", dependencies=auth, tags=["observabilidade"])
     def stats_summary(window: Annotated[int, Query(ge=60, le=7 * 86_400)] = 3600) -> dict[str, Any]:
-        summary = services.stats.summary(window_seconds=window)
+        cached = stats_cache.get(
+            ("summary", window), lambda: services.stats.summary(window_seconds=window)
+        )
+        summary = dict(cached)  # o spool é do processo e barato: sempre atual
         if services.spool is not None:
             summary["spool"] = services.spool.stats()
         return summary
@@ -1380,12 +1561,21 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     ) -> dict[str, Any]:
         return services.stats.groups(by, f, limit=limit, sort=sort, only_problems=only_problems)
 
+    def evaluate_alerts() -> dict[str, Any]:
+        alerts = services.alerts.evaluate()
+        return {
+            "status": "critical"
+            if any(a.severity == "critical" for a in alerts)
+            else ("warning" if alerts else "ok"),
+            "alerts": [a.as_dict() for a in alerts],
+        }
+
     @app.get("/v1/alerts", dependencies=auth, tags=["observabilidade"])
     def list_alerts() -> dict[str, Any]:
         try:
-            alerts = services.alerts.evaluate()
+            return dict(stats_cache.get(("alerts",), evaluate_alerts))
         except DB_ERRORS as exc:
-            alerts = services.alerts.database_down(exc)
+            alerts = services.alerts.database_down(exc)  # sem cache: não depende do banco
         return {
             "status": "critical"
             if any(a.severity == "critical" for a in alerts)
@@ -1405,11 +1595,17 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         }
 
     @app.get("/health", tags=["observabilidade"])
-    def health() -> dict[str, str]:
+    async def health() -> dict[str, str]:
+        # async: responde no laço de eventos, sem esperar vaga no pool de threads das rotas de
+        # leitura (8 no SQLite). Atrás de leituras lentas levava 2,7 s, e o healthcheck do
+        # contêiner dá 4 s.
         return {"status": "ok", "version": __version__}
 
-    @app.get("/ready", tags=["observabilidade"])
-    def ready() -> JSONResponse:
+    # Vagas próprias do /ready: ele toca o banco (ping e revisão), mas não espera atrás das
+    # leituras lentas no pool das rotas. Duas bastam: monitores fazem uma chamada por vez.
+    ready_limiter = anyio.CapacityLimiter(2)
+
+    def ready_check() -> tuple[int, dict[str, Any]]:
         try:
             services.db.ping()
             current = current_revision(services.db)
@@ -1420,16 +1616,34 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             log.warning("ready: banco indisponível: %s", exc)
             if services.spool is not None:
                 # Continua recebendo pedidos pelo spool: pronto, mas degradado.
-                return JSONResponse(
-                    {"status": "degraded", "reason": "database", "accepting": "spool"}
-                )
-            return JSONResponse({"status": "unavailable", "reason": "database"}, status_code=503)
+                return 200, {"status": "degraded", "reason": "database", "accepting": "spool"}
+            return 503, {"status": "unavailable", "reason": "database"}
         if current != head:
-            return JSONResponse(
-                {"status": "unavailable", "reason": "migrations", "current": current, "head": head},
-                status_code=503,
-            )
-        return JSONResponse({"status": "ready", "backend": services.db.dialect, "schema": current})
+            return 503, {
+                "status": "unavailable",
+                "reason": "migrations",
+                "current": current,
+                "head": head,
+            }
+        return 200, {"status": "ready", "backend": services.db.dialect, "schema": current}
+
+    @app.get("/ready", tags=["observabilidade"])
+    async def ready() -> JSONResponse:
+        """Pronto para receber pedidos. O SQLite só travado continua ``ready`` (os PUTs vão para
+        o spool, D-04); o banco fora vira ``degraded`` com spool. ``503`` com ``worker_down``
+        quando o worker do ``serve`` caiu e aguarda reinício (nada está sendo entregue)."""
+        code, body = await anyio.to_thread.run_sync(ready_check, limiter=ready_limiter)
+        worker_state = state["worker_state"]
+        if worker_state is not None:
+            body["worker"] = {"state": worker_state, "crashes": state["worker_crashes"]}
+            if worker_state == "down":
+                body["worker"]["error"] = state["worker_error"]
+                body.update(status="unavailable", reason="worker_down")
+                code = 503
+        if services.spool is not None:
+            body["spool_pending"] = services.spool.pending
+        body["ingest_db_failure_at"] = state["ingest_db_failure_at"]
+        return JSONResponse(body, status_code=code)
 
     @app.get("/metrics", tags=["observabilidade"])
     async def metrics(
@@ -1620,6 +1834,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         # completo): testa também a saída para a internet e o destino.
         url: str | None = Field(default=None, min_length=1, max_length=2048)
         timeout_seconds: float = Field(default=15.0, ge=1, le=60)
+
+        @field_validator("url")
+        @classmethod
+        def _url_text(cls, value: str | None) -> str | None:
+            return None if value is None else url_text(value)
 
     @app.post("/v1/smoke", tags=["testes em produção"])
     async def smoke(

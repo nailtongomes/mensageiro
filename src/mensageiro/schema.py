@@ -71,6 +71,8 @@ Index("ix_webhooks_host", webhooks.c.url_host, webhooks.c.status)
 Index("ix_webhooks_event", webhooks.c.event, webhooks.c.status)
 Index("ix_webhooks_updated", webhooks.c.updated_at)
 Index("ix_webhooks_user", webhooks.c.user_id, webhooks.c.status)
+# Resumo: revisões criadas na janela (sem filtro de status).
+Index("ix_webhooks_revision_created", webhooks.c.revision_created_at)
 
 # Rótulos livres (ex.: user_id=42) para filtros e agrupamentos.
 labels = Table(
@@ -213,5 +215,7 @@ alert_state = Table(
     Column("since", BigInteger, nullable=False),
     Column("last_seen", BigInteger, nullable=False),
     Column("notified_at", BigInteger, nullable=True),
+    # Gravidade do último aviso enviado: só a piora além dela notifica na hora.
+    Column("notified_severity", String(16), nullable=True),
     Column("summary", Text, nullable=False),
 )

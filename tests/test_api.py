@@ -278,6 +278,10 @@ def test_alert_state_and_notifications(services, clock, monkeypatch):
     since = services.alerts.evaluate()[0].since
     assert since is not None
     services.maintenance.heartbeat("w1", "worker", 0, clock.now_ms())
+    # 1.3.0: só é resolvido depois de ALERT_RESOLVE_SECONDS sem aparecer (oscilação não notifica).
+    assert services.alerts.sync_and_notify()["resolved"] == 0
+    clock.advance(services.settings.alert_resolve_seconds)
+    services.maintenance.heartbeat("w1", "worker", 0, clock.now_ms())
     out = services.alerts.sync_and_notify()
     assert out["resolved"] == 1 and "RESOLVIDO" in sent[-1][1]["json"]["text"]
 

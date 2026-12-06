@@ -67,6 +67,8 @@ def make_settings(backend: str, tmp_path: Path, **overrides: object) -> Settings
         "db_pool_size": 5,
         # Token curto e sem PUBLIC_URL de propósito nos testes (avisos testados à parte, D-55).
         "config_warnings_ignore": ["weak_token", "public_url"],
+        # Os testes leem o resumo logo depois de gravar; o cache é testado à parte.
+        "stats_cache_seconds": 0,
     }
     values.update(overrides)
     return Settings(**values)  # type: ignore[arg-type]
