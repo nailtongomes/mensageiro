@@ -281,7 +281,7 @@ def test_uvicorn_keepalive_is_above_the_caddy_upstream_idle(tmp_path, monkeypatc
         server.started = True
 
     monkeypatch.setattr("uvicorn.Server.run", fake_run)
-    settings = make_settings("sqlite", tmp_path)
+    settings = make_settings("sqlite", tmp_path, max_requests=0, max_rss_mib=0, gc_freeze=False)
     cli._run_http(settings, True)
     assert seen["timeout_keep_alive"] == settings.http_keepalive_seconds == 75
     for name in ("deploy/Caddyfile", "deploy/Caddyfile.postgres"):
