@@ -270,7 +270,16 @@ def test_uvicorn_only_trusts_the_configured_proxies(tmp_path, monkeypatch):
         server.started = True
 
     monkeypatch.setattr("uvicorn.Server.run", fake_run)
-    cli._run_http(make_settings("sqlite", tmp_path, forwarded_allow_ips="10.0.0.0/8"), True)
+    # Sem reciclagem (D-71): um processo só, sem trocar para o supervisor.
+    settings = make_settings(
+        "sqlite",
+        tmp_path,
+        forwarded_allow_ips="10.0.0.0/8",
+        max_requests=0,
+        max_rss_mib=0,
+        gc_freeze=False,
+    )
+    cli._run_http(settings, True)
     assert seen["forwarded_allow_ips"] == "10.0.0.0/8" and seen["proxy_headers"] is True
 
 

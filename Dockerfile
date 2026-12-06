@@ -39,6 +39,10 @@ RUN echo "apt-get upgrade: ${APT_REFRESH}" \
     && rm -rf /usr/local/lib/python3*/ensurepip /usr/local/bin/pip* \
     && useradd --uid 10001 --create-home app && mkdir -p /data && chown app:app /data
 COPY --from=build /app/.venv /app/.venv
+# MALLOC_ARENA_MAX=2 (D-71): o glibc cria uma arena de memória por thread (até 8 × núcleos), e o
+# processo tem ~40 threads (pool das rotas, escritores da ingestão, worker, DNS, spool). Cada
+# arena guarda a sua sobra sem devolver ao sistema: o RSS sobe sem vazamento de verdade.
+ENV MALLOC_ARENA_MAX=2
 ENV PATH=/app/.venv/bin:$PATH \
     PYTHONUNBUFFERED=1 \
     MENSAGEIRO_DATA_DIR=/data \

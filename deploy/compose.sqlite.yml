@@ -11,7 +11,7 @@ services:
   mensageiro:
     logging: *logging
     # Versão fixa: atualize trocando a tag (veja CHANGELOG.md e docs/release.md).
-    image: ghcr.io/nailtongomes/mensageiro:1.3.0
+    image: ghcr.io/nailtongomes/mensageiro:1.4.0
     command: ["serve"]
     restart: unless-stopped
     env_file: .env
@@ -25,6 +25,7 @@ services:
     stop_grace_period: 60s
     # Medido com estes limites (docs/operacao.md): ~70 MiB parado; 10 PUT/s + lotes de 500
     # pedidos: CPU média 11% (pico 30%) e ~90 MiB. Saturado (~250 PUT/s): ~1 núcleo e ~112 MiB.
+    # Desde a 1.4.0, +~15 MiB do supervisor da reciclagem (MAX_RSS_MIB=200 recicla antes do limite).
     deploy:
       resources:
         limits: {cpus: "1.0", memory: 256M}

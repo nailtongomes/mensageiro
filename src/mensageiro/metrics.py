@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 from prometheus_client.core import GaugeMetricFamily, Metric
 from prometheus_client.registry import Collector
+
+from .recycle import read_rss_bytes
 
 if TYPE_CHECKING:
     from .alerts import Alerts
@@ -119,6 +121,19 @@ class Metrics:
             "Requisições cortadas com 408 por não enviarem o corpo no prazo",
             registry=self.registry,
         )
+        # Reciclagem do processo (D-71). Zeram com o processo: o log registra cada uma.
+        self.recycles = Counter(
+            "mensageiro_recycles_total",
+            "Reciclagens disparadas neste processo, por motivo (requests, deliveries, rss)",
+            ["reason"],
+            registry=self.registry,
+        )
+        self.process_rss = Gauge(
+            "mensageiro_process_rss_bytes",
+            "Memória residente (RSS) deste processo; NaN fora do Linux",
+            registry=self.registry,
+        )
+        self.process_rss.set_function(_rss_or_nan)
 
     def record_admin(self, action: str, count: int) -> None:
         self.admin_actions.labels(action).inc()
@@ -133,6 +148,11 @@ class Metrics:
 
     def attach_host(self, settings: Settings, backup: AutoBackup) -> None:
         self.registry.register(_HostCollector(settings, backup))
+
+
+def _rss_or_nan() -> float:
+    rss = read_rss_bytes()
+    return float("nan") if rss is None else float(rss)
 
 
 class _HostCollector(Collector):
@@ -226,9 +246,9 @@ class _DbCollector(Collector):
         from .spool import DB_ERRORS
 
         try:
-            summary: dict[str, Any] = self.stats.summary(
-                window_seconds=self.stats.settings.alert_failure_window_seconds
-            )
+            # O mesmo instantâneo da manutenção e do /v1/alerts (STATS_CACHE_SECONDS).
+            summary = self.alerts.summary_snapshot()
+            alerts = self.alerts.snapshot()
         except DB_ERRORS:
             return [GaugeMetricFamily("mensageiro_db_up", "Banco principal respondendo", value=0)]
         out: list[Metric] = [
@@ -270,7 +290,6 @@ class _DbCollector(Collector):
         for reason, count in ((summary.get("ignored") or {}).get("by_reason") or {}).items():
             r.add_metric([reason], count)
         out.append(r)
-        alerts = self.alerts.evaluate(summary)
         a = GaugeMetricFamily("mensageiro_alerts_firing", "Alertas ativos", labels=["severity"])
         for sev in ("critical", "warning"):
             a.add_metric([sev], sum(1 for x in alerts if x.severity == sev))

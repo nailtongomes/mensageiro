@@ -888,32 +888,51 @@ class Repository:
             return []
         with self.db.write(timed=True) as conn:
             now = self.clock.now_ms()
-            conds = [
-                webhooks.c.status == PENDING,
-                webhooks.c.next_attempt_at <= now,
-                or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now),
-                or_(webhooks.c.expires_at.is_(None), webhooks.c.expires_at > now),
-            ]
-            if exclude_hosts:
-                conds.append(not_(webhooks.c.url_host.in_(sorted(exclude_hosts))))
-            if exclude_ids:
-                conds.append(webhooks.c.id.not_in(sorted(exclude_ids)))
+            conds = _due_conditions(now, exclude_hosts, exclude_ids)
             claims: list[Claim] = []
+            # Política resolvida uma vez por texto de sobrescrita nesta reserva: quase todas as
+            # linhas usam o padrão ou umas poucas sobrescritas. Vale só para esta chamada; a
+            # seguinte lê a configuração de novo.
+            policies: dict[str | None, Policy] = {}
             # Linhas que não decifram saem do caminho (expired) e a busca continua, até
             # completar o lote: milhares delas não podem segurar as boas um lote por ciclo.
             for _ in range(10):
-                broken = self._claim_round(conn, conds, limit - len(claims), now, claims)
+                broken = self._claim_round(conn, conds, limit - len(claims), now, claims, policies)
                 if not broken or len(claims) >= limit:
                     break
             return claims
 
+    def has_due(
+        self, exclude_hosts: set[str] | None = None, exclude_ids: set[int] | None = None
+    ) -> bool:
+        """Há entrega para reservar agora (as mesmas condições da reserva)?
+
+        Leitura simples, sem transação de escrita: o worker parado consulta isto antes de
+        reservar. A reserva abre BEGIN IMMEDIATE no SQLite (lock de escrita, na fila com a
+        ingestão) e, no PostgreSQL, uma transação com prazos e ``FOR UPDATE``; sem nada vencido,
+        era isso a cada ``POLL_INTERVAL`` para nada."""
+        with self.db.read() as conn:
+            now = self.clock.now_ms()
+            row = conn.execute(
+                select(webhooks.c.id)
+                .where(*_due_conditions(now, exclude_hosts, exclude_ids))
+                .limit(1)
+            ).first()
+            return row is not None
+
     def _claim_round(
-        self, conn: Connection, conds: list[Any], limit: int, now: int, claims: list[Claim]
+        self,
+        conn: Connection,
+        conds: list[Any],
+        limit: int,
+        now: int,
+        claims: list[Claim],
+        policies: dict[str | None, Policy],
     ) -> int:
         """Uma busca da reserva: acrescenta em ``claims`` e devolve quantas não decifraram."""
         rows = (
             conn.execute(
-                select(webhooks)
+                select(*_CLAIM_COLUMNS)
                 .where(*conds)
                 .order_by(webhooks.c.next_attempt_at)
                 .limit(limit)
@@ -943,7 +962,9 @@ class Repository:
                 )
                 broken.append(row)
                 continue
-            policy = resolve(row["policy"], self.settings)
+            policy = policies.get(row["policy"])
+            if policy is None:
+                policy = policies[row["policy"]] = resolve(row["policy"], self.settings)
             token = new_token()
             lease = now + int((policy.timeout_seconds + self.settings.lease_margin_seconds) * 1000)
             params.append({"b_id": row["id"], "b_token": token, "b_lease": lease})
@@ -2010,6 +2031,46 @@ class Repository:
             )
             self._audit(conn, actor, "dismiss_ignored", f"{ignored_id}:{row['key']}", 1, note, now)
         return self.get_ignored(ignored_id)
+
+
+# Só o que a reserva usa (montar o Claim e encerrar as que não decifram): sem last_error,
+# sensitive_paths, datas e contadores que o worker não lê.
+_CLAIM_COLUMNS = (
+    webhooks.c.id,
+    webhooks.c.key,
+    webhooks.c.revision,
+    webhooks.c.message_id,
+    webhooks.c.url,
+    webhooks.c.url_host,
+    webhooks.c.payload,
+    webhooks.c.sensitive_enc,
+    webhooks.c.secret_enc,
+    webhooks.c.secret_prev_enc,
+    webhooks.c.secret_prev_until,
+    webhooks.c.attempts,
+    webhooks.c.policy,
+    webhooks.c.source_version,
+    webhooks.c.replay_of_revision,
+    webhooks.c.expires_at,
+    webhooks.c.event,
+)
+
+
+def _due_conditions(
+    now: int, exclude_hosts: set[str] | None, exclude_ids: set[int] | None
+) -> list[Any]:
+    """Entregas que a reserva pode pegar agora (``ix_webhooks_due``)."""
+    conds = [
+        webhooks.c.status == PENDING,
+        webhooks.c.next_attempt_at <= now,
+        or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now),
+        or_(webhooks.c.expires_at.is_(None), webhooks.c.expires_at > now),
+    ]
+    if exclude_hosts:
+        conds.append(not_(webhooks.c.url_host.in_(sorted(exclude_hosts))))
+    if exclude_ids:
+        conds.append(webhooks.c.id.not_in(sorted(exclude_ids)))
+    return conds
 
 
 def url_prefix_conditions(prefix: str) -> list[Any]:

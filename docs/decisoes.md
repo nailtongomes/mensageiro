@@ -729,3 +729,74 @@ Também nesta versão, sem mudar contrato:
     caso `worker_down` (D-67) e os campos informativos.
 - Fica para depois: a reserva por destino (o custo da reserva cresce com o acúmulo de um destino
   saturado) e a release que promove a imagem já testada, em vez de construir outra.
+
+## Eficiência (versão 1.4.0)
+
+Medido antes de mudar: num soak de 12 min (SQLite, `serve`, 20 PUT/s com sobrescritas, 10% para
+um destino que falha e o painel lendo a cada 2 s), o processo que atende estabiliza em ~107–113
+MiB depois do aquecimento. Não há vazamento visível; a reciclagem abaixo é rede de segurança, não
+correção.
+
+**D-71. Reciclagem do processo e teto de memória.** A API recicla depois de `MAX_REQUESTS`
+(50 mil) mais um sorteio de até `MAX_REQUESTS_JITTER` (10 mil) requisições; o worker separado,
+depois de `WORKER_MAX_DELIVERIES` (50 mil, mais até 10 mil) tentativas registradas; e qualquer
+processo, acima de `MAX_RSS_MIB` (200), conferido a cada 30 s depois do primeiro minuto. `0`
+desliga cada limite. Reciclar é o mesmo caminho ordenado do SIGTERM (D-69): para de reservar,
+drena as entregas em voo, fecha o spool e sai com `0`.
+
+- No `serve` e na `api` com um processo, a CLI abre a porta e se substitui (`exec`, mesmo PID:
+  continua PID 1 no Docker) por um supervisor mínimo, `python -m mensageiro.recycle`, que só usa
+  a biblioteca padrão (~15 MiB). Ele fica com a porta aberta e sobe o processo seguinte só depois
+  que o anterior saiu: no SQLite, nunca há dois workers nem dois spools ao mesmo tempo. Enquanto
+  troca (~1 s), as conexões novas esperam na fila do kernel em vez de receber "connection
+  refused"; as abertas recebem `Connection: close` por até 5 s antes de fechar. O SIGTERM é
+  repassado ao filho. Código de saída `3` (falha na partida) encerra o supervisor; outra queda
+  sobe outro com espera crescente.
+- Não usamos o supervisor do uvicorn nesse caso: ele perde o gancho de desligamento da D-69,
+  sobe o novo antes de parar o velho no SIGHUP e manda SIGKILL para quem não responde ao ping,
+  mesmo no meio da drenagem. Com `API_WORKERS>1`, o limite de requisições é o do próprio uvicorn
+  (sem a espera descrita abaixo e sem o `Connection: close`).
+- Um primeiro supervisor por `fork` foi descartado: o processo pai ficava com ~38 MiB (pydantic,
+  uvicorn, a CLI), e o copy-on-write fez o PSS somado subir ~21 MiB em 12 min.
+- Com o banco fora (spool com pendentes, falha da ingestão no último minuto ou reserva do worker
+  falhando), a reciclagem espera e registra o motivo uma vez: o processo novo pararia esperando o
+  banco na partida (até 120 s) em vez de aceitar pelo spool (D-04).
+- No `serve`, o worker não tem limite próprio: é reciclado junto com a API.
+- A imagem passa a ter `MALLOC_ARENA_MAX=2`, e o processo faz `gc.freeze()` depois da partida
+  (`GC_FREEZE`). No soak, nenhum dos dois mudou o RSS além do ruído (~5 MiB entre rodadas);
+  ficam como prevenção barata.
+- Custo: ~15 MiB por container `serve`/`api` (o supervisor) e ~1 s de espera para os pedidos de
+  cada troca. Medido de ponta a ponta com 8 clientes: 26 reciclagens em 2 min (6.334
+  requisições) e 3 pelo teto de RSS em 200 s (9.263 requisições), sem nenhuma requisição
+  recusada ou com erro, sem entrega perdida e sem duplicata.
+- Desligar os dois limites (`MAX_REQUESTS=0` e `MAX_RSS_MIB=0`) volta ao processo único da
+  1.3.0. A demo roda assim: o `exec` levaria junto a thread que popula os dados.
+
+Também nesta versão, sem mudar contrato:
+
+- **Worker parado não abre transação de escrita.** Sem nada em voo e com a última reserva vazia,
+  confere com uma leitura (`SELECT ... LIMIT 1`, mesmas condições da reserva) se há entrega
+  vencida antes de reservar. Parado, com 1.000 entregas futuras: de 1,15 para 0,15 transação de
+  escrita por segundo (o que sobra é o heartbeat), no SQLite e no PostgreSQL. O PUT continua
+  acordando o worker na hora, e o lease vencido continua sendo retomado.
+- **Reserva mais enxuta.** A política de entrega é resolvida uma vez por política distinta em
+  cada reserva (de ~3 ms para 0,04 ms em 500 linhas; CPU da reserva no SQLite −20%), e a reserva
+  lê só as 17 colunas que usa (a consulta fica 8% a 27% mais rápida, conforme banco e tamanho do
+  payload).
+- **Um instantâneo dos alertas.** A rodada de manutenção, o `/metrics` e o `/v1/alerts`
+  compartilham a mesma avaliação por `STATS_CACHE_SECONDS`: com os três na mesma janela, de 67
+  para 29 consultas no SQLite (71 para 31 no PostgreSQL).
+- **Keep-alive acima do proxy.** O uvicorn fechava conexões ociosas em 5 s, e o Caddy as mantinha
+  por 2 min: um PUT que chegava no instante do fechamento recebia `502` (2 em 122, reproduzido com
+  o `caddy:2.11.9`). Agora o uvicorn espera `HTTP_KEEPALIVE_SECONDS` (75 s), e os Caddyfiles
+  fecham antes, em 60 s (`transport http { keepalive 60s }`): 0 em 122.
+- **Painel em aba escondida não consulta a API**; ao voltar, atualiza uma vez. O link
+  compartilhado já pausava e passa a atualizar ao voltar.
+- **Perfil `soak` no benchmark** (`--profile soak`): carga constante por `--soak-minutes`, com
+  RSS, PSS e inclinação em MiB/h depois do aquecimento. O smoke da CI não muda; o `rss_max_mib`
+  dele passa a somar supervisor e filho (+~15 MiB) e ganha `pss_max_mib`.
+- Avaliado e **não adotado**: pragmas de leitura do SQLite (`cache_size`, `temp_store`,
+  `mmap_size`). Num banco de 200 mil linhas (403 MB), só a lista filtrada por rótulo com total
+  melhorou (~400 para ~290 ms); o resto ficou no ruído. O `cache_size` é por conexão (até 10 no
+  pool): 8 MiB custariam até ~60 MiB, contra o teto de 200 MiB. O `mmap_size` de 64 MiB somou
+  ~60 MiB de RSS sem ganho.

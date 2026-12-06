@@ -549,7 +549,9 @@ def test_uvicorn_budget_and_header_limit(tmp_path, monkeypatch):
         server.started = True
 
     monkeypatch.setattr("uvicorn.Server.run", fake_run)
-    cli._run_http(make_settings("sqlite", tmp_path), True)
+    # Sem reciclagem (D-71): um processo só, sem o supervisor.
+    settings = make_settings("sqlite", tmp_path, max_requests=0, max_rss_mib=0, gc_freeze=False)
+    cli._run_http(settings, True)
     assert seen["timeout_graceful_shutdown"] == 20  # antes: 25, e o worker só drenava depois
     assert seen["h11_max_incomplete_event_size"] == cli.HEADER_MAX_BYTES
     assert seen["on_exit"] is not None

@@ -386,6 +386,8 @@ class _GuardAndMeasure:
                 return
             if message["type"] == "http.response.start":
                 status = message["status"]
+                if scope["app"].state.close_connections:  # reciclagem do processo (D-71)
+                    message["headers"] = [*message.get("headers", ()), (b"connection", b"close")]
             await send(message)
 
         try:
@@ -636,6 +638,25 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     )
     # Chamado pelo servidor (cli) assim que chega o SIGTERM/SIGINT, antes da espera das conexões.
     app.state.begin_shutdown = begin_shutdown_threadsafe
+
+    def recycle_blocker() -> str | None:
+        """Motivo para adiar a reciclagem do processo (D-71). Com o banco fora, o processo novo
+        esperaria o banco na partida (até STARTUP_DB_WAIT_SECONDS) em vez de aceitar pedidos
+        pelo spool (D-04); este continua atendendo e recicla quando o banco voltar."""
+        if services.spool is not None and services.spool.pending:
+            return "há pedidos no spool esperando o banco"
+        failed_at = state["ingest_db_failure_at"]
+        if failed_at is not None and repo.clock.now_ms() - failed_at < 60_000:
+            return "a ingestão não gravou no banco no último minuto"
+        worker = state["worker"]
+        if worker is not None and worker.db_failing:
+            return "o worker não alcança o banco"
+        return None
+
+    app.state.recycle_blocker = recycle_blocker
+    # Reciclando: cada resposta leva "Connection: close" e o cliente reconecta no processo novo.
+    app.state.close_connections = False
+    app.state.metrics = services.metrics
 
     # ------------------------------------------------------------ middleware
     # ASGI puro (BaseHTTPMiddleware custa caro por requisição): limite de corpo + métricas.
@@ -1561,19 +1582,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     ) -> dict[str, Any]:
         return services.stats.groups(by, f, limit=limit, sort=sort, only_problems=only_problems)
 
-    def evaluate_alerts() -> dict[str, Any]:
-        alerts = services.alerts.evaluate()
-        return {
-            "status": "critical"
-            if any(a.severity == "critical" for a in alerts)
-            else ("warning" if alerts else "ok"),
-            "alerts": [a.as_dict() for a in alerts],
-        }
-
     @app.get("/v1/alerts", dependencies=auth, tags=["observabilidade"])
     def list_alerts() -> dict[str, Any]:
         try:
-            return dict(stats_cache.get(("alerts",), evaluate_alerts))
+            # Instantâneo compartilhado com o /metrics e a manutenção (STATS_CACHE_SECONDS).
+            alerts = services.alerts.snapshot()
         except DB_ERRORS as exc:
             alerts = services.alerts.database_down(exc)  # sem cache: não depende do banco
         return {
@@ -1927,7 +1940,24 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
 def app_from_env() -> FastAPI:
     """Fábrica usada pelo uvicorn com vários processos (``MENSAGEIRO_API_WORKERS``)."""
+    import os
+    import signal
+
+    from .. import recycle
     from ..config import Settings
     from ..services import build_services
 
-    return create_app(build_services(Settings()))
+    settings = Settings()
+    app = create_app(build_services(settings))
+    # D-71: aqui o limite de requisições é do próprio uvicorn. O teto de RSS recicla com um
+    # SIGTERM para si mesmo (o servidor deste processo sai em ordem) e o supervisor do uvicorn
+    # sobe outro processo no lugar.
+    recycler = recycle.Recycler(
+        settings,
+        app.state.metrics,
+        lambda: os.kill(os.getpid(), signal.SIGTERM),
+        app.state.recycle_blocker,
+    )
+    recycler.start_rss_watch()
+    recycle.freeze_heap(settings)
+    return app

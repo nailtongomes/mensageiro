@@ -56,6 +56,17 @@ def _reset_pg() -> None:
     engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def _no_exec_in_tests(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Com a reciclagem ligada (D-71), ``cli._run_http`` faz ``exec`` no supervisor: num teste,
+    isso substituiria o próprio pytest, que sairia com 0 no meio da suíte. Falhe alto."""
+
+    def refuse(*args: object) -> None:
+        raise AssertionError("os.execv num teste: passe max_requests=0 e max_rss_mib=0")
+
+    monkeypatch.setattr(os, "execv", refuse)
+
+
 def make_settings(backend: str, tmp_path: Path, **overrides: object) -> Settings:
     url = f"sqlite:///{tmp_path / 'test.db'}" if backend == "sqlite" else PG_URL
     values: dict[str, object] = {
