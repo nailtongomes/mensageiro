@@ -10,6 +10,8 @@ from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 from prometheus_client.core import GaugeMetricFamily, Metric
 from prometheus_client.registry import Collector
 
+from .recycle import read_rss_bytes
+
 if TYPE_CHECKING:
     from .alerts import Alerts
     from .backup import AutoBackup
@@ -119,6 +121,19 @@ class Metrics:
             "Requisições cortadas com 408 por não enviarem o corpo no prazo",
             registry=self.registry,
         )
+        # Reciclagem do processo (D-71). Zeram com o processo: o log registra cada uma.
+        self.recycles = Counter(
+            "mensageiro_recycles_total",
+            "Reciclagens disparadas neste processo, por motivo (requests, deliveries, rss)",
+            ["reason"],
+            registry=self.registry,
+        )
+        self.process_rss = Gauge(
+            "mensageiro_process_rss_bytes",
+            "Memória residente (RSS) deste processo; NaN fora do Linux",
+            registry=self.registry,
+        )
+        self.process_rss.set_function(_rss_or_nan)
 
     def record_admin(self, action: str, count: int) -> None:
         self.admin_actions.labels(action).inc()
@@ -133,6 +148,11 @@ class Metrics:
 
     def attach_host(self, settings: Settings, backup: AutoBackup) -> None:
         self.registry.register(_HostCollector(settings, backup))
+
+
+def _rss_or_nan() -> float:
+    rss = read_rss_bytes()
+    return float("nan") if rss is None else float(rss)
 
 
 class _HostCollector(Collector):

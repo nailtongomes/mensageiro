@@ -259,6 +259,22 @@ class Settings(BaseSettings):
     # o proxy reaproveitava uma conexão que o uvicorn acabara de fechar e o PUT voltava 502.
     http_keepalive_seconds: float = Field(default=75.0, gt=0)
 
+    # --- Reciclagem do processo e teto de memória (1.4.0, D-71) -------------------
+    # API (serve/api): recicla o processo depois de N requisições + sorteio de 0 a JITTER (os
+    # processos não reciclam juntos). Para de reservar, drena e sai; o supervisor sobe outro com
+    # a porta aberta. 0 desliga.
+    max_requests: int = Field(default=50_000, ge=0)
+    max_requests_jitter: int = Field(default=10_000, ge=0)
+    # Modo worker: recicla depois de N tentativas de entrega + sorteio; o Docker sobe outro. No
+    # serve, o worker recicla junto com a API (vale MAX_REQUESTS). 0 desliga.
+    worker_max_deliveries: int = Field(default=50_000, ge=0)
+    worker_max_deliveries_jitter: int = Field(default=10_000, ge=0)
+    # Teto de memória residente por processo, conferido a cada 30 s (só Linux): acima dele,
+    # recicla do mesmo jeito. 0 desliga.
+    max_rss_mib: int = Field(default=200, ge=0)
+    # gc.freeze() depois da partida: o coletor deixa de percorrer o que vive o processo inteiro.
+    gc_freeze: bool = True
+
     @field_validator(
         "api_tokens",
         "api_readonly_tokens",
@@ -330,6 +346,8 @@ class Settings(BaseSettings):
         # Comparados em minúsculas com a URL: "HTTPS" ou "API.Cliente.com" recusavam todo PUT.
         self.allowed_url_schemes = [v.lower() for v in self.allowed_url_schemes]
         self.allowed_hosts = [v.lower() for v in self.allowed_hosts]
+        if 0 < self.max_rss_mib < 64:
+            raise ValueError("max_rss_mib: 0 (desligado) ou 64 ou mais")
         longest = max(self.retention_delivered_seconds, self.retention_failed_seconds)
         if self.dedup_window_seconds < longest:
             raise ValueError(

@@ -5,6 +5,7 @@ carga, tudo em loopback. Cada cenário começa com banco limpo.
 
     uv run python -m bench.run --backend sqlite --profile smoke --out resultado.json
     uv run python -m bench.run --backend postgres --profile full --out pg.json
+    uv run python -m bench.run --profile soak --soak-minutes 30 --out soak.json   # memória
 
 Limites de segurança: só aceita alvos em 127.0.0.1, cada cenário tem teto de requisições
 e de duração, e o processo aborta o cenário que estourar o prazo.
@@ -43,6 +44,10 @@ RX_PORT = 18501
 FAST = f"http://127.0.0.1:{RX_PORT}/fast"
 MAX_REQUESTS_PER_SCENARIO = 200_000
 MAX_SCENARIO_SECONDS = 900
+# Soak de memória (D-71): amostra do RSS do serviço a cada 10 s; os 2 primeiros minutos são
+# aquecimento (caches, pool, páginas do SQLite) e ficam fora da inclinação.
+SOAK_SAMPLE_SECONDS = 10.0
+SOAK_WARMUP_SECONDS = 120.0
 
 
 @dataclass(frozen=True)
@@ -108,6 +113,10 @@ PROFILES = {
 }
 
 
+# Soak: só o cenário soak_memory (fora do smoke do CI); os outros campos não são usados.
+PROFILES["soak"] = PROFILES["smoke"]
+
+
 def pct(values: list[float], p: float) -> float | None:
     if not values:
         return None
@@ -140,6 +149,9 @@ class Sampler:
         self.pids: dict[str, list[int]] = {}
         self.no_children: set[str] = set()
         self.rss: dict[str, list[float]] = {}
+        # PSS (Linux): com o supervisor da 1.4.0 (D-71), pai e filho dividem as páginas do fork;
+        # somar o RSS dos dois conta essas páginas duas vezes. Só para o serviço.
+        self.pss: dict[str, list[float]] = {}
         # pid -> (nome, cpu inicial, instante inicial, cpu final, instante final)
         self._cpu: dict[int, list[Any]] = {}
         self._stop = threading.Event()
@@ -152,6 +164,7 @@ class Sampler:
 
     def start(self) -> None:
         self.rss = {}
+        self.pss = {}
         self._cpu = {}
         self._stop.clear()
 
@@ -162,7 +175,7 @@ class Sampler:
         def sample() -> None:
             now = time.monotonic()
             for name, pids in list(self.pids.items()):
-                rss = 0.0
+                rss = pss = 0.0
                 seen: set[int] = set()
                 for pid in pids:
                     try:
@@ -179,6 +192,9 @@ class Sampler:
                         with contextlib.suppress(psutil.Error):
                             used = cpu_seconds(proc)
                             rss += proc.memory_info().rss
+                            if name == "service":
+                                with contextlib.suppress(psutil.Error, AttributeError):
+                                    pss += proc.memory_full_info().pss
                             entry = self._cpu.get(proc.pid)
                             if entry is None:
                                 self._cpu[proc.pid] = [name, used, now, used, now]
@@ -186,6 +202,8 @@ class Sampler:
                                 entry[3], entry[4] = used, now
                 if seen:
                     self.rss.setdefault(name, []).append(rss / 1024**2)
+                    if pss:
+                        self.pss.setdefault(name, []).append(pss / 1024**2)
 
         def loop() -> None:
             sample()
@@ -210,6 +228,7 @@ class Sampler:
             name: {
                 "cpu_avg_pct": round(cpu.get(name, 0.0) / wall * 100, 1),
                 "rss_max_mib": round(max(self.rss[name]), 1) if self.rss.get(name) else None,
+                **({"pss_max_mib": round(max(self.pss[name]), 1)} if self.pss.get(name) else {}),
             }
             for name in names
         }
@@ -225,8 +244,12 @@ class Bench:
         topology: str = "serve",
         api_workers: int = 3,
         workers: int = 2,
+        soak_minutes: float | None = None,
+        soak_rate: float = 20.0,
     ) -> None:
         self.backend = backend
+        self.soak_minutes = soak_minutes
+        self.soak_rate = soak_rate
         self.topology = topology
         self.api_workers = api_workers
         self.workers = workers
@@ -531,7 +554,10 @@ class Bench:
         self.sampler.start()
         t0 = time.time()
         try:
-            result = await asyncio.wait_for(fn(), timeout=MAX_SCENARIO_SECONDS)
+            limit = MAX_SCENARIO_SECONDS
+            if self.soak_minutes is not None:
+                limit = max(limit, self.soak_minutes * 60 + 600)
+            result = await asyncio.wait_for(fn(), timeout=limit)
         except TimeoutError:
             result = {"error": "cenário excedeu o tempo máximo"}
         resources = self.sampler.stop()
@@ -948,6 +974,132 @@ class Bench:
             + sum(batch_errors.values()),
         }
 
+    async def s_soak(self) -> dict[str, Any]:
+        """Memória sob carga mista sustentada (D-71): PUTs novos e sobrescritas (entregues no
+        receptor rápido), um destino que sempre falha (retentativas) e as leituras do painel
+        (resumo, alertas, listas) a cada 2 s. O RSS do serviço (pai e filhos) é amostrado a cada
+        10 s; a inclinação (MiB/h) é a regressão linear depois do aquecimento.
+
+        As variáveis do serviço vêm do ambiente de quem roda o benchmark (ex.: MALLOC_ARENA_MAX,
+        MENSAGEIRO_GC_FREEZE, MENSAGEIRO_MAX_REQUESTS)."""
+        assert self.soak_minutes is not None
+        self.fresh()
+        deadline = time.monotonic() + self.soak_minutes * 60
+        rate = self.soak_rate
+        statuses: dict[str, int] = {}
+        reads: dict[str, int] = {}
+        samples: list[dict[str, Any]] = []
+        child_pids: set[int] = set()
+        seq = iter(range(10**9))
+
+        def count(where: dict[str, int], name: str) -> None:
+            where[name] = where.get(name, 0) + 1
+
+        def make(i: int) -> tuple[str, dict[str, Any]]:
+            kind = i % 10
+            if kind == 0:  # destino que sempre falha: retentativas e erros no painel
+                return f"soak-err:{i % 200}", {"url": f"http://127.0.0.1:{RX_PORT}/err"}
+            if kind < 4:  # sobrescrita de chaves existentes
+                return f"soak-ow:{i % 500}", {"url": FAST}
+            return f"soak:{i}", {"url": FAST}
+
+        async def writer(n: int, writers: int) -> None:
+            conn = RawConnection("127.0.0.1", API_PORT, {"authorization": f"Bearer {TOKEN}"})
+            interval = writers / rate
+            next_at = time.monotonic() + n / rate
+            try:
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(max(0.0, next_at - time.monotonic()))
+                    next_at += interval
+                    i = next(seq)
+                    key, body = make(i)
+                    body.update(
+                        payload={"i": i, "status": "andamento", "texto": "x" * (i % 2000)},
+                        labels={"tenant": str(i % 7)},
+                    )
+                    try:
+                        status, _ = await conn.request("PUT", f"/v1/webhooks/{key}", body)
+                    except (OSError, asyncio.IncompleteReadError) as exc:
+                        count(statuses, type(exc).__name__)
+                        continue
+                    count(statuses, str(status))
+            finally:
+                await conn.close()
+
+        async def dashboard() -> None:
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{API_PORT}",
+                headers={"authorization": f"Bearer {TOKEN}"},
+                timeout=30,
+            ) as client:
+                while time.monotonic() < deadline:
+                    for path in (
+                        "/v1/stats/summary",
+                        "/v1/alerts",
+                        "/v1/webhooks?limit=50",
+                        "/v1/webhooks?limit=50&situation=retrying",
+                    ):
+                        try:
+                            r = await client.get(path)
+                            count(reads, str(r.status_code))
+                        except httpx.HTTPError as exc:
+                            count(reads, type(exc).__name__)
+                    await asyncio.sleep(2)
+
+        def sample(t0: float) -> None:
+            assert self.service is not None
+            try:
+                root = psutil.Process(self.service.pid)
+                group = [root, *root.children(recursive=True)]
+            except psutil.Error:
+                return
+            rss = pss = biggest = 0.0
+            for proc in group:
+                with contextlib.suppress(psutil.Error):
+                    one = float(proc.memory_info().rss)
+                    rss += one
+                    biggest = max(biggest, one)
+                    with contextlib.suppress(psutil.Error, AttributeError):
+                        pss += proc.memory_full_info().pss
+                    if proc.pid != root.pid:
+                        child_pids.add(proc.pid)
+            samples.append(
+                {
+                    "t": round(time.monotonic() - t0, 1),
+                    "rss_mib": round(rss / 1024**2, 1),
+                    "pss_mib": round(pss / 1024**2, 1) if pss else None,
+                    "largest_process_rss_mib": round(biggest / 1024**2, 1),
+                    "processes": len(group),
+                }
+            )
+
+        async def sampler() -> None:
+            t0 = time.monotonic()
+            while time.monotonic() < deadline:
+                sample(t0)
+                await asyncio.sleep(SOAK_SAMPLE_SECONDS)
+            sample(t0)
+
+        writers = 4
+        await asyncio.gather(sampler(), dashboard(), *(writer(n, writers) for n in range(writers)))
+        # As do destino que falha continuam pendentes (retentativas): até 200 chaves.
+        drain = self.wait_drained(120, expect_pending=200)
+        return {
+            "minutes": self.soak_minutes,
+            "put_rate_target": rate,
+            "puts": statuses,
+            "reads": reads,
+            "failed_requests": sum(v for k, v in statuses.items() if k not in ("200", "201"))
+            + sum(v for k, v in reads.items() if k != "200"),
+            "recycles_observed": max(0, len(child_pids) - 1),
+            "memory": {
+                name: soak_memory(samples, name)
+                for name in ("rss_mib", "pss_mib", "largest_process_rss_mib")
+            },
+            "drain_seconds": drain,
+            "samples": samples,
+        }
+
     async def run(self, only: list[str] | None) -> dict[str, Any]:
         scenarios = {
             "ingest_new_keys": self.s_ingest,
@@ -961,6 +1113,8 @@ class Bench:
             "database_locked_during_ingest": self.s_db_locked,
             "burst_flaskhub": self.s_burst,
         }
+        if self.soak_minutes is not None:  # perfil soak: só a medida de memória
+            scenarios = {"soak_memory": self.s_soak}
         results = {}
         try:
             for name, fn in scenarios.items():
@@ -971,6 +1125,38 @@ class Bench:
             self.stop_service()
             self.stop_receiver()
         return results
+
+
+SERVICE_MEMORY_ENV = (
+    "MALLOC_ARENA_MAX",
+    "MENSAGEIRO_GC_FREEZE",
+    "MENSAGEIRO_MAX_REQUESTS",
+    "MENSAGEIRO_MAX_RSS_MIB",
+)
+
+
+def soak_memory(samples: list[dict[str, Any]], field: str) -> dict[str, Any]:
+    """Início, pico, fim e inclinação (MiB/h, regressão linear depois do aquecimento)."""
+    points = [(s["t"], s[field]) for s in samples if s.get(field) is not None]
+    if not points:
+        return {}
+    steady = [p for p in points if p[0] >= SOAK_WARMUP_SECONDS] or points
+    slope = None
+    if len(steady) >= 3:
+        n = len(steady)
+        mean_t = sum(t for t, _ in steady) / n
+        mean_v = sum(v for _, v in steady) / n
+        var = sum((t - mean_t) ** 2 for t, _ in steady)
+        if var:
+            cov = sum((t - mean_t) * (v - mean_v) for t, v in steady)
+            slope = round(cov / var * 3600, 1)
+    return {
+        "start": points[0][1],
+        "after_warmup": steady[0][1],
+        "peak": max(v for _, v in points),
+        "end": points[-1][1],
+        "slope_mib_per_hour": slope,
+    }
 
 
 def environment(backend: str, pg_url: str) -> dict[str, Any]:
@@ -1024,6 +1210,15 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument(
+        "--soak-minutes",
+        type=float,
+        default=30.0,
+        help="perfil soak: duração da carga sustentada (padrão: 30 min)",
+    )
+    parser.add_argument(
+        "--soak-rate", type=float, default=20.0, help="perfil soak: PUTs por segundo"
+    )
+    parser.add_argument(
         "--pg-url",
         default=os.environ.get(
             "MENSAGEIRO_BENCH_PG_URL",
@@ -1047,6 +1242,8 @@ def main() -> None:
             topology=args.topology,
             api_workers=args.api_workers,
             workers=args.workers,
+            soak_minutes=args.soak_minutes if args.profile == "soak" else None,
+            soak_rate=args.soak_rate,
         )
         results = asyncio.run(bench.run(args.only))
     report = {
@@ -1063,7 +1260,11 @@ def main() -> None:
             "poll_interval": 0.2,
             "db_pool_size": 20,
         },
-        "environment": environment(args.backend, args.pg_url),
+        "environment": {
+            **environment(args.backend, args.pg_url),
+            # Variáveis que mudam a memória do serviço (herdadas por ele).
+            "service_env": {k: v for k, v in os.environ.items() if k in SERVICE_MEMORY_ENV},
+        },
         "scenarios": results,
     }
     args.out.write_text(json.dumps(report, indent=2, ensure_ascii=False))

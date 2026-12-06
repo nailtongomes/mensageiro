@@ -9,8 +9,10 @@ import json
 import logging
 import os
 import signal
+import socket
 import sqlite3
 import sys
+import time
 from typing import Any
 
 from . import __version__
@@ -36,17 +38,10 @@ def _require_tokens(settings: Settings) -> None:
 def _run_http(settings: Settings, run_worker: bool) -> None:
     import uvicorn
 
-    from .api.app import create_app
-    from .services import build_services
+    from . import recycle
 
     _require_tokens(settings)
-    limit = settings.http_limit_concurrency
-    if limit is None:
-        # Teto alto: recusar pedido de envio é o pior resultado. Acima disso, 503 e o cliente
-        # tenta de novo; abaixo, os PUTs esperam a vez ou vão para o spool.
-        limit = 1024
-    target: object
-    workers = None
+    options = _uvicorn_options(settings)
     if settings.api_workers > 1 and not run_worker:
         # Vários processos: migra uma vez aqui e cada processo monta seus serviços.
         from .db import Database
@@ -57,14 +52,45 @@ def _run_http(settings: Settings, run_worker: bool) -> None:
             wait_and_migrate(db, settings)  # espera o banco subir (STARTUP_DB_WAIT_SECONDS)
             db.dispose()
         os.environ["MENSAGEIRO_AUTO_MIGRATE"] = "false"
-        target, workers = "mensageiro.api.app:app_from_env", settings.api_workers
-    else:
-        if settings.api_workers > 1:
-            logging.getLogger(__name__).warning(
-                "MENSAGEIRO_API_WORKERS só vale no modo api; serve usa um processo"
-            )
-        target = create_app(build_services(settings), run_worker=run_worker)
-    options: dict[str, Any] = {
+        # D-71: cada processo recicla sozinho, e o supervisor do uvicorn sobe outro no lugar.
+        uvicorn.run(
+            "mensageiro.api.app:app_from_env",
+            factory=True,
+            workers=settings.api_workers,
+            limit_max_requests=settings.max_requests or None,
+            limit_max_requests_jitter=settings.max_requests_jitter,
+            **options,
+        )
+        return
+    if settings.api_workers > 1:
+        logging.getLogger(__name__).warning(
+            "MENSAGEIRO_API_WORKERS só vale no modo api; serve usa um processo"
+        )
+    listen_fd = os.environ.get(recycle.LISTEN_FD_ENV)
+    if listen_fd is not None:  # filho do supervisor: a porta já está aberta
+        sock = socket.socket(fileno=int(listen_fd))
+        _serve_http(settings, run_worker, options, sock)
+        return
+    if not recycle.enabled(settings):
+        _serve_http(settings, run_worker, options)
+        return
+    # D-71: abre a porta e vira o supervisor (só biblioteca padrão, ~12 MiB), que fica com ela
+    # e sobe um filho por vez; cada filho atende até reciclar. O PID continua o mesmo (o 1 no
+    # Docker recebe o SIGTERM e repassa ao filho).
+    sock = uvicorn.Config("mensageiro.api.app:app_from_env", **options).bind_socket()
+    sys.stdout.flush()
+    mode = "serve" if run_worker else "api"
+    supervisor = ["-m", "mensageiro.recycle", str(sock.fileno()), mode, settings.log_level]
+    os.execv(sys.executable, [sys.executable, *supervisor])  # noqa: S606
+
+
+def _uvicorn_options(settings: Settings) -> dict[str, Any]:
+    limit = settings.http_limit_concurrency
+    if limit is None:
+        # Teto alto: recusar pedido de envio é o pior resultado. Acima disso, 503 e o cliente
+        # tenta de novo; abaixo, os PUTs esperam a vez ou vão para o spool.
+        limit = 1024
+    return {
         "host": settings.host,
         "port": settings.port,
         "log_level": settings.log_level,
@@ -84,18 +110,50 @@ def _run_http(settings: Settings, run_worker: bool) -> None:
         # (implementação h11; o padrão do h11 é 16 KiB).
         "h11_max_incomplete_event_size": HEADER_MAX_BYTES,
     }
-    if workers is not None:
-        uvicorn.run(target, factory=True, workers=workers, **options)
-        return
+
+
+def _serve_http(
+    settings: Settings, run_worker: bool, options: dict[str, Any], sock: Any = None
+) -> None:
+    """Monta a app e atende. Com ``sock`` (porta herdada do supervisor), é o processo filho
+    que recicla (D-71)."""
+    import uvicorn
+
+    from . import recycle
+    from .api.app import create_app
+    from .services import build_services
+
+    try:
+        target = create_app(build_services(settings), run_worker=run_worker)
+    except Exception:
+        if sock is None:
+            raise
+        logging.getLogger(__name__).exception("falha na partida do processo")
+        sys.exit(recycle.STARTUP_FAILURE)  # o supervisor não tenta de novo em laço
     config = uvicorn.Config(target, **options)
-    hook = getattr(getattr(target, "state", None), "begin_shutdown", None)
+    hook = target.state.begin_shutdown
     server = _server_class()(config, hook)
-    server.run()
+    if sock is not None:
+        server.max_requests = recycle.with_jitter(
+            settings.max_requests, settings.max_requests_jitter
+        )
+        server.recycler = recycle.Recycler(
+            settings, target.state.metrics, server.begin_recycle, target.state.recycle_blocker
+        )
+        server.recycler.start_rss_watch()
+        server.app_state = target.state
+    recycle.freeze_heap(settings)  # app e serviços montados: o que vem daqui é por requisição
+    if sock is None:
+        server.run()
+    else:
+        server.run(sockets=[sock])
     if not server.started:
-        sys.exit(3)  # STARTUP_FAILURE, como no uvicorn.run
+        sys.exit(recycle.STARTUP_FAILURE)  # como no uvicorn.run
 
 
 HEADER_MAX_BYTES = 32 * 1024
+# Reciclagem (D-71): espera máxima para as conexões abertas fecharem antes de sair.
+RECYCLE_DRAIN_SECONDS = 5.0
 
 
 def _server_class() -> type:
@@ -106,11 +164,25 @@ def _server_class() -> type:
 
         O uvicorn só chama o lifespan (onde o worker parava) depois de esperar as conexões
         HTTP; até lá o worker do ``serve`` continuava reservando entregas. Com o aviso, o worker
-        para de reservar na hora e drena em paralelo com as conexões."""
+        para de reservar na hora e drena em paralelo com as conexões.
+
+        No processo filho do supervisor (D-71), também recicla: depois de ``max_requests``
+        requisições (contadas pelo uvicorn) ou quando o ``recycler`` pede (teto de RSS). A
+        reciclagem para de aceitar conexões (a porta segue aberta no pai e as novas esperam na
+        fila do kernel), avisa o worker como no sinal e responde ``Connection: close`` nas
+        conexões abertas, até elas fecharem ou ``RECYCLE_DRAIN_SECONDS``. Só então sai como no
+        SIGTERM, mas com código 0, e o supervisor sobe outro. Fechar de cara uma conexão ociosa
+        (o que o uvicorn faz no sinal) derrubava o pedido que o cliente mandasse nela no mesmo
+        instante."""
 
         def __init__(self, config: Any, on_exit: Any = None) -> None:
             super().__init__(config)
             self.on_exit = on_exit
+            self.max_requests: int | None = None
+            self.recycler: Any = None
+            self.app_state: Any = None
+            self.recycle_requested = False
+            self._drain_started: float | None = None
 
         def handle_exit(self, sig: int, frame: Any) -> None:
             super().handle_exit(sig, frame)
@@ -118,10 +190,39 @@ def _server_class() -> type:
                 with contextlib.suppress(Exception):  # manipulador de sinal: nunca levanta
                     self.on_exit()
 
+        def begin_recycle(self) -> None:
+            """Disparo da reciclagem (laço de eventos ou thread do RSS): o resto vem no tick."""
+            self.recycle_requested = True
+            if self.on_exit is not None:
+                with contextlib.suppress(Exception):
+                    self.on_exit()
+
+        async def on_tick(self, counter: int) -> bool:
+            if await super().on_tick(counter):
+                return True
+            limit, total = self.max_requests, self.server_state.total_requests
+            if limit is not None and total >= limit and self.recycler is not None:
+                self.recycler.request("requests", f"reciclando o processo após {total} requisições")
+            if not self.recycle_requested:
+                return False
+            now = time.monotonic()
+            if self._drain_started is None:
+                self._drain_started = now
+                for server in self.servers:
+                    server.close()
+                if self.app_state is not None:
+                    self.app_state.close_connections = True
+            if not self.server_state.connections or now - self._drain_started > (
+                RECYCLE_DRAIN_SECONDS
+            ):
+                self.should_exit = True
+            return self.should_exit
+
     return Server
 
 
 def _run_worker(settings: Settings) -> None:
+    from . import recycle
     from .services import build_services
     from .worker import Worker
 
@@ -133,12 +234,24 @@ def _run_worker(settings: Settings) -> None:
         mode="worker",
         alerts_sync=services.alerts.sync_and_notify,
         alerts_outage=services.alerts.database_unreachable,
+        max_deliveries=recycle.with_jitter(
+            settings.worker_max_deliveries, settings.worker_max_deliveries_jitter
+        ),
     )
 
     async def main() -> None:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
             loop.add_signal_handler(sig, worker.stop)
+        # D-71: reciclar é parar como no SIGTERM (drena e sai com 0); o Docker sobe outro.
+        worker.recycler = recycle.Recycler(
+            settings,
+            services.metrics,
+            lambda: loop.call_soon_threadsafe(worker.stop),
+            lambda: "o worker não alcança o banco" if worker.db_failing else None,
+        )
+        worker.recycler.start_rss_watch()
+        recycle.freeze_heap(settings)
         await worker.run()
 
     asyncio.run(main())

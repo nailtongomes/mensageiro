@@ -20,6 +20,7 @@ from .guard import GuardedTransport
 from .headers import delivery_headers
 from .maintenance import Maintenance
 from .metrics import Metrics
+from .recycle import Recycler
 from .repository import AttemptResult, Claim, Repository
 from .spool import DB_ERRORS, db_down
 from .testrun import delay_seconds, is_test_url, simulate
@@ -69,6 +70,8 @@ class Worker:
         run_maintenance: bool = True,
         alerts_sync: Callable[[], object] | None = None,
         alerts_outage: Callable[[BaseException], object] | None = None,
+        max_deliveries: int | None = None,
+        recycler: Recycler | None = None,
     ) -> None:
         self.repo = repo
         self.settings = repo.settings
@@ -98,6 +101,11 @@ class Worker:
         # gravação em backoff a reserva expira, e reservar de novo reenviaria o que já deu certo.
         self._unrecorded: Counter[int] = Counter()
         self._db_executor: ThreadPoolExecutor | None = None
+        # Modo worker (D-71): recicla o processo depois de N tentativas gravadas. No serve o
+        # worker recicla junto com a API (None aqui).
+        self.max_deliveries = max_deliveries
+        self.recycler = recycler
+        self.attempts_recorded = 0
 
     def notify(self) -> None:
         """Acorda o loop (chamado pela API no modo ``serve`` após um PUT)."""
@@ -110,6 +118,11 @@ class Worker:
     @property
     def in_flight(self) -> int:
         return len(self._inflight)
+
+    @property
+    def db_failing(self) -> bool:
+        """A última reserva falhou por causa do banco (adia a reciclagem, D-71)."""
+        return self._claim_failures > 0
 
     async def _db(self, fn: Callable[..., T], *args: Any) -> T:
         """Chamada bloqueante ao banco no executor próprio do worker."""
@@ -321,6 +334,12 @@ class Worker:
                 del self._unrecorded[claim.id]
         self.metrics.deliveries.labels(outcome=outcome).inc()
         self.metrics.delivery_duration.observe(result.duration_ms / 1000)
+        self.attempts_recorded += 1
+        limit = self.max_deliveries
+        if limit is not None and self.attempts_recorded >= limit and self.recycler is not None:
+            self.recycler.request(
+                "deliveries", f"reciclando o processo após {self.attempts_recorded} entregas"
+            )
         if outcome != "delivered":
             log.info(
                 "entrega %s rev=%d tentativa=%d -> %s (%s)",
