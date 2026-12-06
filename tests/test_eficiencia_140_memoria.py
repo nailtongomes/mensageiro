@@ -439,6 +439,9 @@ def test_serve_recycles_without_failed_requests(tmp_path):
                 r = c.put(f"/v1/webhooks/k:{i}", json={"url": "test://ok", "payload": {"i": i}})
                 statuses.append(r.status_code)
                 statuses.append(c.get(f"/v1/webhooks/k:{i}").status_code)
+                # O uvicorn confere o limite a cada ~0,1 s: sem pausa, uma rajada passa de 70
+                # requisições por filho e as 3 reciclagens dependiam da velocidade da máquina.
+                time.sleep(0.02)
             deadline = time.monotonic() + 20
             pending = None
             while time.monotonic() < deadline:
