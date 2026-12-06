@@ -21,6 +21,7 @@ jobs:
   prepare:
     name: versão e changelog
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.v.outputs.tag }}
       sha: ${{ steps.v.outputs.sha }}
@@ -55,6 +56,7 @@ jobs:
           echo "sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
           echo "Versão ${tag} no commit ${GITHUB_SHA}" >> "${GITHUB_STEP_SUMMARY}"
 
+  # Job que chama workflow reutilizável não aceita timeout-minutes: valem os do ci.yml.
   checks:
     needs: [prepare]
     uses: ./.github/workflows/ci.yml
@@ -63,6 +65,7 @@ jobs:
     name: migração a partir da versão anterior
     needs: [prepare]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     services:
       postgres:
         image: postgres:17.12
@@ -87,6 +90,7 @@ jobs:
     name: benchmark contra baseline
     needs: [prepare]
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
@@ -104,6 +108,8 @@ jobs:
     name: publicar no GHCR
     needs: [prepare, checks, upgrade, benchmark]
     runs-on: ubuntu-24.04
+    # Build amd64 + arm64 (QEMU) sem cache da camada do apt.
+    timeout-minutes: 60
     permissions:
       contents: write
       packages: write
@@ -137,7 +143,11 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: VERSION=${{ needs.prepare.outputs.tag }}
+          # APT_REFRESH novo a cada execução: o apt-get upgrade roda de novo e a versão sai com
+          # as correções do Debian publicadas até agora, mesmo com a imagem base igual.
+          build-args: |
+            VERSION=${{ needs.prepare.outputs.tag }}
+            APT_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha

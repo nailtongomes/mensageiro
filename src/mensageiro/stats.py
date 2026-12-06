@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -13,6 +16,7 @@ from .repository import (
     DELIVERED,
     EXPIRED,
     PENDING,
+    UNDECRYPTABLE_ERROR,
     Filters,
     Repository,
     situation_expr,
@@ -51,7 +55,9 @@ def _item_text(item: dict[str, Any], tz: timezone) -> str:
     ref = item["key"] + (f" ({item['event']})" if item.get("event") else "")
     when = _fmt_time(item["at"], tz)
     kind = item["kind"]
-    if kind == "expired":
+    if kind == "expired" and item.get("detail") == UNDECRYPTABLE_ERROR:
+        what = "não enviado por uma falha interna do nosso serviço"  # nada de chave ou config
+    elif kind == "expired":
         attempts = item.get("attempts") or 0
         what = (
             f"não confirmado pelo seu endpoint após {attempts} "
@@ -98,6 +104,45 @@ def _percentile(sorted_values: list[float], p: float) -> float | None:
         return None
     idx = min(len(sorted_values) - 1, max(0, round(p * (len(sorted_values) - 1))))
     return sorted_values[idx]
+
+
+class TtlCache:
+    """Cache curto por chave (``STATS_CACHE_SECONDS``) para leituras caras repetidas.
+
+    Cada aba aberta do painel pede o resumo e os alertas a cada 10 s; com o cache, N abas (e
+    monitores) custam uma agregação a cada poucos segundos. Quem chega enquanto o valor é
+    calculado espera esse cálculo em vez de disparar outro igual. Falhas não ficam em cache.
+    ``seconds`` 0 desliga."""
+
+    MAX_KEYS = 64
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        self._data: dict[Any, tuple[float, Any]] = {}
+        self._locks: dict[Any, threading.Lock] = {}
+        self._guard = threading.Lock()
+
+    def get(self, key: Any, compute: Callable[[], Any]) -> Any:
+        if self.seconds <= 0:
+            return compute()
+        hit = self._data.get(key)
+        if hit is not None and time.monotonic() - hit[0] < self.seconds:
+            return hit[1]
+        with self._guard:
+            if len(self._locks) > self.MAX_KEYS:  # ex.: muitas janelas diferentes
+                self._locks.clear()
+                self._data.clear()
+            lock = self._locks.setdefault(key, threading.Lock())
+        with lock:
+            hit = self._data.get(key)
+            if hit is not None and time.monotonic() - hit[0] < self.seconds:
+                return hit[1]
+            value = compute()
+            self._data[key] = (time.monotonic(), value)
+            return value
+
+    def clear(self) -> None:
+        self._data.clear()
 
 
 class Stats:
@@ -179,7 +224,9 @@ class Stats:
                 for (d,) in conn.execute(
                     select(attempts.c.duration_ms)
                     .where(attempts.c.started_at >= window_start)
-                    .order_by(attempts.c.id.desc())
+                    # started_at (e não id): o banco usa ix_attempts_started para o filtro e a
+                    # ordem; por id, varria a tabela inteira de trás para frente.
+                    .order_by(attempts.c.started_at.desc())
                     .limit(20_000)
                 )
             )

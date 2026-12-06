@@ -295,6 +295,9 @@ class Bench:
             "MENSAGEIRO_POLL_INTERVAL": "0.2",
             "MENSAGEIRO_DB_POOL_SIZE": "20",
             "MENSAGEIRO_BLOCK_PRIVATE_DESTINATIONS": "false",  # receptor em 127.0.0.1 (D-57)
+            # O fim da drenagem é medido consultando /v1/stats/summary: com o cache (1.3.0), a
+            # medida atrasaria até 5 s. Versões sem a opção ignoram a variável.
+            "MENSAGEIRO_STATS_CACHE_SECONDS": "0",
         }
         full_env.update({f"MENSAGEIRO_{k.upper()}": str(v) for k, v in env.items()})
         return full_env

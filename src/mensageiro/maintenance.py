@@ -26,6 +26,12 @@ log = logging.getLogger(__name__)
 
 TERMINAL = (DELIVERED, CANCELLED, EXPIRED)
 
+# Checkpoint do WAL: PASSIVE na rotina (não espera ninguém nem segura escritores). TRUNCATE, que
+# espera os leitores terminarem segurando o lock de escrita, só com o WAL acima disto, e mesmo
+# assim com uma espera curta (WAL_TRUNCATE_BUSY_MS) em vez do busy_timeout de segundos.
+WAL_TRUNCATE_BYTES = 64 * 1024 * 1024
+WAL_TRUNCATE_BUSY_MS = 100
+
 
 class Maintenance:
     def __init__(self, repo: Repository) -> None:
@@ -39,7 +45,7 @@ class Maintenance:
     # ------------------------------------------------------------ Heartbeat
     def heartbeat(self, worker_id: str, mode: str, in_flight: int, started_at: int) -> None:
         now = self.clock.now_ms()
-        with self.db.write() as conn:
+        with self.db.write(timed=True) as conn:
             updated = conn.execute(
                 update(workers)
                 .where(workers.c.id == worker_id)
@@ -59,7 +65,7 @@ class Maintenance:
                 )
 
     def unregister(self, worker_id: str) -> None:
-        with self.db.write() as conn:
+        with self.db.write(timed=True) as conn:
             conn.execute(delete(workers).where(workers.c.id == worker_id))
 
     # ------------------------------------------------------------ Lock
@@ -343,26 +349,59 @@ class Maintenance:
         if not force and now - self._last_sqlite_maintenance < interval_ms:
             return None
         self._last_sqlite_maintenance = now
+        path = self.db.sqlite_path()
+        wal = path.with_name(path.name + "-wal") if path is not None else None
+        wal_bytes = wal.stat().st_size if wal is not None and wal.exists() else 0
+        mode = "TRUNCATE" if wal_bytes > WAL_TRUNCATE_BYTES else "PASSIVE"
         raw = self.db.engine.raw_connection()
         try:
             cur: Any = raw.cursor()
-            cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            busy, wal_pages, checkpointed = cur.fetchone()
-            cur.execute("PRAGMA freelist_count")
-            free_before = cur.fetchone()[0]
-            cur.execute(
-                f"PRAGMA incremental_vacuum({int(self.settings.sqlite_incremental_vacuum_pages)})"
-            )
-            cur.fetchall()
-            cur.execute("PRAGMA freelist_count")
-            free_after = cur.fetchone()[0]
-            cur.execute("PRAGMA optimize")
+            if mode == "TRUNCATE":
+                # Antes, TRUNCATE a cada SQLITE_CHECKPOINT_INTERVAL com o busy_timeout normal
+                # (5 s): com um leitor aberto (CSV, relatório), PUTs e o worker esperavam até 5 s.
+                cur.execute(f"PRAGMA busy_timeout={WAL_TRUNCATE_BUSY_MS}")
+                try:
+                    cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    busy, wal_pages, checkpointed = cur.fetchone()
+                finally:
+                    cur.execute(f"PRAGMA busy_timeout={int(self.settings.sqlite_busy_timeout_ms)}")
+                if busy:
+                    log.info(
+                        "checkpoint TRUNCATE do WAL (%d MiB) não concluiu: leitor ou escritor "
+                        "ativo; nova tentativa na próxima rodada",
+                        wal_bytes // 1024**2,
+                    )
+            else:
+                cur.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                busy, wal_pages, checkpointed = cur.fetchone()
             cur.close()
         finally:
             raw.close()
+        released = self._vacuum_and_optimize()
         return {
+            "checkpoint_mode": mode,
+            "wal_bytes": wal_bytes,
             "checkpoint_busy": busy,
             "wal_pages": wal_pages,
             "checkpointed_pages": checkpointed,
-            "pages_released": free_before - free_after,
+            "pages_released": released,
         }
+
+    def _vacuum_and_optimize(self) -> int | None:
+        """``incremental_vacuum`` e ``optimize`` escrevem no banco: entram na vez da fila de
+        escrita do processo, como qualquer escrita. Por fora dela, sob escrita contínua, o
+        busy_timeout esgotava ("database is locked") e a rodada de manutenção inteira falhava,
+        inclusive o backup. Se ainda assim falhar, fica para a próxima rodada."""
+        pages = int(self.settings.sqlite_incremental_vacuum_pages)
+        try:
+            with self.db.write() as conn:
+                raw: Any = conn.connection.driver_connection
+                free_before = raw.execute("PRAGMA freelist_count").fetchone()[0]
+                raw.execute(f"PRAGMA incremental_vacuum({pages})").fetchall()
+                free_after = raw.execute("PRAGMA freelist_count").fetchone()[0]
+            with self.db.write() as conn:
+                conn.connection.driver_connection.execute("PRAGMA optimize")  # type: ignore[union-attr]
+        except Exception as exc:
+            log.warning("incremental_vacuum/optimize do SQLite adiado: %s", exc)
+            return None
+        return int(free_before - free_after)

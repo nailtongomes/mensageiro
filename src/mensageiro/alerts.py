@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import httpx
-from sqlalchemy import case, delete, func, insert, or_, select, update
+from sqlalchemy import delete, func, insert, or_, select, update
 
 from . import __version__
 from .backup import AutoBackup
 from .hashing import canary_key, mask_urls
-from .repository import EXPIRED, PENDING, Filters
+from .repository import EXPIRED, PENDING, UNDECRYPTABLE, Filters
 from .schema import alert_state, attempts, webhooks
 from .stats import Stats
 from .upkeep import config_warnings, disk_status
@@ -32,6 +33,19 @@ def not_user(user_id: str) -> Any:
 SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
 # Banco fora por mais que isto vira notificação (o spool segura os PUTs no meio tempo).
 OUTAGE_NOTIFY_SECONDS = 60
+# Notificações por rodada da manutenção: no máximo N envios, dentro de um prazo total. Com o
+# webhook de alertas fora do ar ou sem resposta, a rodada (que também faz a retenção e o
+# heartbeat dos alertas) não fica presa N × 10 s; o resto sai na rodada seguinte.
+NOTIFY_MAX_PER_ROUND = 10
+NOTIFY_ROUND_SECONDS = 15.0
+NOTIFY_TIMEOUT_SECONDS = 10.0
+# Um "resolvido" que não consegue sair (webhook fora) é abandonado depois disto.
+RESOLVE_GIVE_UP_MS = 86_400_000
+
+
+def _rank(severity: str | None) -> int:
+    """Menor = mais grave."""
+    return SEVERITY_ORDER.get(severity or "", 9)
 
 
 @dataclass
@@ -155,6 +169,22 @@ class Alerts:
                     f"{expired_recent} webhooks expiraram sem confirmação nas últimas 24h. "
                     "Use /retry para reabrir se ainda fizer sentido.",
                     value=expired_recent,
+                    threshold=0,
+                )
+            )
+
+        undecryptable = self._count_undecryptable_since(now - 86_400_000)
+        if undecryptable:
+            alerts.append(
+                Alert(
+                    "undecryptable",
+                    "critical",
+                    "Entregas encerradas: segredo não decifra",
+                    f"{undecryptable} entregas encerradas nas últimas 24h: segredo não decifra "
+                    "com MENSAGEIRO_ENCRYPTION_KEYS (chave removida ou trocada). Nada foi "
+                    "enviado. Restaure a chave antiga na lista (depois da atual) e reabra com "
+                    "/retry as de GET /v1/webhooks?situation=expired:undecryptable.",
+                    value=undecryptable,
                     threshold=0,
                 )
             )
@@ -376,13 +406,23 @@ class Alerts:
             )
 
     def _count_expired_since(self, since: int, excluded: str | None = None) -> int:
-        conds = [webhooks.c.finished_at >= since]
+        # status no filtro: usa ix_webhooks_finished (status, finished_at). Só com finished_at,
+        # o banco lia a tabela inteira a cada avaliação (painel aberto: a cada 10 s).
+        conds = [webhooks.c.status == EXPIRED, webhooks.c.finished_at >= since]
         if excluded:
             conds.append(not_user(excluded))
         with self.db.read() as conn:
+            return int(conn.execute(select(func.count()).where(*conds)).scalar() or 0)
+
+    def _count_undecryptable_since(self, since: int) -> int:
+        with self.db.read() as conn:
             return int(
                 conn.execute(
-                    select(func.sum(case((webhooks.c.status == EXPIRED, 1), else_=0))).where(*conds)
+                    select(func.count()).where(
+                        webhooks.c.status == EXPIRED,
+                        webhooks.c.finish_reason == UNDECRYPTABLE,
+                        webhooks.c.finished_at >= since,
+                    )
                 ).scalar()
                 or 0
             )
@@ -591,12 +631,15 @@ class Alerts:
             return True
         return False
 
-    def _outage_over(self) -> None:
+    def _outage_over(self, deadline: float | None = None) -> None:
         if self._outage_since is None:
             return
         since, notified = self._outage_since, self._outage_notified
         self._outage_since = self._outage_notified = None
         if notified is not None and self.settings.alert_webhook_url:
+            timeout = NOTIFY_TIMEOUT_SECONDS
+            if deadline is not None:
+                timeout = max(1.0, min(timeout, deadline - time.monotonic()))
             self._send(
                 "resolved",
                 Alert(
@@ -606,15 +649,35 @@ class Alerts:
                     "O banco voltou a responder.",
                     since=since,
                 ),
+                timeout=timeout,
             )
 
     def sync_and_notify(self) -> dict[str, int]:
-        """Persiste início/fim dos alertas e notifica transições (chamado pela manutenção)."""
+        """Persiste início/fim dos alertas e notifica transições (chamado pela manutenção).
+
+        Contra tempestade de notificações num alerta que oscila:
+
+        - um alerta que some só é dado como resolvido depois de ``ALERT_RESOLVE_SECONDS`` sem
+          aparecer; até lá a linha fica, e se ele voltar é o mesmo incidente (mesmo ``since``,
+          sem novo "disparou");
+        - a piora notifica na hora só quando passa da gravidade já avisada (aviso → crítico); voltar
+          a um nível já avisado espera ``ALERT_REPEAT_SECONDS``, como qualquer repetição;
+        - no máximo ``NOTIFY_MAX_PER_ROUND`` envios por rodada, dentro de
+          ``NOTIFY_ROUND_SECONDS``; com o webhook de alertas fora do ar, a rodada para no primeiro
+          erro de rede. O que não saiu fica para a próxima rodada (nada se perde: o estado no
+          banco diz o que ainda não foi avisado).
+        """
+        s = self.settings
         now = self.clock.now_ms()
-        self._outage_over()
+        deadline = time.monotonic() + NOTIFY_ROUND_SECONDS
+        self._outage_over(deadline)
         current = {a.id: a for a in self.evaluate()}
-        to_notify: list[tuple[str, Alert]] = []
-        repeat_ms = self.settings.alert_repeat_seconds * 1000
+        repeat_ms = s.alert_repeat_seconds * 1000
+        hold_ms = s.alert_resolve_seconds * 1000
+        webhook = bool(s.alert_webhook_url)
+        urgent: list[Alert] = []  # novo, nunca avisado ou pior que o avisado
+        repeats: list[Alert] = []
+        to_resolve: list[Any] = []  # resolvidos que ainda precisam do "resolvido"
         with self.db.write() as conn:
             stored = {r["id"]: r for r in conn.execute(select(alert_state)).mappings().all()}
             for alert_id, alert in current.items():
@@ -630,53 +693,90 @@ class Alerts:
                         )
                     )
                     alert.since = now
-                    to_notify.append(("firing", alert))
-                else:
-                    # Piorou (aviso → crítico, ex.: disco de 10% para 5% livre): avisa já.
-                    worse = SEVERITY_ORDER.get(alert.severity, 9) < SEVERITY_ORDER.get(
-                        row["severity"], 9
-                    )
-                    notify_again = (
-                        worse or row["notified_at"] is None or now - row["notified_at"] >= repeat_ms
-                    )
-                    conn.execute(
-                        update(alert_state)
-                        .where(alert_state.c.id == alert_id)
-                        .values(last_seen=now, severity=alert.severity, summary=alert.message)
-                    )
-                    if notify_again:
-                        to_notify.append(("firing", alert))
-            resolved = [r for i, r in stored.items() if i not in current]
-            if resolved:
+                    urgent.append(alert)
+                    continue
+                alert.since = row["since"]
                 conn.execute(
-                    delete(alert_state).where(alert_state.c.id.in_([r["id"] for r in resolved]))
+                    update(alert_state)
+                    .where(alert_state.c.id == alert_id)
+                    .values(last_seen=now, severity=alert.severity, summary=alert.message)
                 )
-            for r in resolved:
-                to_notify.append(
-                    (
-                        "resolved",
-                        Alert(r["id"], r["severity"], r["id"], r["summary"], since=r["since"]),
-                    )
-                )
+                if row["notified_at"] is None:
+                    urgent.append(alert)  # ainda não avisado (falhou ou ficou para depois)
+                elif _rank(alert.severity) < _rank(row["notified_severity"] or row["severity"]):
+                    urgent.append(alert)  # piorou além do que já foi avisado
+                elif now - row["notified_at"] >= repeat_ms:
+                    repeats.append(alert)
+            drop: list[str] = []
+            for alert_id, row in stored.items():
+                if alert_id in current or now - row["last_seen"] < hold_ms:
+                    continue  # ativo, ou sumiu há pouco e pode voltar
+                if (
+                    webhook
+                    and row["notified_at"] is not None
+                    and (now - row["last_seen"] < RESOLVE_GIVE_UP_MS)
+                ):
+                    to_resolve.append(row)  # apaga depois de avisar o "resolvido"
+                else:
+                    drop.append(alert_id)  # nunca foi avisado: só some
+            if drop:
+                conn.execute(delete(alert_state).where(alert_state.c.id.in_(drop)))
 
+        queue: list[tuple[str, Alert]] = [
+            ("firing", a) for a in sorted(urgent, key=lambda a: (_rank(a.severity), a.id))
+        ]
+        queue += [
+            ("resolved", Alert(r["id"], r["severity"], r["id"], r["summary"], since=r["since"]))
+            for r in to_resolve
+        ]
+        queue += [("firing", a) for a in sorted(repeats, key=lambda a: (_rank(a.severity), a.id))]
         sent = 0
-        if self.settings.alert_webhook_url and to_notify:
-            notified_ids = []
-            for status, alert in to_notify:
-                if self._send(status, alert):
+        notified: dict[str, str] = {}
+        resolved_ids: list[str] = []
+        if webhook and queue:
+            for status, alert in queue[:NOTIFY_MAX_PER_ROUND]:
+                remaining = deadline - time.monotonic()
+                if remaining < 1:
+                    break
+                result = self._deliver(status, alert, min(NOTIFY_TIMEOUT_SECONDS, remaining))
+                if result == "ok":
                     sent += 1
                     if status == "firing":
-                        notified_ids.append(alert.id)
-            if notified_ids:
+                        notified[alert.id] = alert.severity
+                    else:
+                        resolved_ids.append(alert.id)
+                elif result == "error":
+                    break  # webhook de alertas fora ou sem resposta: tenta na próxima rodada
+            if len(queue) > sent:
+                log.info("alertas: %d notificações ficam para a próxima rodada", len(queue) - sent)
+            if notified or resolved_ids:
                 with self.db.write() as conn:
-                    conn.execute(
-                        update(alert_state)
-                        .where(alert_state.c.id.in_(notified_ids))
-                        .values(notified_at=now)
-                    )
-        return {"firing": len(current), "resolved": len(resolved), "notified": sent}
+                    for severity in set(notified.values()):
+                        ids = [i for i, sev in notified.items() if sev == severity]
+                        conn.execute(
+                            update(alert_state)
+                            .where(alert_state.c.id.in_(ids))
+                            .values(notified_at=now, notified_severity=severity)
+                        )
+                    if resolved_ids:
+                        # Só se continuou sumido (outro processo pode tê-lo visto de novo).
+                        conn.execute(
+                            delete(alert_state).where(
+                                alert_state.c.id.in_(resolved_ids),
+                                alert_state.c.last_seen <= now - hold_ms,
+                            )
+                        )
+        return {
+            "firing": len(current),
+            "resolved": len(drop) + len(resolved_ids),
+            "notified": sent,
+        }
 
-    def _send(self, status: str, alert: Alert) -> bool:
+    def _send(self, status: str, alert: Alert, timeout: float = NOTIFY_TIMEOUT_SECONDS) -> bool:
+        return self._deliver(status, alert, timeout) == "ok"
+
+    def _deliver(self, status: str, alert: Alert, timeout: float) -> str:
+        """``ok``, ``refused`` (o webhook respondeu, mas recusou) ou ``error`` (rede, prazo)."""
         url = self.settings.alert_webhook_url
         assert url
         fmt = self.settings.alert_webhook_format
@@ -684,9 +784,9 @@ class Alerts:
         line = f"[mensageiro][{label}] {alert.title}: {alert.message}"
         try:
             if fmt == "text":
-                resp = httpx.post(url, content=line.encode(), timeout=10)
+                resp = httpx.post(url, content=line.encode(), timeout=timeout)
             elif fmt == "slack":
-                resp = httpx.post(url, json={"text": line}, timeout=10)
+                resp = httpx.post(url, json={"text": line}, timeout=timeout)
             else:
                 body = {
                     "service": "mensageiro",
@@ -698,12 +798,12 @@ class Alerts:
                     url,
                     content=json.dumps(body).encode(),
                     headers={"content-type": "application/json"},
-                    timeout=10,
+                    timeout=timeout,
                 )
             if resp.status_code >= 300:
                 log.warning("notificação de alerta recusada: HTTP %s", resp.status_code)
-                return False
-            return True
+                return "refused"
+            return "ok"
         except httpx.HTTPError as exc:
             log.warning("falha ao notificar alerta: %s", exc)
-            return False
+            return "error"

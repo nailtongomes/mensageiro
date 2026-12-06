@@ -1,6 +1,6 @@
 # Exemplo para rodar localmente em um comando:
 #
-#   docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.2.1 demo   # só a demo, sem compose
+#   docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.3.0 demo   # só a demo, sem compose
 #   docker compose up -d                      # mensageiro + receptor de demonstração
 #   docker compose --profile demo run --rm seed   # (opcional) popula com dados de exemplo
 #   abra http://localhost:8080/dashboard  (token: o valor de MENSAGEIRO_TOKEN abaixo)
@@ -18,7 +18,7 @@ x-logging: &logging
 services:
   mensageiro:
     logging: *logging
-    image: ghcr.io/nailtongomes/mensageiro:1.2.1
+    image: ghcr.io/nailtongomes/mensageiro:1.3.0
     build: .                       # `docker compose up --build` usa o código local
     command: ["serve"]
     restart: unless-stopped
@@ -32,7 +32,10 @@ services:
       MENSAGEIRO_RETENTION_IGNORED_SECONDS: "1296000"    # ignorados: 15 dias
     volumes:
       - mensageiro-data:/data      # banco, spool local e chave de criptografia gerada
-    stop_grace_period: 30s
+    # Desligar com folga: o uvicorn espera até 25 s pelas requisições em andamento e depois
+    # o worker até 20 s pelas entregas em voo, antes do checkpoint final do SQLite. O padrão
+    # do Docker (10 s) mata o processo no meio disso.
+    stop_grace_period: 60s
     # Medido (docs/operacao.md): ~70 MiB parado, ~90 MiB com 10 PUT/s + lotes de 500, ~112 MiB
     # saturado (~250 PUT/s). Um processo Python usa no máximo ~1 núcleo.
     deploy:

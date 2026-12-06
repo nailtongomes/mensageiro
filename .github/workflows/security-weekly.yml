@@ -24,12 +24,23 @@ jobs:
   scan:
     name: imagem e dependências da última release
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - id: release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # Só o 404 quer dizer "nenhuma release ainda". Outra falha da API (limite, fora do ar)
+        # derruba o job: antes, a varredura caía em silêncio no código da main.
         run: |
-          tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          if tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>gh-err.txt)"; then
+            :
+          elif grep -q "HTTP 404" gh-err.txt; then
+            tag=""
+          else
+            cat gh-err.txt
+            echo "::error::Não foi possível consultar a última release na API do GitHub."
+            exit 1
+          fi
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           if [ -z "${tag}" ]; then
             echo "Nenhuma release publicada ainda: varredura do código da main." >> "${GITHUB_STEP_SUMMARY}"
@@ -63,15 +74,34 @@ jobs:
         id: scan
         env:
           IMAGE: ${{ steps.image.outputs.image }}
+        # Achado é vulnerabilidade de verdade: o Trivy sai com 5 e o pip-audit diz "Found N known
+        # vulnerabilities". Qualquer outra falha das ferramentas (limite de download da base,
+        # rede) derruba o job sem abrir a issue.
         run: |
           set +e
           uv export --frozen --no-dev --no-hashes --no-emit-project -o requirements.txt
           uvx pip-audit --strict -r requirements.txt > pip-audit.txt 2>&1
           audit=$?
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-            aquasec/trivy:0.58.1 image --severity CRITICAL,HIGH --ignore-unfixed \
-            --exit-code 1 --no-progress "${IMAGE}" > trivy.txt 2>&1
-          trivy=$?
+          if [ "${audit}" -ne 0 ] && ! grep -q "known vulnerabilit" pip-audit.txt; then
+            cat pip-audit.txt
+            echo "::error::O pip-audit falhou (saída ${audit}): erro da ferramenta, não achado."
+            exit 1
+          fi
+          for attempt in 1 2 3; do
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              aquasec/trivy:0.58.1 image --severity CRITICAL,HIGH --ignore-unfixed \
+              --db-repository mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2 \
+              --exit-code 5 --no-progress "${IMAGE}" > trivy.txt 2>&1
+            trivy=$?
+            if [ "${trivy}" -eq 0 ] || [ "${trivy}" -eq 5 ]; then break; fi
+            echo "::warning::O Trivy falhou (saída ${trivy}, tentativa ${attempt}); não é achado."
+            sleep 30
+          done
+          if [ "${trivy}" -ne 0 ] && [ "${trivy}" -ne 5 ]; then
+            tail -n 40 trivy.txt
+            echo "::error::O Trivy falhou (saída ${trivy}): erro da ferramenta, não achado."
+            exit 1
+          fi
           {
             echo "Imagem: \`${IMAGE}\` · execução: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             echo
@@ -82,8 +112,8 @@ jobs:
             echo '```'; tail -n 120 trivy.txt; echo '```'
             echo
             echo "Como resolver: deixe o Dependabot (ou um PR) atualizar a dependência; se for só"
-            echo "pacote do Debian, basta lançar uma versão patch (o build aplica o upgrade). Ver"
-            echo "docs/release.md."
+            echo "pacote do Debian, basta lançar uma versão patch (o build do release refaz o"
+            echo "apt-get upgrade, APT_REFRESH). Ver docs/release.md."
           } > report.md
           cat report.md >> "${GITHUB_STEP_SUMMARY}"
           if [ "${audit}" -ne 0 ] || [ "${trivy}" -ne 0 ]; then

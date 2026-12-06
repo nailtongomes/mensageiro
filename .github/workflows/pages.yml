@@ -29,6 +29,7 @@ jobs:
   build:
     name: prints e site
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     outputs:
       prints-url: ${{ steps.prints.outputs.artifact-url }}
     steps:
@@ -78,6 +79,7 @@ jobs:
       github.event.pull_request.head.repo.full_name == github.repository
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       pull-requests: write
     steps:
@@ -100,6 +102,7 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       pages: write
       id-token: write

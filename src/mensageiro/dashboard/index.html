@@ -296,8 +296,8 @@ const store = window.localStorage;
 let token = store.getItem("mensageiro.token") || "";
 let timer = null;
 const SIT = { pending: "aguardando", retrying: "em retentativa", delivered: "entregue", "expired:ttl": "expirado (prazo)",
-  "expired:max_attempts": "expirado (tentativas)", "expired:gone": "expirado (410 do destino)", cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
-const SIT_CLASS = { retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", "expired:gone": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
+  "expired:max_attempts": "expirado (tentativas)", "expired:gone": "expirado (410 do destino)", "expired:undecryptable": "expirado (secret não decifra)", cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
+const SIT_CLASS = { retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", "expired:gone": "critical", "expired:undecryptable": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
 const REASON = { terminal: "chave já em estado terminal", spool_conflict: "spool: source_version antiga", spool_stale: "spool: mais antigo que a revisão atual", invalid: "inválido (rota de ingestão)" };
 let toastTimer = null;
 function showError(e) {
@@ -717,7 +717,7 @@ async function loadBans() {
   const r = await api("/v1/bans");
   $("ban-badge").textContent = (r.items.length + r.watching.length) || "";
   const hours = Math.round(r.window_seconds / 360) / 10;
-  $("ban-limit").textContent = r.enabled ? `${r.max_failures} tentativas em ${hours} h` : "desligado: MENSAGEIRO_AUTH_BAN_MAX_FAILURES=0";
+  $("ban-limit").textContent = r.enabled ? `${r.max_failures} tentativas em ${hours} h` : "automático desligado (MENSAGEIRO_AUTH_BAN_MAX_FAILURES=0); o manual vale";
   const watch = r.watching.map((x) => h("tr", {},
     h("td", {}, dt(x.last_at)), h("td", {}, x.ip),
     h("td", { class: "num" }, x.ban_at ? `${x.failures}/${x.ban_at}` : `${x.failures} (isento)`),
@@ -731,7 +731,7 @@ async function loadBans() {
     h("td", {}, dt(x.banned_at)), h("td", {}, x.ip), h("td", { class: "num" }, x.failures),
     h("td", {}, x.last_route || ""), h("td", { class: "muted", title: x.user_agent || "" }, x.user_agent || ""),
     h("td", { class: "actions-cell write" }, h("button", { onclick: () => unban(x.ip) }, "Remover banimento"))));
-  const empty = r.enabled ? "Nenhum IP banido." : "Banimento desligado (MENSAGEIRO_AUTH_BAN_MAX_FAILURES=0).";
+  const empty = "Nenhum IP banido.";
   $("bans").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 6, class: "empty" }, empty))]));
 }
 async function banNow(ip) {

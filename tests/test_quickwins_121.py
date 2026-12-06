@@ -263,7 +263,13 @@ def test_uvicorn_only_trusts_the_configured_proxies(tmp_path, monkeypatch):
     from mensageiro import cli
 
     seen: dict[str, object] = {}
-    monkeypatch.setattr("uvicorn.run", lambda *a, **kw: seen.update(kw))
+
+    def fake_run(server, sockets=None):  # type: ignore[no-untyped-def]
+        # 1.3.0: o serve usa o Server do uvicorn direto (com o aviso de desligamento).
+        seen.update(vars(server.config))
+        server.started = True
+
+    monkeypatch.setattr("uvicorn.Server.run", fake_run)
     cli._run_http(make_settings("sqlite", tmp_path, forwarded_allow_ips="10.0.0.0/8"), True)
     assert seen["forwarded_allow_ips"] == "10.0.0.0/8" and seen["proxy_headers"] is True
 
@@ -298,7 +304,7 @@ def test_postgres_compose_requires_the_shared_encryption_key():
     text = (ROOT / "deploy" / "compose.postgres.yml").read_text()
     assert "MENSAGEIRO_ENCRYPTION_KEYS: ${MENSAGEIRO_ENCRYPTION_KEYS:?" in text
     api = text.split("\n  api:\n")[1].split("\n  worker:\n")[0]
-    assert "stop_grace_period: 30s" in api
+    assert "stop_grace_period: 60s" in api  # 1.3.0: o desligamento inteiro cabe (C3)
     for service in ("caddy", "cloudflared"):
         block = text.split(f"\n  {service}:\n")[1].split("\n\n")[0]
         assert "limits:" in block, service

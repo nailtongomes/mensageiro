@@ -103,6 +103,23 @@ class Metrics:
             registry=self.registry,
         )
 
+        # Worker supervisionado no modo serve (a API reinicia o laço se ele cair).
+        self.worker_running = Gauge(
+            "mensageiro_worker_running",
+            "1 se o worker deste processo (modo serve) está rodando; 0 se caiu e aguarda reinício",
+            registry=self.registry,
+        )
+        self.worker_crashes = Counter(
+            "mensageiro_worker_crashes_total",
+            "Quedas do worker no modo serve (cada uma é reiniciada com espera crescente)",
+            registry=self.registry,
+        )
+        self.http_body_timeouts = Counter(
+            "mensageiro_http_body_timeouts_total",
+            "Requisições cortadas com 408 por não enviarem o corpo no prazo",
+            registry=self.registry,
+        )
+
     def record_admin(self, action: str, count: int) -> None:
         self.admin_actions.labels(action).inc()
         if count:

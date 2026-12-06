@@ -17,6 +17,7 @@ jobs:
   quality:
     name: formatação, lint e tipos
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
@@ -30,6 +31,7 @@ jobs:
   test:
     name: testes (${{ matrix.db }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -59,6 +61,7 @@ jobs:
   security:
     name: dependências e segredos
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
         with:
@@ -76,14 +79,20 @@ jobs:
   image:
     name: imagem e smoke test
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: docker/setup-buildx-action@v4
+      # O apt-get upgrade do Dockerfile roda de novo uma vez por dia (APT_REFRESH): o cache
+      # continua valendo no dia, e o Trivy não acusa o que o Debian já corrigiu.
+      - id: apt
+        run: echo "day=$(date -u +%F)" >> "${GITHUB_OUTPUT}"
       - uses: docker/build-push-action@v7
         with:
           context: .
           load: true
           tags: mensageiro:ci
+          build-args: APT_REFRESH=${{ steps.apt.outputs.day }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - run: python3 scripts/smoke.py mensageiro:ci
@@ -115,8 +124,24 @@ jobs:
           rm -f demo.txt
           docker rm -f demo
       - name: varredura da imagem (Trivy)
-        # Imagem oficial fixada por versão, lendo a imagem local pelo socket do Docker.
+        # Imagem oficial fixada por versão, lendo a imagem local pelo socket do Docker. Achado sai
+        # com 5; qualquer outra saída diferente de 0 é erro do Trivy (ex.: limite de download da
+        # base), repetido até 3 vezes e nunca relatado como vulnerabilidade. A base vem do
+        # mirror.gcr.io, com o ghcr.io de reserva.
         run: |
-          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-            aquasec/trivy:0.58.1 image --severity CRITICAL,HIGH --ignore-unfixed \
-            --exit-code 1 --no-progress mensageiro:ci
+          set +e
+          for attempt in 1 2 3; do
+            docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+              aquasec/trivy:0.58.1 image --severity CRITICAL,HIGH --ignore-unfixed \
+              --db-repository mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2 \
+              --exit-code 5 --no-progress mensageiro:ci
+            rc=$?
+            if [ "${rc}" -eq 0 ] || [ "${rc}" -eq 5 ]; then break; fi
+            echo "::warning::O Trivy falhou (saída ${rc}, tentativa ${attempt}); não é achado."
+            sleep 30
+          done
+          case "${rc}" in
+            0) ;;
+            5) echo "::error::Vulnerabilidade CRITICAL/HIGH com correção na imagem (veja acima)."; exit 1 ;;
+            *) echo "::error::O Trivy falhou (saída ${rc}): erro da ferramenta, não achado. Rode de novo."; exit 1 ;;
+          esac

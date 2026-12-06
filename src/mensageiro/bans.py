@@ -24,7 +24,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import threading
-from collections import deque
+from collections import OrderedDict, deque
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import delete, insert, select
@@ -81,6 +81,28 @@ def client_ip(scope: Any, header: bytes | None) -> str:
     return normalize_ip(peer) if peer else "?"
 
 
+# Teto de IPs em observação por processo. Acima disso sai o que errou há mais tempo (LRU): sem
+# teto, uma varredura com muitos IPs (IPv6) crescia sem limite (100 mil IPs ~ 107 MB, num
+# contêiner de 256 MiB) e cada requisição ruim refazia os dicionários inteiros.
+WATCH_MAX_IPS = 10_000
+
+
+class _Watch:
+    """O que se sabe de um IP em observação. ``hits`` guarda só as últimas
+    ``AUTH_BAN_MAX_FAILURES`` tentativas (basta para decidir o banimento); ``count`` conta todas
+    desde ``first_at``."""
+
+    __slots__ = ("agent", "count", "first_at", "hits", "last_at", "route")
+
+    def __init__(self, maxlen: int, now: int) -> None:
+        self.hits: deque[int] = deque(maxlen=maxlen)
+        self.count = 0
+        self.first_at = now
+        self.last_at = now
+        self.route: str | None = None
+        self.agent: str | None = None
+
+
 class Bans:
     def __init__(self, repo: Repository, settings: Settings) -> None:
         self.repo = repo
@@ -92,9 +114,11 @@ class Bans:
         )
         self._allow = [ipaddress.ip_network(n, strict=False) for n in settings.auth_ban_allowlist]
         self._banned: set[str] = set()
-        self._failures: dict[str, deque[int]] = {}
-        # Observação (D-58): o que se sabe de cada IP com token errado na janela.
-        self._seen: dict[str, dict[str, Any]] = {}
+        # Banimentos automáticos deste processo ainda não gravados no banco (banco fora): valem
+        # aqui e são regravados a cada releitura, senão sumiriam quando o banco voltasse.
+        self._unsaved: dict[str, tuple[int, str, str | None]] = {}
+        # Observação (D-58), na ordem da última tentativa (a mais antiga primeiro).
+        self._watch: OrderedDict[str, _Watch] = OrderedDict()
         self._lock = threading.Lock()
         # Cabeçalho de IP real de um proxy visto vindo de rede privada sem CLIENT_IP_HEADER
         # configurado (aviso client_ip_header, D-55). Só procura até achar uma vez.
@@ -102,7 +126,7 @@ class Bans:
 
     @property
     def enabled(self) -> bool:
-        """Banimento automático ligado. A observação (D-58) vale sempre."""
+        """Banimento automático ligado. A observação (D-58) e o banimento manual valem sempre."""
         return self.max_failures > 0
 
     def ip_of(self, scope: Any) -> str:
@@ -133,61 +157,80 @@ class Bans:
         self, ip: str, route: str | None = None, user_agent: str | None = None
     ) -> int | None:
         """Registra uma tentativa errada (o IP entra em observação, D-58). Devolve o total se o
-        IP deve ser banido agora (AUTH_BAN_MAX_FAILURES na janela; nunca IP isento)."""
+        IP deve ser banido agora (AUTH_BAN_MAX_FAILURES na janela; nunca IP isento).
+
+        Custo constante por chamada: a memória fica limitada a ``WATCH_MAX_IPS`` IPs com até
+        ``AUTH_BAN_MAX_FAILURES`` instantes cada (antes, um IP isento guardava todas as
+        tentativas da janela)."""
         if ip in self._banned:
             return None
         now = self.repo.clock.now_ms()
+        limit = now - self.window_ms
+        size = max(self.max_failures, 1)
         with self._lock:
-            if len(self._failures) > 10_000:  # varredura barata contra crescimento sem fim
-                self._expire(now)
-            hits = self._failures.setdefault(ip, deque())
-            hits.append(now)
-            while hits and hits[0] <= now - self.window_ms:
-                hits.popleft()
-            seen = self._seen.setdefault(ip, {})
-            seen.update(
-                first_at=hits[0],
-                last_at=now,
-                last_route=route,
-                user_agent=(user_agent or "")[:255] or None,
-            )
-            if not self.enabled or self.exempt(ip) or len(hits) < self.max_failures:
+            self._expire(limit)
+            w = self._watch.get(ip)
+            if w is None or w.last_at <= limit:
+                w = self._watch[ip] = _Watch(size, now)  # nova observação
+            elif w.hits.maxlen is not None and w.hits.maxlen < size:  # limite aumentado
+                w.hits = deque(w.hits, maxlen=size)
+            self._watch.move_to_end(ip)
+            w.hits.append(now)
+            w.count += 1
+            w.last_at = now
+            w.route = route
+            w.agent = (user_agent or "")[:255] or None
+            while len(self._watch) > WATCH_MAX_IPS:
+                self._watch.popitem(last=False)  # o que errou há mais tempo
+            if not self.enabled or self.exempt(ip):
                 return None
-            total = len(hits)
-            self._failures.pop(ip, None)
-            self._seen.pop(ip, None)
+            if len(w.hits) < self.max_failures or w.hits[-self.max_failures] <= limit:
+                return None
+            total = self.max_failures
+            del self._watch[ip]
             self._banned.add(ip)  # vale na hora, mesmo se o banco estiver fora
+            self._unsaved[ip] = (total, route or "-", w.agent)
         return total
 
-    def _expire(self, now: int) -> None:
-        limit = now - self.window_ms
-        self._failures = {k: v for k, v in self._failures.items() if v and v[-1] > limit}
-        self._seen = {k: v for k, v in self._seen.items() if k in self._failures}
+    def _expire(self, limit: int) -> None:
+        """Tira da frente os IPs sem tentativa na janela. A ordem é a da última tentativa, então
+        só olha os que saem: nada de refazer o dicionário a cada requisição."""
+        while self._watch:
+            w = next(iter(self._watch.values()))
+            if w.last_at > limit:
+                return
+            self._watch.popitem(last=False)
+
+    @property
+    def watching_count(self) -> int:
+        return len(self._watch)
 
     def watching(self) -> list[dict[str, Any]]:
         """IPs com token errado na janela, ainda não banidos (mais tentativas primeiro)."""
         now = self.repo.clock.now_ms()
         limit = now - self.window_ms
-        out: list[dict[str, Any]] = []
         with self._lock:
-            for ip, hits in self._failures.items():
-                count = sum(1 for t in hits if t > limit)
-                if not count or ip in self._banned:
-                    continue
-                seen = self._seen.get(ip, {})
-                exempt = self.exempt(ip)
-                out.append(
-                    {
-                        "ip": ip,
-                        "failures": count,
-                        "ban_at": None if exempt or not self.enabled else self.max_failures,
-                        "exempt": exempt,
-                        "first_at": seen.get("first_at"),
-                        "last_at": seen.get("last_at"),
-                        "last_route": seen.get("last_route"),
-                        "user_agent": seen.get("user_agent"),
-                    }
-                )
+            self._expire(limit)
+            items = [
+                (ip, w.count, w.first_at, w.last_at, w.route, w.agent)
+                for ip, w in self._watch.items()
+                if w.last_at > limit and ip not in self._banned
+            ]
+        out: list[dict[str, Any]] = []
+        for ip, count, first_at, last_at, route, agent in items:
+            exempt = self.exempt(ip)
+            out.append(
+                {
+                    "ip": ip,
+                    "failures": count,
+                    "ban_at": None if exempt or not self.enabled else self.max_failures,
+                    "exempt": exempt,
+                    "first_at": first_at,
+                    "last_at": last_at,
+                    "last_route": route,
+                    "user_agent": agent,
+                }
+            )
         out.sort(key=lambda x: (-int(x["failures"]), -int(x["last_at"] or 0)))
         return out
 
@@ -195,8 +238,26 @@ class Bans:
         """Tira o IP da observação (ex.: token da origem corrigido)."""
         ip = normalize_ip(ip)
         with self._lock:
-            self._seen.pop(ip, None)
-            return self._failures.pop(ip, None) is not None
+            return self._watch.pop(ip, None) is not None
+
+    def _write_ban(
+        self, ip: str, failures: int, route: str, user_agent: str | None, actor: str, reason: str
+    ) -> None:
+        with self.repo.db.write() as conn:
+            now = self.repo.clock.now_ms()
+            conn.execute(delete(ip_bans).where(ip_bans.c.ip == ip))
+            conn.execute(
+                insert(ip_bans),
+                {
+                    "ip": ip,
+                    "banned_at": now,
+                    "failures": failures,
+                    "last_route": route[:255],
+                    "user_agent": (user_agent or "")[:255] or None,
+                    "reason": reason[:255],
+                },
+            )
+            self.repo._audit(conn, actor, "ip_banned", ip, failures, route[:255], now)
 
     def persist(
         self,
@@ -207,29 +268,37 @@ class Bans:
         actor: str = "sistema",
         reason: str | None = None,
     ) -> None:
-        """Grava o banimento e a auditoria (thread de I/O)."""
+        """Grava o banimento e a auditoria (thread de I/O). O automático que não grava (banco
+        fora) continua valendo neste processo e é regravado na próxima releitura."""
         reason = reason or f"{failures} tentativas com token inválido"
         log.warning("IP %s banido: %s (última rota %s)", ip, reason, route)
         try:
-            with self.repo.db.write() as conn:
-                now = self.repo.clock.now_ms()
-                conn.execute(delete(ip_bans).where(ip_bans.c.ip == ip))
-                conn.execute(
-                    insert(ip_bans),
-                    {
-                        "ip": ip,
-                        "banned_at": now,
-                        "failures": failures,
-                        "last_route": route[:255],
-                        "user_agent": (user_agent or "")[:255] or None,
-                        "reason": reason[:255],
-                    },
-                )
-                self.repo._audit(conn, actor, "ip_banned", ip, failures, route[:255], now)
+            self._write_ban(ip, failures, route, user_agent, actor, reason)
         except Exception:
             if actor != "sistema":
                 raise
-            log.exception("não foi possível gravar o banimento de %s (vale só neste processo)", ip)
+            with self._lock:
+                if ip in self._banned:
+                    self._unsaved[ip] = (failures, route, user_agent)
+            log.exception(
+                "não foi possível gravar o banimento de %s (vale neste processo; nova tentativa "
+                "na próxima releitura)",
+                ip,
+            )
+            return
+        with self._lock:
+            self._unsaved.pop(ip, None)
+
+    def _retry_unsaved(self) -> None:
+        with self._lock:
+            pending = list(self._unsaved.items())
+        for ip, (failures, route, agent) in pending:
+            self._write_ban(
+                ip, failures, route, agent, "sistema", f"{failures} tentativas com token inválido"
+            )
+            log.info("banimento de %s gravado no banco (estava só em memória)", ip)
+            with self._lock:
+                self._unsaved.pop(ip, None)
 
     def ban(self, ip: str, actor: str) -> None:
         """Banimento manual (D-58), a partir da observação ou de um IP qualquer."""
@@ -241,23 +310,28 @@ class Bans:
         if self.exempt(ip):
             raise ValueError(f"{ip} está em AUTH_BAN_ALLOWLIST e não pode ser banido")
         with self._lock:
-            seen = self._seen.pop(ip, {})
-            hits = self._failures.pop(ip, deque())
+            w = self._watch.pop(ip, None)
+        count = w.count if w is not None else 0
         self.persist(
             ip,
-            len(hits),
-            seen.get("last_route") or "-",
-            seen.get("user_agent"),
+            count,
+            (w.route if w is not None else None) or "-",
+            w.agent if w is not None else None,
             actor=actor,
-            reason=f"banido manualmente ({len(hits)} tentativas com token inválido)",
+            reason=f"banido manualmente ({count} tentativas com token inválido)",
         )
         self._banned.add(ip)
 
     # ------------------------------------------------------------ leitura e remoção
     def refresh(self) -> None:
+        """Relê os banimentos do banco e regrava os que só existem em memória (banco estava
+        fora quando o IP foi banido). Os não gravados continuam valendo."""
+        if self._unsaved:
+            self._retry_unsaved()
         with self.repo.db.read() as conn:
             banned = {r[0] for r in conn.execute(select(ip_bans.c.ip)).all()}
-        self._banned = banned
+        with self._lock:
+            self._banned = banned | set(self._unsaved)
 
     def list(self) -> list[dict[str, Any]]:
         with self.repo.db.read() as conn:
@@ -275,6 +349,6 @@ class Bans:
         with self._lock:
             self._banned.discard(ip)
             self._banned.discard(raw)
-            watched = self._failures.pop(ip, None) is not None
-            self._seen.pop(ip, None)
-        return bool(gone) or watched
+            unsaved = self._unsaved.pop(ip, None) is not None
+            watched = self._watch.pop(ip, None) is not None
+        return bool(gone) or watched or unsaved

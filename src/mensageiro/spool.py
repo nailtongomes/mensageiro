@@ -247,8 +247,15 @@ class Spool:
                     )
                     ids.append(int(cur.lastrowid or 0))
                 own.conn.execute("COMMIT")
-            except BaseException:
-                own.conn.execute("ROLLBACK")
+            except BaseException as exc:
+                # COMMIT que falha (disco cheio) já desfez a transação no SQLite: um ROLLBACK
+                # aqui levantava "no transaction is active" e escondia o erro real no log.
+                if own.conn.in_transaction:
+                    try:
+                        own.conn.execute("ROLLBACK")
+                    except sqlite3.Error as rollback_exc:
+                        log.warning("ROLLBACK do spool falhou: %s", rollback_exc)
+                log.error("gravação no spool falhou: %s", exc)
                 raise
             self._pending += len(ids)
         if self.on_spooled:
@@ -465,12 +472,28 @@ class Spool:
         out.sort(key=lambda r: r["rejected_at"], reverse=True)
         return out[:limit]
 
-    def close(self) -> None:
-        with self._lock:
-            if self._own is not None:
-                empty = self._own.count() == 0
-                self._own.close(remove=empty)
-                self._own = None
+    def close(self, timeout: float = 5.0) -> bool:
+        """Fecha o arquivo próprio. Espera até ``timeout`` segundos uma consolidação em
+        andamento (numa thread, que o cancelamento da tarefa não interrompe): fechar a conexão
+        no meio dela quebraria a consolidação. Se não der tempo, deixa o arquivo aberto (o
+        processo está saindo; o lock some com ele e o arquivo vira órfão, consolidado depois).
+        Devolve se fechou."""
+        if not self._consolidate_lock.acquire(timeout=max(timeout, 0)):
+            log.warning(
+                "spool: consolidação ainda em andamento após %.0fs; arquivo fica para a próxima "
+                "partida (órfão)",
+                timeout,
+            )
+            return False
+        try:
+            with self._lock:
+                if self._own is not None:
+                    empty = self._own.count() == 0
+                    self._own.close(remove=empty)
+                    self._own = None
+        finally:
+            self._consolidate_lock.release()
+        return True
 
 
 class _NoLock:

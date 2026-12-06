@@ -12,6 +12,7 @@ from __future__ import annotations
 import builtins
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -45,6 +46,8 @@ from .policy import DeliveryOverrides, Policy, backoff_seconds, resolve
 from .schema import attempts, audit_log, ignored, labels, revisions, webhooks
 from .sensitive import dumps_values, merge, split
 
+log = logging.getLogger(__name__)
+
 PENDING = "pending"
 DELIVERED = "delivered"
 EXPIRED = "expired"
@@ -60,9 +63,20 @@ SITUATIONS = (
     "expired:ttl",
     "expired:max_attempts",
     "expired:gone",
+    "expired:undecryptable",
     "cancelled",
     "aborted",
     "exported",
+)
+
+# Revisão que o worker não consegue montar: o secret ou os campos protegidos não decifram com
+# MENSAGEIRO_ENCRYPTION_KEYS (chave removida ou trocada). Vira expired na hora, sem tentativa,
+# para não travar a reserva das outras; o /retry reabre depois de restaurar a chave.
+UNDECRYPTABLE = "undecryptable"
+UNDECRYPTABLE_ERROR = (
+    "secret ou campos protegidos não decifram com MENSAGEIRO_ENCRYPTION_KEYS (chave removida ou "
+    "trocada?). Nada foi enviado. Restaure a chave antiga (pode ficar depois da atual) e use "
+    "/retry."
 )
 
 # Motivos de um pedido ignorado.
@@ -855,11 +869,24 @@ class Repository:
         conn.execute(_SET_OUTCOME, {"p_id": webhook_id, "p_msg": message_id, "p_outcome": outcome})
 
     # ---------------------------------------------------------------- Worker
-    def claim(self, limit: int, exclude_hosts: set[str] | None = None) -> list[Claim]:
-        """Reserva até ``limit`` entregas vencidas (FOR UPDATE SKIP LOCKED no PostgreSQL)."""
+    def claim(
+        self,
+        limit: int,
+        exclude_hosts: set[str] | None = None,
+        exclude_ids: set[int] | None = None,
+    ) -> list[Claim]:
+        """Reserva até ``limit`` entregas vencidas (FOR UPDATE SKIP LOCKED no PostgreSQL).
+
+        ``exclude_ids``: entregas deste worker cujo resultado ainda espera gravação. Com a
+        gravação em backoff a reserva pode expirar; reservar de novo reenviaria o que o destino
+        já confirmou.
+
+        Uma linha que não decifra (secret ou campos protegidos) não derruba o lote: ela vira
+        ``expired`` com motivo ``undecryptable`` e as outras seguem.
+        """
         if limit <= 0:
             return []
-        with self.db.write() as conn:
+        with self.db.write(timed=True) as conn:
             now = self.clock.now_ms()
             conds = [
                 webhooks.c.status == PENDING,
@@ -869,62 +896,156 @@ class Repository:
             ]
             if exclude_hosts:
                 conds.append(not_(webhooks.c.url_host.in_(sorted(exclude_hosts))))
+            if exclude_ids:
+                conds.append(webhooks.c.id.not_in(sorted(exclude_ids)))
+            claims: list[Claim] = []
+            # Linhas que não decifram saem do caminho (expired) e a busca continua, até
+            # completar o lote: milhares delas não podem segurar as boas um lote por ciclo.
+            for _ in range(10):
+                broken = self._claim_round(conn, conds, limit - len(claims), now, claims)
+                if not broken or len(claims) >= limit:
+                    break
+            return claims
+
+    def _claim_round(
+        self, conn: Connection, conds: list[Any], limit: int, now: int, claims: list[Claim]
+    ) -> int:
+        """Uma busca da reserva: acrescenta em ``claims`` e devolve quantas não decifraram."""
+        rows = (
+            conn.execute(
+                select(webhooks)
+                .where(*conds)
+                .order_by(webhooks.c.next_attempt_at)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )
+            .mappings()
+            .all()
+        )
+        params = []
+        broken: list[Any] = []
+        for row in rows:
+            try:
+                secrets_ = [self.box.decrypt(row["secret_enc"])]
+                if row["secret_prev_enc"] and (row["secret_prev_until"] or 0) > now:
+                    secrets_.append(self.box.decrypt(row["secret_prev_enc"]))
+                body = self._reveal(row["payload"] or "{}", row["sensitive_enc"]).encode()
+            except Exception as exc:
+                # Só o tipo do erro vai para o log: nunca o conteúdo cifrado nem o secret.
+                log.error(
+                    "entrega %s rev=%d encerrada como expired:%s: secret ou campos protegidos "
+                    "não decifram com MENSAGEIRO_ENCRYPTION_KEYS (%s). Restaure a chave e use "
+                    "/retry.",
+                    row["key"],
+                    row["revision"],
+                    UNDECRYPTABLE,
+                    type(exc).__name__,
+                )
+                broken.append(row)
+                continue
+            policy = resolve(row["policy"], self.settings)
+            token = new_token()
+            lease = now + int((policy.timeout_seconds + self.settings.lease_margin_seconds) * 1000)
+            params.append({"b_id": row["id"], "b_token": token, "b_lease": lease})
+            claims.append(
+                Claim(
+                    id=row["id"],
+                    key=row["key"],
+                    revision=row["revision"],
+                    message_id=row["message_id"],
+                    lease_token=token,
+                    url=row["url"],
+                    url_host=row["url_host"],
+                    body=body,
+                    secrets=secrets_,
+                    attempts=row["attempts"],
+                    policy=policy,
+                    source_version=row["source_version"],
+                    replay_of_revision=row["replay_of_revision"],
+                    expires_at=row["expires_at"],
+                    event=row["event"],
+                    lease_expires_at=lease,
+                )
+            )
+        if broken:
+            self._finish_undecryptable(conn, broken, now)
+        if params:
+            # Na mesma transação: a busca seguinte já não vê estas como livres.
+            conn.execute(_CLAIM_LEASE, params)
+        return len(broken)
+
+    def _finish_undecryptable(self, conn: Connection, rows: list[Any], now: int) -> None:
+        """Encerra revisões que não decifram (linhas já travadas pela reserva)."""
+        for row in rows:
+            conn.execute(
+                update(webhooks)
+                .where(
+                    webhooks.c.id == row["id"],
+                    webhooks.c.revision == row["revision"],
+                    webhooks.c.status == PENDING,
+                )
+                .values(
+                    status=EXPIRED,
+                    next_attempt_at=None,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    last_error=UNDECRYPTABLE_ERROR,
+                    finished_at=now,
+                    finish_reason=UNDECRYPTABLE,
+                    updated_at=now,
+                )
+            )
+            self._set_outcome(conn, row["id"], row["message_id"], "expired")
+
+    def undecryptable_sample(self, limit: int = 20) -> int:
+        """Quantas de até ``limit`` pendentes não decifram (conferência na partida do worker)."""
+        with self.db.read() as conn:
             rows = (
                 conn.execute(
-                    select(webhooks)
-                    .where(*conds)
+                    select(
+                        webhooks.c.secret_enc,
+                        webhooks.c.secret_prev_enc,
+                        webhooks.c.secret_prev_until,
+                        webhooks.c.sensitive_enc,
+                    )
+                    .where(webhooks.c.status == PENDING)
                     .order_by(webhooks.c.next_attempt_at)
                     .limit(limit)
-                    .with_for_update(skip_locked=True)
                 )
                 .mappings()
                 .all()
             )
-            if not rows:
-                return []
-            claims: list[Claim] = []
-            params = []
-            for row in rows:
-                policy = resolve(row["policy"], self.settings)
-                token = new_token()
-                lease = now + int(
-                    (policy.timeout_seconds + self.settings.lease_margin_seconds) * 1000
-                )
-                params.append({"b_id": row["id"], "b_token": token, "b_lease": lease})
-                secrets_ = [self.box.decrypt(row["secret_enc"])]
+        now = self.clock.now_ms()
+        bad = 0
+        for row in rows:
+            try:
+                self.box.decrypt(row["secret_enc"])
                 if row["secret_prev_enc"] and (row["secret_prev_until"] or 0) > now:
-                    secrets_.append(self.box.decrypt(row["secret_prev_enc"]))
-                claims.append(
-                    Claim(
-                        id=row["id"],
-                        key=row["key"],
-                        revision=row["revision"],
-                        message_id=row["message_id"],
-                        lease_token=token,
-                        url=row["url"],
-                        url_host=row["url_host"],
-                        body=self._reveal(row["payload"] or "{}", row["sensitive_enc"]).encode(),
-                        secrets=secrets_,
-                        attempts=row["attempts"],
-                        policy=policy,
-                        source_version=row["source_version"],
-                        replay_of_revision=row["replay_of_revision"],
-                        expires_at=row["expires_at"],
-                        event=row["event"],
-                        lease_expires_at=lease,
-                    )
-                )
-            conn.execute(_CLAIM_LEASE, params)
-            return claims
+                    self.box.decrypt(row["secret_prev_enc"])
+                if row["sensitive_enc"]:
+                    self.box.decrypt(row["sensitive_enc"])
+            except Exception:
+                bad += 1
+        return bad
 
     def record_attempt(self, claim: Claim, result: AttemptResult) -> str:
         """Registra o resultado de um envio. Retorna delivered | failed | expired | superseded."""
         return self.record_attempts([(claim, result)])[0]
 
     def record_attempts(self, items: list[tuple[Claim, AttemptResult]]) -> list[str]:
-        """Registra vários resultados numa transação, cada um com sua comparação atômica."""
-        with self.db.write() as conn:
-            return [self._record(conn, claim, result) for claim, result in items]
+        """Registra vários resultados numa transação, cada um com sua comparação atômica.
+
+        Grava na ordem de (chave, id), a mesma em que a ingestão trava as linhas (D-35): na
+        ordem de chegada, o worker e um escritor da ingestão travavam as mesmas chaves em ordem
+        cruzada e o PostgreSQL abortava um dos dois por deadlock. Devolve na ordem recebida.
+        """
+        order = sorted(range(len(items)), key=lambda i: (items[i][0].key, items[i][0].id))
+        out = [""] * len(items)
+        with self.db.write(timed=True) as conn:
+            for i in order:
+                claim, result = items[i]
+                out[i] = self._record(conn, claim, result)
+        return out
 
     def _record(self, conn: Connection, claim: Claim, result: AttemptResult) -> str:
         now = self.clock.now_ms()
@@ -1038,10 +1159,11 @@ class Repository:
         """Devolve várias reservas numa transação; ignora as que já mudaram de dono."""
         if not claims:
             return
-        with self.db.write() as conn:
+        ordered = sorted(claims, key=lambda c: (c.key, c.id))  # mesma ordem da ingestão
+        with self.db.write(timed=True) as conn:
             conn.execute(
                 _RELEASE_LEASE,
-                [{"r_id": c.id, "r_token": c.lease_token} for c in claims],
+                [{"r_id": c.id, "r_token": c.lease_token} for c in ordered],
             )
 
     # ------------------------------------------------------------ Operações

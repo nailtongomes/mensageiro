@@ -90,9 +90,12 @@ O que o serviço faz com isso:
 | o mesmo PUT de novo (fallback, duplicidade) | sem efeito, nada reenviado |
 
 **Risco aceito sem migração:** se o webworker morrer entre o commit e o PUT, aquele aviso se
-perde. O próximo estado do pedido corrige, porque só o último importa. O circuit breaker vira
-opcional: atrás do túnel, um mensageiro fora do ar responde rápido (`502`/`530`), e o pior caso é
-o timeout de conexão de 1 s.
+perde. O próximo estado do pedido corrige, porque só o último importa. Atrás do Caddy dos
+compose, um mensageiro reiniciando ou fora do ar não responde `502` na hora: o Caddy segura a
+requisição e tenta de novo por até 30 s ([operação](operacao.md#proxy-reverso-obrigatório-em-produção)).
+O helper desiste no timeout total (3 s) e manda para o outbox; se o Caddy ainda entregar aquele
+PUT, o outbox depois é só uma repetição sem efeito. Com o serviço fora por mais tempo, cada
+chamada custa os 3 s até o circuit breaker abrir: mantenha-o.
 
 **Banimento de IP ([D-51 e D-58](decisoes.md)):** token errado deixa o IP do FlaskHub em
 observação (alerta `auth_failures`, aba Bloqueios); 50 tentativas erradas em 24 horas banem o IP
@@ -107,7 +110,7 @@ destinos `test://` sob o `user_id` de teste. Ele não depende do código do Flas
 própria imagem:
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.2.1 adequacy \
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.3.0 adequacy \
   --url https://mensageiro.exemplo.com --token "$MENSAGEIRO_TOKEN" \
   --ingest-token "$MENSAGEIRO_INGEST_TOKEN"
 ```

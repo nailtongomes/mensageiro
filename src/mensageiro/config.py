@@ -33,6 +33,14 @@ class Settings(BaseSettings):
     db_pool_timeout_seconds: float = 1.0
     # Espera máxima de um PUT pelo banco principal antes de ir para o spool local.
     ingest_db_timeout_ms: int = 5_000
+    # PostgreSQL: limite de lock e de execução das escritas do worker (reserva, resultado,
+    # devolução, heartbeat). Sem ele, uma escrita presa num lock ou numa conexão morta segurava
+    # o worker sem prazo. 0 desliga. Manutenção, recifragem e migrations não usam este limite.
+    db_statement_timeout_seconds: float = Field(default=30.0, ge=0)
+    # SQLite: FULL (padrão) faz o fsync do WAL a cada commit; o 200/201 vale mesmo com queda de
+    # energia (D-01, D-03). NORMAL é mais rápido, mas os últimos commits podem sumir numa queda
+    # do sistema (não do processo).
+    sqlite_synchronous: Literal["FULL", "NORMAL"] = "FULL"
     # Spool local: aceita PUTs com o banco principal travado ou fora do ar.
     spool_enabled: bool = True
     spool_dir: Path | None = None  # padrão: <DATA_DIR>/spool
@@ -231,6 +239,19 @@ class Settings(BaseSettings):
     alert_client_failing_min: int = Field(default=5, ge=1)
     alert_client_failing_seconds: int = Field(default=1_800, ge=60)
 
+    # --- Estabilidade da API, alertas e partida (1.3.0) ----------------------
+    # Um alerta só é dado como resolvido (e notificado "resolvido") depois de N segundos sem
+    # aparecer: um alerta que oscila não vira uma tempestade de "disparou/resolvido". 0 = na hora.
+    alert_resolve_seconds: int = Field(default=300, ge=0)
+    # Cache curto de /v1/stats/summary e /v1/alerts: cada aba do painel pede a cada 10 s, e as
+    # agregações leem as tabelas. 0 desliga.
+    stats_cache_seconds: float = Field(default=5.0, ge=0)
+    # Na partida, espera o banco (conexão + migrations) por até N segundos, com novas tentativas,
+    # antes de desistir. Com o PostgreSQL ainda subindo, o serviço não entra em reinício em laço.
+    startup_db_wait_seconds: float = Field(default=120.0, ge=0)
+    # Prazo para receber o corpo inteiro de uma requisição (cliente lento ou parado): 408.
+    http_body_timeout_seconds: float = Field(default=30.0, gt=0)
+
     @field_validator(
         "api_tokens",
         "api_readonly_tokens",
@@ -248,6 +269,11 @@ class Settings(BaseSettings):
     @classmethod
     def _csv(cls, value: object) -> object:
         return _split_csv(value)
+
+    @field_validator("sqlite_synchronous", mode="before")
+    @classmethod
+    def _synchronous(cls, value: object) -> object:
+        return value.strip().upper() if isinstance(value, str) else value
 
     @field_validator("alert_webhook_format")
     @classmethod
@@ -307,6 +333,31 @@ class Settings(BaseSettings):
     @property
     def is_sqlite(self) -> bool:
         return self.database_url.startswith("sqlite")
+
+    @property
+    def threadpool_threads(self) -> int:
+        """Threads das rotas síncronas da API: THREADPOOL_SIZE ou 8 (SQLite) / 40 (PostgreSQL)."""
+        return self.threadpool_size or (8 if self.is_sqlite else 40)
+
+    @property
+    def ingest_writer_threads(self) -> int:
+        """Escritores da ingestão (D-35): INGEST_WRITERS ou 1 (SQLite) / 4 (PostgreSQL)."""
+        return self.ingest_writers or (1 if self.is_sqlite else 4)
+
+    @property
+    def db_pool_max_connections(self) -> int:
+        """Conexões que um processo pode precisar ao mesmo tempo: rotas síncronas, escritores
+        da ingestão, worker, consolidador do spool, releitura dos banimentos e folga.
+
+        O pool (``DB_POOL_SIZE`` fixas + excedentes) cobre esse total. Antes eram 10 + 10 com
+        40 threads: com o banco saudável, a 21ª requisição simultânea esperava conexão por
+        ``DB_POOL_TIMEOUT_SECONDS`` e o PUT ia para o spool como se o banco tivesse caído.
+        """
+        worker_threads = 6  # executor próprio do worker (worker.WORKER_DB_THREADS)
+        background = 2  # consolidador do spool e releitura dos banimentos
+        margin = 4  # manutenção com o lock de líder, alertas, chamadas aninhadas
+        needed = self.threadpool_threads + self.ingest_writer_threads + worker_threads
+        return max(2 * self.db_pool_size, needed + background + margin)
 
     @property
     def backup_path(self) -> Path:

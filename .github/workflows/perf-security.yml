@@ -111,6 +111,7 @@ jobs:
     # Não roda se a medição foi cancelada (push novo no PR): não haveria relatório.
     if: ${{ !cancelled() && needs.measure.result != 'skipped' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     permissions:
       pull-requests: write
     steps:
@@ -127,6 +128,7 @@ jobs:
     needs: measure
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

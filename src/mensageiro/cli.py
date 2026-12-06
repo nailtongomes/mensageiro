@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
 import signal
 import sqlite3
 import sys
+from typing import Any
 
 from . import __version__
 from .config import Settings
@@ -47,11 +49,12 @@ def _run_http(settings: Settings, run_worker: bool) -> None:
     workers = None
     if settings.api_workers > 1 and not run_worker:
         # Vários processos: migra uma vez aqui e cada processo monta seus serviços.
-        from .db import Database, migrate
+        from .db import Database
+        from .services import wait_and_migrate
 
         if settings.auto_migrate:
             db = Database(settings)
-            migrate(db)
+            wait_and_migrate(db, settings)  # espera o banco subir (STARTUP_DB_WAIT_SECONDS)
             db.dispose()
         os.environ["MENSAGEIRO_AUTO_MIGRATE"] = "false"
         target, workers = "mensageiro.api.app:app_from_env", settings.api_workers
@@ -61,19 +64,58 @@ def _run_http(settings: Settings, run_worker: bool) -> None:
                 "MENSAGEIRO_API_WORKERS só vale no modo api; serve usa um processo"
             )
         target = create_app(build_services(settings), run_worker=run_worker)
-    uvicorn.run(
-        target,
-        factory=workers is not None,
-        workers=workers,
-        host=settings.host,
-        port=settings.port,
-        log_level=settings.log_level,
-        limit_concurrency=limit,
-        proxy_headers=True,
-        forwarded_allow_ips=",".join(settings.forwarded_allow_ips),  # D-61
-        access_log=False,
-        timeout_graceful_shutdown=int(settings.shutdown_grace_seconds) + 5,
-    )
+    options: dict[str, Any] = {
+        "host": settings.host,
+        "port": settings.port,
+        "log_level": settings.log_level,
+        "limit_concurrency": limit,
+        "proxy_headers": True,
+        "forwarded_allow_ips": ",".join(settings.forwarded_allow_ips),  # D-61
+        "access_log": False,
+        # Orçamento do desligamento (o compose dá 30 s até o SIGKILL): a espera das conexões
+        # HTTP e o dreno do worker correm juntos, cada um com SHUTDOWN_GRACE_SECONDS (20 s), e
+        # depois vem o fechamento (ingestão, spool: até 5 s). Antes era grace + 5 só para o HTTP
+        # e, depois dele, até grace para o worker: 45 s, e o contêiner morria com 137.
+        "timeout_graceful_shutdown": max(1, int(settings.shutdown_grace_seconds)),
+        # Cabeçalhos maiores que isto (requisição incompleta acumulando) derrubam a conexão
+        # (implementação h11; o padrão do h11 é 16 KiB).
+        "h11_max_incomplete_event_size": HEADER_MAX_BYTES,
+    }
+    if workers is not None:
+        uvicorn.run(target, factory=True, workers=workers, **options)
+        return
+    config = uvicorn.Config(target, **options)
+    hook = getattr(getattr(target, "state", None), "begin_shutdown", None)
+    server = _server_class()(config, hook)
+    server.run()
+    if not server.started:
+        sys.exit(3)  # STARTUP_FAILURE, como no uvicorn.run
+
+
+HEADER_MAX_BYTES = 32 * 1024
+
+
+def _server_class() -> type:
+    import uvicorn
+
+    class Server(uvicorn.Server):
+        """Servidor do uvicorn que avisa a aplicação assim que chega o sinal de parada.
+
+        O uvicorn só chama o lifespan (onde o worker parava) depois de esperar as conexões
+        HTTP; até lá o worker do ``serve`` continuava reservando entregas. Com o aviso, o worker
+        para de reservar na hora e drena em paralelo com as conexões."""
+
+        def __init__(self, config: Any, on_exit: Any = None) -> None:
+            super().__init__(config)
+            self.on_exit = on_exit
+
+        def handle_exit(self, sig: int, frame: Any) -> None:
+            super().handle_exit(sig, frame)
+            if self.on_exit is not None:
+                with contextlib.suppress(Exception):  # manipulador de sinal: nunca levanta
+                    self.on_exit()
+
+    return Server
 
 
 def _run_worker(settings: Settings) -> None:

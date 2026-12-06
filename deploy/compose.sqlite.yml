@@ -11,7 +11,7 @@ services:
   mensageiro:
     logging: *logging
     # Versão fixa: atualize trocando a tag (veja CHANGELOG.md e docs/release.md).
-    image: ghcr.io/nailtongomes/mensageiro:1.2.1
+    image: ghcr.io/nailtongomes/mensageiro:1.3.0
     command: ["serve"]
     restart: unless-stopped
     env_file: .env
@@ -19,7 +19,10 @@ services:
       MENSAGEIRO_DATABASE_URL: sqlite:////data/mensageiro.db
     volumes:
       - mensageiro-data:/data
-    stop_grace_period: 30s
+    # Desligar com folga: o uvicorn espera até 25 s pelas requisições em andamento e depois
+    # o worker até 20 s pelas entregas em voo, antes do checkpoint final do SQLite. O padrão
+    # do Docker (10 s) mata o processo no meio disso.
+    stop_grace_period: 60s
     # Medido com estes limites (docs/operacao.md): ~70 MiB parado; 10 PUT/s + lotes de 500
     # pedidos: CPU média 11% (pico 30%) e ~90 MiB. Saturado (~250 PUT/s): ~1 núcleo e ~112 MiB.
     deploy:
