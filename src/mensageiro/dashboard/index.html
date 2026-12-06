@@ -364,6 +364,7 @@ function days(s) { return Math.round(s / 86400) + " dias"; }
 function showLogin(msg) {
   $("app").hidden = true; $("login").hidden = false; $("loginerr").textContent = msg || "";
   if (timer) clearInterval(timer);
+  timer = null;
 }
 // ------------------------------------------------------------------ resumo
 async function loadSummary() {
@@ -790,8 +791,12 @@ async function start() {
   await refresh(); await loadList(true).catch(showError);
   showTab(["ignored", "shares", "bans", "audit"].includes(tab) ? tab : "webhooks");
   if (timer) clearInterval(timer);
-  timer = setInterval(() => { if ($("auto").checked) refresh(); }, 10000);
+  // Aba escondida não consulta (cada consulta agrega o banco); ao voltar, atualiza uma vez.
+  timer = setInterval(() => { if ($("auto").checked && !document.hidden) refresh(); }, 10000);
 }
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && timer && $("auto").checked) refresh();
+});
 $("enter").onclick = () => { token = $("token").value.trim(); store.setItem("mensageiro.token", token); start(); };
 $("token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("enter").click(); });
 $("logout").onclick = () => { store.removeItem("mensageiro.token"); token = ""; showLogin(); };

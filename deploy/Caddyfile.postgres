@@ -54,6 +54,12 @@
 		header_up X-Forwarded-Proto https
 		lb_try_duration 30s
 		lb_try_interval 250ms
+		# Conexão ociosa com o mensageiro: fecha em 60 s, antes dos 75 s do uvicorn
+		# (MENSAGEIRO_HTTP_KEEPALIVE_SECONDS). O padrão do Caddy (2 min) passava do uvicorn e o
+		# Caddy reaproveitava uma conexão que o mensageiro já tinha fechado: 502 no PUT.
+		transport http {
+			keepalive 60s
+		}
 	}
 
 	log {

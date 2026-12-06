@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -16,7 +16,7 @@ from .backup import AutoBackup
 from .hashing import canary_key, mask_urls
 from .repository import EXPIRED, PENDING, UNDECRYPTABLE, Filters
 from .schema import alert_state, attempts, webhooks
-from .stats import Stats
+from .stats import Stats, TtlCache
 from .upkeep import config_warnings, disk_status
 
 if TYPE_CHECKING:
@@ -75,11 +75,31 @@ class Alerts:
         # Banco fora: o estado não pode ir para alert_state (é o banco que caiu), fica aqui.
         self._outage_since: int | None = None
         self._outage_notified: int | None = None
+        # Resumo na janela dos alertas + alertas avaliados, por STATS_CACHE_SECONDS: a rodada
+        # de manutenção, o /metrics e o /v1/alerts calculavam cada um a mesma avaliação.
+        self._snapshots = TtlCache(self.settings.stats_cache_seconds)
+
+    def snapshot(self) -> list[Alert]:
+        """Alertas avaliados, compartilhados por ``STATS_CACHE_SECONDS``. Devolve cópias: quem
+        recebe pode alterar (ex.: ``since``) sem mexer no que está em cache."""
+        self._snapshots.seconds = self.settings.stats_cache_seconds
+        alerts = self._snapshots.get("alerts", self.evaluate)
+        return [replace(a, labels=dict(a.labels)) for a in alerts]
+
+    def summary_snapshot(self) -> dict[str, Any]:
+        """Resumo na janela dos alertas (o que ``evaluate`` e o ``/metrics`` usam), no mesmo
+        cache. Só leitura: o dicionário é compartilhado."""
+        self._snapshots.seconds = self.settings.stats_cache_seconds
+        window = self.settings.alert_failure_window_seconds
+        summary: dict[str, Any] = self._snapshots.get(
+            ("summary", window), lambda: self.stats.summary(window_seconds=window)
+        )
+        return summary
 
     def evaluate(self, summary: dict[str, Any] | None = None) -> list[Alert]:
         s = self.settings
         now = self.clock.now_ms()
-        summary = summary or self.stats.summary(window_seconds=s.alert_failure_window_seconds)
+        summary = summary or self.summary_snapshot()
         pending = summary["pending"]
         window = summary["window"]
         alerts: list[Alert] = []
@@ -671,7 +691,7 @@ class Alerts:
         now = self.clock.now_ms()
         deadline = time.monotonic() + NOTIFY_ROUND_SECONDS
         self._outage_over(deadline)
-        current = {a.id: a for a in self.evaluate()}
+        current = {a.id: a for a in self.snapshot()}
         repeat_ms = s.alert_repeat_seconds * 1000
         hold_ms = s.alert_resolve_seconds * 1000
         webhook = bool(s.alert_webhook_url)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 from prometheus_client.core import GaugeMetricFamily, Metric
@@ -226,9 +226,9 @@ class _DbCollector(Collector):
         from .spool import DB_ERRORS
 
         try:
-            summary: dict[str, Any] = self.stats.summary(
-                window_seconds=self.stats.settings.alert_failure_window_seconds
-            )
+            # O mesmo instantâneo da manutenção e do /v1/alerts (STATS_CACHE_SECONDS).
+            summary = self.alerts.summary_snapshot()
+            alerts = self.alerts.snapshot()
         except DB_ERRORS:
             return [GaugeMetricFamily("mensageiro_db_up", "Banco principal respondendo", value=0)]
         out: list[Metric] = [
@@ -270,7 +270,6 @@ class _DbCollector(Collector):
         for reason, count in ((summary.get("ignored") or {}).get("by_reason") or {}).items():
             r.add_metric([reason], count)
         out.append(r)
-        alerts = self.alerts.evaluate(summary)
         a = GaugeMetricFamily("mensageiro_alerts_firing", "Alertas ativos", labels=["severity"])
         for sev in ("critical", "warning"):
             a.add_metric([sev], sum(1 for x in alerts if x.severity == sev))

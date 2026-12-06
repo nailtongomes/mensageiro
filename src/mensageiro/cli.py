@@ -77,6 +77,9 @@ def _run_http(settings: Settings, run_worker: bool) -> None:
         # depois vem o fechamento (ingestão, spool: até 5 s). Antes era grace + 5 só para o HTTP
         # e, depois dele, até grace para o worker: 45 s, e o contêiner morria com 137.
         "timeout_graceful_shutdown": max(1, int(settings.shutdown_grace_seconds)),
+        # Keep-alive acima do ocioso do proxy (Caddy: 60 s em deploy/): sem 502 por conexão
+        # reaproveitada que o uvicorn fechou.
+        "timeout_keep_alive": settings.http_keepalive_seconds,
         # Cabeçalhos maiores que isto (requisição incompleta acumulando) derrubam a conexão
         # (implementação h11; o padrão do h11 é 16 KiB).
         "h11_max_incomplete_event_size": HEADER_MAX_BYTES,

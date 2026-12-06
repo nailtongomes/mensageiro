@@ -252,6 +252,13 @@ class Settings(BaseSettings):
     # Prazo para receber o corpo inteiro de uma requisição (cliente lento ou parado): 408.
     http_body_timeout_seconds: float = Field(default=30.0, gt=0)
 
+    # --- Eficiência (1.4.0) ---------------------------------------------------
+    # Quanto o uvicorn mantém aberta uma conexão parada entre requisições (keep-alive). Precisa
+    # ficar ACIMA do tempo que o proxy reverso guarda conexões ociosas com o mensageiro (os
+    # Caddyfiles de deploy/ usam 60 s; o padrão do Caddy é 2 min): com o padrão do uvicorn (5 s),
+    # o proxy reaproveitava uma conexão que o uvicorn acabara de fechar e o PUT voltava 502.
+    http_keepalive_seconds: float = Field(default=75.0, gt=0)
+
     @field_validator(
         "api_tokens",
         "api_readonly_tokens",

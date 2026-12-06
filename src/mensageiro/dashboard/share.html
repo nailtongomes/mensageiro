@@ -187,7 +187,10 @@ async function load() {
   return true;
 }
 (async () => {
-  if (await load()) setInterval(() => { if (!document.hidden) load(); }, every);
+  if (!(await load())) return;
+  setInterval(() => { if (!document.hidden) load(); }, every);
+  // Aba escondida não consulta; ao voltar, atualiza uma vez.
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 })();
 </script>
 </body>

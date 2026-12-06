@@ -1561,19 +1561,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     ) -> dict[str, Any]:
         return services.stats.groups(by, f, limit=limit, sort=sort, only_problems=only_problems)
 
-    def evaluate_alerts() -> dict[str, Any]:
-        alerts = services.alerts.evaluate()
-        return {
-            "status": "critical"
-            if any(a.severity == "critical" for a in alerts)
-            else ("warning" if alerts else "ok"),
-            "alerts": [a.as_dict() for a in alerts],
-        }
-
     @app.get("/v1/alerts", dependencies=auth, tags=["observabilidade"])
     def list_alerts() -> dict[str, Any]:
         try:
-            return dict(stats_cache.get(("alerts",), evaluate_alerts))
+            # Instantâneo compartilhado com o /metrics e a manutenção (STATS_CACHE_SECONDS).
+            alerts = services.alerts.snapshot()
         except DB_ERRORS as exc:
             alerts = services.alerts.database_down(exc)  # sem cache: não depende do banco
         return {

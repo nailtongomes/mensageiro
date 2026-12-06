@@ -179,6 +179,10 @@ class Worker:
 
     async def _loop(self, client: httpx.AsyncClient) -> None:
         s = self.settings
+        # Parado: a última reserva não trouxe nada e não há envio em andamento nem reserva
+        # estacionada. Só aí a próxima volta confere com uma leitura antes de reservar; com
+        # envios em andamento (ex.: destino saturado fora da reserva) a reserva segue direta.
+        idle = False
         while not self._stop.is_set():
             await self._unpark(client)
             # Estacionadas só seguram reserva, não vaga de envio: não descontam da concorrência.
@@ -199,6 +203,12 @@ class Worker:
                     for h, c in self._host_counts.items()
                     if c + len(self._parked.get(h, ())) >= 2 * s.per_host_concurrency
                 }
+                if idle and not await self._has_due(saturated):
+                    # Nada vencido: sem a transação de escrita da reserva. Um PUT acorda o
+                    # laço (wake) e a próxima volta já vê a linha nova.
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self.wake.wait(), timeout=s.poll_interval)
+                    continue
                 try:
                     claims = await self._db(
                         self.repo.claim, min(free, s.claim_batch), saturated, set(self._unrecorded)
@@ -213,6 +223,7 @@ class Worker:
                         await asyncio.wait_for(self._stop.wait(), timeout=delay)
                     continue
                 claimed = len(claims)
+                idle = not claims and not self._inflight and not self._parked_count
                 overflow: list[Claim] = []
                 for claim in claims:
                     host = claim.url_host
@@ -230,6 +241,14 @@ class Worker:
                 continue
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self.wake.wait(), timeout=s.poll_interval)
+
+    async def _has_due(self, saturated: set[str]) -> bool:
+        """Leitura barata antes da reserva. Na dúvida (erro), reserva: o tratamento de falha do
+        banco (backoff, métrica) fica num lugar só."""
+        try:
+            return await self._db(self.repo.has_due, saturated, set(self._unrecorded))
+        except Exception:
+            return True
 
     async def _unpark(self, client: httpx.AsyncClient) -> None:
         """Inicia reservas estacionadas cujo destino ganhou vaga; devolve as de reserva curta."""
