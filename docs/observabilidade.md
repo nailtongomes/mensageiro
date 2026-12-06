@@ -136,7 +136,8 @@ O worker grava o início de cada alerta (`since`) e, se configurado, notifica po
 Os alertas do spool, de disco, de backup e de configuração valem para o container que
 responde (cada réplica da API tem o seu spool e o seu volume). O aviso `client_ip_header`
 depende das requisições que aquele processo recebeu. Com o banco fora, `/v1/alerts` continua respondendo com `database_unavailable` e os
-alertas do spool.
+alertas do spool, e a manutenção notifica `ALERT_WEBHOOK_URL` depois de 60 s fora (a partir da
+1.2.1).
 
 ### `GET /v1/spool`
 

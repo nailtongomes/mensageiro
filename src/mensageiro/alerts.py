@@ -30,6 +30,8 @@ def not_user(user_id: str) -> Any:
 
 
 SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
+# Banco fora por mais que isto vira notificação (o spool segura os PUTs no meio tempo).
+OUTAGE_NOTIFY_SECONDS = 60
 
 
 @dataclass
@@ -56,6 +58,9 @@ class Alerts:
         self.db = stats.db
         self.clock = stats.clock
         self.backup = AutoBackup(self.db.sqlite_path(), self.settings, self.clock)
+        # Banco fora: o estado não pode ir para alert_state (é o banco que caiu), fica aqui.
+        self._outage_since: int | None = None
+        self._outage_notified: int | None = None
 
     def evaluate(self, summary: dict[str, Any] | None = None) -> list[Alert]:
         s = self.settings
@@ -564,9 +569,49 @@ class Alerts:
             a.since = known.get(a.id)
 
     # ------------------------------------------------------------ Notificação
+    def database_unreachable(self, exc: BaseException) -> bool:
+        """Chamado pela manutenção quando o banco não responde. Notifica depois de
+        ``OUTAGE_NOTIFY_SECONDS`` fora (uma piscada não acorda ninguém) e repete a cada
+        ``ALERT_REPEAT_SECONDS``. Sem isso, a falha para a qual o serviço existe não chegava
+        ao ``ALERT_WEBHOOK_URL``: a notificação dependia de ler e gravar no próprio banco."""
+        now = self.clock.now_ms()
+        if self._outage_since is None:
+            self._outage_since = now
+        if not self.settings.alert_webhook_url:
+            return False
+        if now - self._outage_since < OUTAGE_NOTIFY_SECONDS * 1000:
+            return False
+        repeat_ms = self.settings.alert_repeat_seconds * 1000
+        if self._outage_notified is not None and now - self._outage_notified < repeat_ms:
+            return False
+        alert = self.database_down(exc)[0]
+        alert.since = self._outage_since
+        if self._send("firing", alert):
+            self._outage_notified = now
+            return True
+        return False
+
+    def _outage_over(self) -> None:
+        if self._outage_since is None:
+            return
+        since, notified = self._outage_since, self._outage_notified
+        self._outage_since = self._outage_notified = None
+        if notified is not None and self.settings.alert_webhook_url:
+            self._send(
+                "resolved",
+                Alert(
+                    "database_unavailable",
+                    "critical",
+                    "Banco principal indisponível",
+                    "O banco voltou a responder.",
+                    since=since,
+                ),
+            )
+
     def sync_and_notify(self) -> dict[str, int]:
         """Persiste início/fim dos alertas e notifica transições (chamado pela manutenção)."""
         now = self.clock.now_ms()
+        self._outage_over()
         current = {a.id: a for a in self.evaluate()}
         to_notify: list[tuple[str, Alert]] = []
         repeat_ms = self.settings.alert_repeat_seconds * 1000
@@ -587,8 +632,12 @@ class Alerts:
                     alert.since = now
                     to_notify.append(("firing", alert))
                 else:
+                    # Piorou (aviso → crítico, ex.: disco de 10% para 5% livre): avisa já.
+                    worse = SEVERITY_ORDER.get(alert.severity, 9) < SEVERITY_ORDER.get(
+                        row["severity"], 9
+                    )
                     notify_again = (
-                        row["notified_at"] is None or now - row["notified_at"] >= repeat_ms
+                        worse or row["notified_at"] is None or now - row["notified_at"] >= repeat_ms
                     )
                     conn.execute(
                         update(alert_state)

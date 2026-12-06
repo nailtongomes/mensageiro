@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DataError, SQLAlchemyError
 
 from .clock import Clock
 from .crypto import SecretBox
@@ -76,6 +76,12 @@ class DatabaseUnavailable(Exception):
 
 # Falhas previsíveis do banco principal: vão para o spool (PUT) ou para o backoff (consolidação).
 DB_ERRORS: tuple[type[BaseException], ...] = (SQLAlchemyError, DatabaseUnavailable, TimeoutError)
+
+
+def db_down(exc: BaseException) -> bool:
+    """Falha do banco (backoff, spool), e não do dado. ``DataError`` (ex.: NUL num texto no
+    PostgreSQL, número fora da faixa) é do pedido: repetir não resolve e travava a fila (D-60)."""
+    return isinstance(exc, DB_ERRORS) and not isinstance(exc, DataError)
 
 
 class SpoolFull(Exception):
@@ -283,6 +289,35 @@ class Spool:
             self._prune_rejected()
         return report
 
+    def _apply_rows(self, rows: list[Any], apply: ApplyBatch) -> list[Any]:
+        """Decodifica e aplica um lote. Falha do banco sobe (backoff); falha de uma entrada
+        vira o resultado dela, sem impedir as outras."""
+        decoded: list[PutRequest | Exception] = []
+        for _, key, body, received_at in rows:
+            try:
+                decoded.append(decode_request(key, body, received_at, self.box))
+            except Exception as exc:
+                decoded.append(exc)
+        reqs = [r for r in decoded if isinstance(r, PutRequest)]
+        try:
+            applied: list[Any] = list(apply(reqs)) if reqs else []
+        except Exception as exc:
+            if db_down(exc):
+                raise
+            if len(reqs) == 1:
+                applied = [exc]
+            else:
+                applied = []
+                for req in reqs:  # um a um: só a entrada com problema fica de fora
+                    try:
+                        applied.extend(apply([req]))
+                    except Exception as one:
+                        if db_down(one):
+                            raise
+                        applied.append(one)
+        it = iter(applied)
+        return [r if isinstance(r, Exception) else next(it) for r in decoded]
+
     def _drain(
         self,
         sf: _SpoolFile,
@@ -297,14 +332,17 @@ class Spool:
             ).fetchall()
             if not rows:
                 return
-            reqs = [decode_request(k, b, r, self.box) for _, k, b, r in rows]
-            # Um lote por transação no banco principal; falha previsível do banco sobe daqui.
-            results = apply(reqs)
+            results = self._apply_rows(rows, apply)
             now = self.clock.now_ms()
             rejected: list[tuple[int, str, str, int, int, str]] = []
             for (entry_id, key, body, received_at), result in zip(rows, results, strict=True):
-                if isinstance(result, ServiceError):  # 409/400: regra, não falha do banco
-                    reason = f"{result.code}: {result.message}"
+                if isinstance(result, Exception):
+                    # Entrada que nunca vai entrar (chave de cifra removida, dado recusado pelo
+                    # banco): sai da fila para "rejected" em vez de travar tudo atrás dela (D-60).
+                    if isinstance(result, ServiceError):  # 409/400: regra, não falha do banco
+                        reason = f"{result.code}: {result.message}"
+                    else:
+                        reason = f"{type(result).__name__}: {str(result)[:300]}"
                     rejected.append((entry_id, key, body, received_at, now, reason))
                     report.rejected += 1
                     log.warning("spool: entrada %s (%s) rejeitada: %s", entry_id, key, reason)

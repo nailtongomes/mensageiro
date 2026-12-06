@@ -608,9 +608,9 @@ class Repository:
         stored, sensitive_enc, sensitive_paths = self._protect(req.payload, self._paths(req, row))
         # Entrega ordenada (D-47): com um envio da revisão anterior em voo, a reserva continua
         # com ele; a revisão nova só é reservada depois do resultado (ou da expiração da reserva).
+        # Vale também para chave cancelada, abortada ou exportada durante o envio (D-62).
         keep_lease = (
             policy.ordered
-            and row["status"] == PENDING
             and row["lease_token"] is not None
             and (row["lease_expires_at"] or 0) > now
         )
@@ -1171,8 +1171,7 @@ class Repository:
                     .values(
                         status=CANCELLED,
                         next_attempt_at=None,
-                        lease_token=None,
-                        lease_expires_at=None,
+                        # A reserva fica com o envio em voo; o resultado dele a solta (D-62).
                         finished_at=now,
                         finish_reason="cancelled",
                         updated_at=now,
@@ -1523,8 +1522,7 @@ class Repository:
                         .values(
                             status=CANCELLED,
                             next_attempt_at=None,
-                            lease_token=None,
-                            lease_expires_at=None,
+                            # A reserva fica com o envio em voo; o resultado dele a solta (D-62).
                             finished_at=now,
                             finish_reason="aborted",
                             updated_at=now,
@@ -1587,8 +1585,7 @@ class Repository:
                     .values(
                         status=CANCELLED,
                         next_attempt_at=None,
-                        lease_token=None,
-                        lease_expires_at=None,
+                        # A reserva fica com o envio em voo; o resultado dele a solta (D-62).
                         finished_at=now,
                         finish_reason="exported",
                         updated_at=now,

@@ -532,7 +532,7 @@ retentado: costuma ser deploy ou rota errada temporária do cliente. Se o client
 
 Também da issue #18, sem mudar comportamento:
 
-- Caddyfiles de deploy: o token de `/v1/ingest/<token>` (D-49) e de `/share/<token>` (D-37) sai
+- Caddyfiles de deploy: o token de `/v1/ingest/<token>` (D-49) e de `/share/<token>` (D-44) sai
   como `***` nos logs de acesso e de erro do Caddy. O mensageiro já mascarava os dele.
 - `/ready` responde `degraded` com o banco **fora** (conexão recusada). Com o SQLite só
   **travado** por outra escrita, a leitura em WAL passa e ele responde `ready`, enquanto os `PUT`
@@ -541,3 +541,61 @@ Também da issue #18, sem mudar comportamento:
   por destino. Para ~2 webhooks por minuto, os padrões sobram. Teste de ponta a ponta com
   `kill -9` no CI: a recuperação por lease já é coberta por testes, e o teste real seria lento e
   instável.
+
+## Revisão do serviço (versão 1.2.1)
+
+Revisão em três frentes (API e segurança, entrega e banco, operação e painel), com cada achado
+reproduzido antes de corrigir.
+
+**D-60. Dado que o banco recusa é erro do pedido, não queda do banco.** No PostgreSQL, um texto
+com NUL (`\u0000`) levanta `DataError`, que caía no mesmo tratamento de "banco indisponível":
+o PUT ia para o spool, a consolidação falhava para sempre e todos os PUTs seguintes do processo
+ficavam presos atrás dele (202 sem nunca aplicar). Uma resposta de erro com NUL (gzip) travava a
+gravação dos resultados do worker do mesmo jeito.
+
+- O `PUT`, o lote e a ingestão recusam (`422`) NUL em `url`, `user_id` e valores de `labels`, e
+  `event` fora de ASCII imprimível: ele vai no cabeçalho `x-mensageiro-event`, e `pedido.concluído`
+  falhava em todas as tentativas até expirar. No payload o NUL continua aceito: o JSON guardado
+  leva `\u0000` escapado. Pedidos antigos com acento no `event` saem com o cabeçalho em
+  percent-encoding (`pedido.conclu%C3%ADdo`).
+- `DataError` deixa de contar como banco fora: na ingestão vira `400` do item, no spool a entrada
+  vai para `rejected` (alerta `spool_rejected`) e a fila segue; a entrada que não abre mais (chave
+  de cifra removida) também. Na API, `DataError` e inteiro maior que 64 bits respondem `400`, não
+  `503` com `Retry-After`. No worker, o lote que o banco recusa é gravado um a um.
+- O worker pede `accept-encoding: identity` e troca NUL por `\ufffd` no trecho da resposta: o
+  painel mostra o texto, não bytes compactados.
+
+**D-61. `X-Forwarded-For` só de proxy interno.** O uvicorn rodava com `forwarded_allow_ips="*"` e
+trocava o IP da conexão pelo do cabeçalho antes de qualquer conferência. Com a porta exposta (o
+`docker run -p 8080:8080` do README), qualquer um forjava o próprio IP, o que anulava a D-58
+(banir o IP de um cliente ou se esconder). Agora vale `FORWARDED_ALLOW_IPS`, padrão loopback e
+redes privadas (onde ficam o Caddy e o cloudflared); `*` volta ao comportamento antigo. Os IPs
+passam a ter uma grafia só (`2001:DB8::1` = `2001:db8::1`, `::ffff:10.0.0.1` = `10.0.0.1`), e o
+limite de `/share` usa o IP real atrás do proxy, como o banimento.
+
+**D-62. Cancelar, abortar ou exportar durante o envio mantém a reserva.** Complementa a D-47.
+Essas ações limpavam a reserva com o envio ainda em voo: um PUT logo depois reservava a revisão
+nova antes do resultado da anterior (fora de ordem), e um `/retry` reservava o mesmo
+`message_id` duas vezes. A reserva agora fica até o resultado do envio (ou a expiração dela),
+como num PUT. O painel mostra a chave cancelada como "em voo" enquanto isso, o que é verdade. Se
+o envio em voo der certo depois de um `/retry`, ele vale para o retry (mesmo `message_id`).
+
+Também nesta revisão, sem mudar contrato:
+
+- Banco fora por mais de 60 s notifica `ALERT_WEBHOOK_URL` (`database_unavailable`) sem depender do
+  banco, e repete a cada `ALERT_REPEAT_SECONDS`; o "resolvido" sai quando ele volta. Um alerta que
+  piora (aviso → crítico, ex.: `disk_low`) notifica na hora.
+- Corpo sem `Content-Length` (chunked) também respeita `MAX_BODY_BYTES` (`413`).
+- Os erros de `401`, `403`, `404` e `429` ganham `error` e `message`, como os outros; `detail`
+  continua (D-53).
+- `ALLOWED_HOSTS` e `ALLOWED_URL_SCHEMES` são comparados em minúsculas.
+- Backup que falha não deixa a cópia `.parcial` no disco.
+- Compose do PostgreSQL: `MENSAGEIRO_ENCRYPTION_KEYS` obrigatória (o worker gerava outra chave e
+  nenhuma entrega saía), `stop_grace_period` na API e limites no Caddy e no cloudflared. O
+  `.env.example` traz `COMPOSE_FILE`, para os comandos rodados em `deploy/` não pegarem o compose
+  de demonstração da raiz.
+- Painel: erros aparecem num aviso em vez de sumir, `Esc` fecha o detalhe e as linhas clicáveis
+  funcionam pelo teclado.
+- Não feito: com token errado **e** JSON inválido, a resposta é `422` (o FastAPI lê o corpo antes
+  da autenticação) e não conta para o banimento. Não dá acesso a nada; mudar exigiria tirar a
+  autenticação das dependências do FastAPI.

@@ -43,6 +43,19 @@ log = logging.getLogger(__name__)
 OPEN_PATHS = frozenset({"/health", "/ready"})
 
 
+def normalize_ip(text: str) -> str:
+    """Grafia única do IP: ``2001:DB8::1`` e ``2001:db8::1`` são o mesmo, e ``::ffff:10.0.0.1``
+    é o IPv4 ``10.0.0.1``. Sem isso o banimento manual não pegava. Texto que não é IP volta
+    como veio."""
+    try:
+        addr = ipaddress.ip_address(text.strip())
+    except ValueError:
+        return text
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        return str(addr.ipv4_mapped)
+    return str(addr)
+
+
 def _peer_is_proxy(peer: str | None) -> bool:
     """A conexão vem de um proxy interno (loopback, rede privada ou socket unix)?"""
     if peer is None:
@@ -64,8 +77,8 @@ def client_ip(scope: Any, header: bytes | None) -> str:
             if name == header:
                 text = bytes(value).decode("latin-1").split(",")[0].strip()
                 if text:
-                    return text[:64]
-    return peer or "?"
+                    return normalize_ip(text[:64])
+    return normalize_ip(peer) if peer else "?"
 
 
 class Bans:
@@ -107,7 +120,7 @@ class Bans:
 
     def exempt(self, ip: str) -> bool:
         try:
-            addr = ipaddress.ip_address(ip)
+            addr = ipaddress.ip_address(normalize_ip(ip))
         except ValueError:
             return False
         return any(addr in net for net in self._allow)
@@ -180,6 +193,7 @@ class Bans:
 
     def forget(self, ip: str) -> bool:
         """Tira o IP da observação (ex.: token da origem corrigido)."""
+        ip = normalize_ip(ip)
         with self._lock:
             self._seen.pop(ip, None)
             return self._failures.pop(ip, None) is not None
@@ -219,6 +233,7 @@ class Bans:
 
     def ban(self, ip: str, actor: str) -> None:
         """Banimento manual (D-58), a partir da observação ou de um IP qualquer."""
+        ip = normalize_ip(ip)
         try:
             ipaddress.ip_address(ip)
         except ValueError as exc:
@@ -250,13 +265,16 @@ class Bans:
             return [dict(r) for r in rows]
 
     def unban(self, ip: str, actor: str) -> bool:
+        raw, ip = ip, normalize_ip(ip)
         with self.repo.db.write() as conn:
             now = self.repo.clock.now_ms()
-            gone = conn.execute(delete(ip_bans).where(ip_bans.c.ip == ip)).rowcount
+            # A grafia como veio também: banimentos gravados antes da normalização.
+            gone = conn.execute(delete(ip_bans).where(ip_bans.c.ip.in_({ip, raw}))).rowcount
             if gone:
                 self.repo._audit(conn, actor, "ip_unbanned", ip, 1, None, now)
         with self._lock:
             self._banned.discard(ip)
+            self._banned.discard(raw)
             watched = self._failures.pop(ip, None) is not None
             self._seen.pop(ip, None)
         return bool(gone) or watched

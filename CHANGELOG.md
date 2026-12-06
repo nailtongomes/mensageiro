@@ -11,6 +11,48 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.2.1] - 2026-12-06
+
+Revisão do serviço (D-60 a D-62). Sem migration. A 1.2.0 não chegou a ser publicada: a 1.2.1
+a substitui como primeira imagem da série 1.x para produção.
+
+### Corrigido
+
+- **PostgreSQL: um NUL (`\u0000`) travava a ingestão** (D-60). Um `user_id`, `event`, URL ou
+  label com NUL era tratado como banco fora: o pedido ia para o spool, a consolidação falhava
+  para sempre e todo PUT seguinte do processo respondia `202` sem nunca ser aplicado. Agora o
+  PUT recusa (`422`), erro de dado não conta mais como queda e a entrada que não entra vai para
+  `rejected` sem segurar a fila.
+- **PostgreSQL: resposta de erro com NUL parava o worker** (D-60). A gravação do lote de
+  resultados falhava para sempre, inclusive as entregas boas de outros destinos. O worker pede
+  resposta sem compressão, limpa o NUL e grava um a um quando o banco recusa o lote.
+- **`event` com acento nunca era entregue** (D-60): o cabeçalho HTTP só aceita ASCII. O PUT
+  recusa; pedidos antigos saem com o evento em percent-encoding.
+- **`X-Forwarded-For` aceito de qualquer IP** (D-61), o que anulava a proteção da D-58 com a
+  porta exposta. Nova variável `FORWARDED_ALLOW_IPS`, padrão loopback e redes privadas.
+- **Compose do PostgreSQL sem `ENCRYPTION_KEYS`: nenhuma entrega saía** (cada worker gerava a
+  sua chave). A variável passa a ser obrigatória nele.
+- **Cancelar, abortar ou exportar durante o envio** liberava a reserva: a revisão seguinte podia
+  sair fora de ordem e um `/retry` mandava a mesma mensagem duas vezes (D-62).
+- Banco fora não chegava ao `ALERT_WEBHOOK_URL`; agora notifica depois de 60 s. Alerta que piora
+  de aviso para crítico notifica na hora.
+- Corpo sem `Content-Length` escapava do limite (`413`).
+- Número gigante num filtro respondia `500` ou um falso `503` "banco indisponível"; agora `400`.
+- O limite de `/share` contava todos os clientes como o IP do proxy.
+- IP banido à mão com outra grafia (`2001:DB8::1`, `::ffff:...`) não pegava.
+- Backup que falhava deixava uma cópia `.parcial` do tamanho do banco.
+- `ALLOWED_HOSTS` e `ALLOWED_URL_SCHEMES` com maiúsculas recusavam todo PUT.
+
+### Mudado
+
+- Erros `401`, `403`, `404` e `429` também trazem `error` e `message` (o `detail` continua).
+- Painel: erros aparecem num aviso, `Esc` fecha o detalhe e as linhas abrem pelo teclado.
+- `deploy/.env.example` traz `COMPOSE_FILE`: `docker compose` rodado em `deploy/` pegava o
+  compose de demonstração da raiz. Compose do PostgreSQL com `stop_grace_period` na API e
+  limites no Caddy e no cloudflared.
+- CI e release testam com PostgreSQL 17, como o deploy. Docs de release e desenvolvimento
+  atualizados (`gh workflow run`), e um teste confere a tag da imagem nos compose e nos docs.
+
 ### Adicionado
 
 - **Kit de teste de ponta a ponta** FlaskHub → mensageiro → n8n
@@ -117,6 +159,7 @@ Primeira versão para produção (caso FlaskHub). Reúne os PRs #7 a #14 e a iss
   deploy usam `ghcr.io/nailtongomes/mensageiro:1.0.0` em vez de `latest`.
 
 [Não lançado]: https://github.com/nailtongomes/mensageiro/compare/v1.2.0...HEAD
+[1.2.1]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.2.1
 [1.2.0]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.2.0
 [1.1.0]: https://github.com/nailtongomes/mensageiro/compare/v1.0.0...v1.1.0
 [1.0.0]: https://github.com/nailtongomes/mensageiro/releases/tag/v1.0.0

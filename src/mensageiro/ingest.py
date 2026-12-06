@@ -21,8 +21,10 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from .repository import PutRequest, PutResult, Unavailable
-from .spool import DB_ERRORS, SpoolFull
+from sqlalchemy.exc import DataError
+
+from .repository import PutRequest, PutResult, ServiceError, Unavailable
+from .spool import SpoolFull, db_down
 
 if TYPE_CHECKING:
     from .metrics import Metrics
@@ -167,7 +169,9 @@ class Ingestor:
         order = sorted(range(len(items)), key=lambda i: items[i][0].key)
         try:
             applied = self.repo.put_many([items[i][0] for i in order])
-        except DB_ERRORS as exc:
+        except Exception as exc:
+            if not db_down(exc):
+                return self._item_failure(items, exc)
             self.metrics.db_errors.labels(operation="put").inc()
             if spool is None:
                 assert isinstance(exc, Exception)
@@ -178,16 +182,23 @@ class Ingestor:
                 type(exc).__name__,
             )
             return self._to_spool(items)
-        except Exception as exc:
-            if len(items) == 1:
-                return [exc]
-            # Erro inesperado num item não pode derrubar os outros: refaz um a um.
-            log.exception("lote de %d PUTs falhou; aplicando um a um", len(items))
-            return [self.apply([item])[0] for item in items]
         out: list[Outcome] = list(applied)
         for pos, i in enumerate(order):
             out[i] = applied[pos]
         return out
+
+    def _item_failure(self, items: list[Item], exc: Exception) -> list[Outcome]:
+        if len(items) == 1:
+            if isinstance(exc, DataError):  # D-60: o dado, não o banco; repetir não resolve
+                orig = getattr(exc, "orig", None) or exc
+                return [ServiceError(f"dado recusado pelo banco: {str(orig)[:200]}")]
+            return [exc]
+        # Erro num item não pode derrubar os outros: refaz um a um.
+        if isinstance(exc, DataError):
+            log.warning("lote de %d PUTs recusado pelo banco; aplicando um a um", len(items))
+        else:
+            log.exception("lote de %d PUTs falhou; aplicando um a um", len(items))
+        return [self.apply([item])[0] for item in items]
 
     def _to_spool(self, items: list[Item]) -> list[Outcome]:
         assert self.spool is not None

@@ -27,7 +27,8 @@ from pydantic import (
     ValidationError,
     field_validator,
 )
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DataError, SQLAlchemyError
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import __version__
 from ..bans import OPEN_PATHS
@@ -64,6 +65,15 @@ log = logging.getLogger(__name__)
 KEY_PATTERN = r"^[A-Za-z0-9._:\-]+$"
 LABEL_NAME = re.compile(r"^[A-Za-z0-9._\-]{1,64}$")
 SENSITIVE_PATH = re.compile(r"^(?=.{1,255}$)[^.\s]+(\.[^.\s]+)*$")
+EVENT_TEXT = re.compile(r"^[\x20-\x7e]+$")
+INT64_MAX = 2**63 - 1
+HTTP_ERROR_CODES = {
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    429: "rate_limited",
+}
 
 
 def _csv_values(items: list[str] | None) -> list[str]:
@@ -76,7 +86,8 @@ def _csv_values(items: list[str] | None) -> list[str]:
 def _cursor(value: str | None) -> int | None:
     if not value:
         return None
-    if not value.isdigit():
+    # isdecimal + ASCII: "²" passa no isdigit e quebrava no int().
+    if not (value.isascii() and value.isdecimal()) or int(value) > INT64_MAX:
         raise ServiceError("cursor inválido")
     return int(value)
 
@@ -143,6 +154,24 @@ class PutBody(BaseModel):
     # leituras; o destino recebe o valor real (D-36). Omitido: mantém os da chave.
     sensitive_paths: list[str] | None = None
 
+    @field_validator("url", "user_id")
+    @classmethod
+    def _no_nul(cls, value: str | None) -> str | None:
+        # D-60: o PostgreSQL não guarda NUL em texto; aceito aqui, travava o spool.
+        if value is not None and "\x00" in value:
+            raise ValueError("caractere NUL (\\u0000) não é aceito")
+        return value
+
+    @field_validator("event")
+    @classmethod
+    def _event(cls, value: str | None) -> str | None:
+        # D-60: vai no cabeçalho x-mensageiro-event, que só aceita ASCII.
+        if value is not None and not EVENT_TEXT.match(value):
+            raise ValueError(
+                "event só aceita ASCII imprimível (vai no cabeçalho x-mensageiro-event)"
+            )
+        return value
+
     @field_validator("sensitive_paths")
     @classmethod
     def _sensitive(cls, value: list[str] | None) -> list[str] | None:
@@ -163,6 +192,8 @@ class PutBody(BaseModel):
                 raise ValueError(f"nome de label inválido: {name!r}")
             if len(v) > 255:
                 raise ValueError(f"valor da label {name!r} excede 255 caracteres")
+            if "\x00" in v:
+                raise ValueError(f"valor da label {name!r} com caractere NUL (\\u0000)")
         return value
 
     @field_validator("secret")
@@ -216,6 +247,10 @@ class RotateBody(BaseModel):
         return value
 
 
+class _BodyTooLarge(Exception):
+    pass
+
+
 class _GuardAndMeasure:
     def __init__(self, app: Any, services: Services) -> None:
         self.app = app
@@ -254,15 +289,47 @@ class _GuardAndMeasure:
                 break
         status = 500
         t0 = time.perf_counter()
+        # Corpo sem Content-Length (chunked) também tem limite: conta o que chega e corta.
+        limit = self.settings.max_body_bytes
+        received = 0
+        too_large = False
+        answered = False
+
+        async def receive_wrapper() -> Any:
+            nonlocal received, too_large
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    too_large = True
+                    raise _BodyTooLarge
+            return message
+
+        async def reply_too_large() -> None:
+            nonlocal status, answered
+            if answered:
+                return
+            answered, status = True, 413
+            response = JSONResponse(
+                {"error": "payload_too_large", "message": "corpo maior que o limite"},
+                status_code=413,
+            )
+            await response(scope, receive, send)
 
         async def send_wrapper(message: Any) -> None:
             nonlocal status
+            if too_large:  # a app transformou o corte em outro erro (ex.: 400): vale o 413
+                if message["type"] == "http.response.start":
+                    await reply_too_large()
+                return
             if message["type"] == "http.response.start":
                 status = message["status"]
             await send(message)
 
         try:
-            await self.app(scope, receive, send_wrapper)
+            await self.app(scope, receive_wrapper, send_wrapper)
+        except _BodyTooLarge:
+            await reply_too_large()
         finally:
             route = self._route(scope)
             self.metrics.http_requests.labels(
@@ -318,6 +385,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 services.metrics,
                 mode="serve",
                 alerts_sync=services.alerts.sync_and_notify,
+                alerts_outage=services.alerts.database_unreachable,
             )
             state["worker"] = worker
             task = asyncio.create_task(worker.run())
@@ -415,9 +483,39 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             status_code=exc.status_code,
         )
 
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+        # Mesmo formato dos outros erros ({"error", "message"}, api.md); "detail" continua
+        # para quem já lê o formato do FastAPI (D-53: /v1 só ganha campos).
+        message = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+        return JSONResponse(
+            {
+                "error": HTTP_ERROR_CODES.get(exc.status_code, "http_error"),
+                "message": message,
+                "detail": exc.detail,
+            },
+            status_code=exc.status_code,
+            headers=getattr(exc, "headers", None),
+        )
+
+    @app.exception_handler(OverflowError)
+    async def overflow_error(_: Request, exc: OverflowError) -> JSONResponse:
+        # Inteiro maior que 64 bits num filtro (o SQLite levanta OverflowError): erro do pedido.
+        return JSONResponse(
+            {"error": "bad_request", "message": "número fora da faixa (máximo 2^63-1)"},
+            status_code=400,
+        )
+
     @app.exception_handler(SQLAlchemyError)
     @app.exception_handler(DatabaseUnavailable)
     async def database_error(_: Request, exc: Exception) -> JSONResponse:
+        if isinstance(exc, DataError):
+            # O banco recusou o valor (número fora da faixa, NUL...): é o pedido, não o banco.
+            # Antes virava 503 com Retry-After e log "banco indisponível" (D-60).
+            return JSONResponse(
+                {"error": "bad_request", "message": "valor recusado pelo banco (fora da faixa?)"},
+                status_code=400,
+            )
         log.warning("banco indisponível: %s", exc)
         return JSONResponse(
             {"error": "database_unavailable", "message": "banco principal indisponível"},
@@ -1360,7 +1458,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     def share_limit(request: Request) -> None:
         """Limite por IP em /share/* (inclusive tokens inválidos)."""
-        ip = request.client.host if request.client else "?"
+        ip = bans.ip_of(request.scope)  # IP real atrás do proxy (D-48: limite por IP)
         allowed, retry_after = share_limiter.allow(ip)
         if not allowed:
             raise HTTPException(

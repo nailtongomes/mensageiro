@@ -25,13 +25,15 @@ versão exata (`:1.2.3`) no compose. Atualizar é trocar a tag de propósito, de
 `CHANGELOG.md`. Evite `latest`: um `docker compose pull` não deve trocar a versão sem você saber.
 
 Para fixar também o conteúdo (imune a uma tag republicada), use o digest que aparece na release:
-`ghcr.io/nailtongomes/mensageiro:1.2.0@sha256:...`.
+`ghcr.io/nailtongomes/mensageiro:1.2.1@sha256:...`.
 
 ## Como lançar
 
 1. No PR, mova os itens de `## [Não lançado]` do `CHANGELOG.md` para `## [X.Y.Z] - AAAA-MM-DD` e
    suba a versão em `pyproject.toml` e `src/mensageiro/__init__.py` (o teste
-   `test_version_is_consistent_and_in_changelog` confere os três), depois rode `uv lock`.
+   `test_version_is_consistent_and_in_changelog` confere os três), depois rode `uv lock`. Troque
+   também a tag da imagem (`ghcr.io/nailtongomes/mensageiro:X.Y.Z`) nos compose, no
+   `deploy/.env.example` e nos docs; `test_image_tag_matches_version` aponta o que faltar.
 2. Faça o merge com o CI verde.
 3. Lance pelo GitHub ([D-56](decisoes.md)): aba **Actions** → workflow **release** → **Run
    workflow**, com a branch `main`. O workflow lê a versão do `pyproject.toml`, confere a seção
@@ -70,7 +72,9 @@ Para fixar também o conteúdo (imune a uma tag republicada), use o digest que a
 1. Com SQLite, a partir da 1.1.0 a cópia antes da migration é automática
    (`/data/backup/pre-migracao-*`, [D-54](decisoes.md)); confira se há espaço em disco. Com
    PostgreSQL, faça o `pg_dump`. Guarde `MENSAGEIRO_ENCRYPTION_KEYS` à parte.
-2. Troque a tag da imagem no compose e rode `docker compose pull && docker compose up -d`. As
+2. Troque a tag da imagem no compose e rode `docker compose pull && docker compose up -d` na
+   pasta `deploy/`. O `.env` tem `COMPOSE_FILE` (a partir da 1.2.1): sem ele, o Compose sobe
+   para a raiz do repositório e usa o compose de demonstração. As
    migrations rodam na partida (`MENSAGEIRO_AUTO_MIGRATE`, ligado por padrão), e `/ready` fica
    `503` até terminarem.
 3. Confira: `GET /health` (versão nova), `POST /v1/smoke` (`200`) e, se quiser,
