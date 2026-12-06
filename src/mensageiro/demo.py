@@ -186,9 +186,20 @@ def run_demo(token: str = "demo", keep: bool = False) -> None:  # noqa: S107 - d
         "MENSAGEIRO_VERSION_TIE": "replace",
         "MENSAGEIRO_SUCCESS_STATUS_CODES": "200,201,202,204",
         "MENSAGEIRO_PUBLIC_URL": f"http://localhost:{os.environ.get('MENSAGEIRO_PORT', '8080')}",
+        # Sem reciclagem (D-71): o supervisor substitui o processo (exec) e levaria junto a
+        # thread que popula e alimenta a demo.
+        "MENSAGEIRO_MAX_REQUESTS": "0",
+        "MENSAGEIRO_MAX_RSS_MIB": "0",
     }
+    forced = (
+        "MENSAGEIRO_DATA_DIR",
+        "MENSAGEIRO_DATABASE_URL",
+        "MENSAGEIRO_DEMO",
+        "MENSAGEIRO_MAX_REQUESTS",
+        "MENSAGEIRO_MAX_RSS_MIB",
+    )
     for name, value in defaults.items():
-        if name in ("MENSAGEIRO_DATA_DIR", "MENSAGEIRO_DATABASE_URL", "MENSAGEIRO_DEMO"):
+        if name in forced:
             os.environ[name] = value  # nunca o banco de produção
         else:
             os.environ.setdefault(name, value)

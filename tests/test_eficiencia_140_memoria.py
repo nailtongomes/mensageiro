@@ -481,3 +481,26 @@ def test_worker_mode_exits_cleanly_after_max_deliveries(tmp_path):
     assert proc.returncode == 0, out  # o Docker sobe outro (restart: unless-stopped)
     assert re.search(r"reciclando o processo após [3-9] entregas", out), out
     assert re.search(r"worker \S+ finalizado", out)
+
+
+def test_demo_runs_without_recycling(monkeypatch, tmp_path):
+    """A demo não vira supervisor (D-71): o exec levaria junto a thread que popula os dados."""
+    from mensageiro import cli, demo
+
+    seen: dict[str, object] = {}
+
+    def fake_run_http(settings, run_worker):
+        seen["max_requests"] = settings.max_requests
+        seen["max_rss_mib"] = settings.max_rss_mib
+
+    import os
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())  # a demo grava no ambiente
+    monkeypatch.setenv("MENSAGEIRO_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("MENSAGEIRO_MAX_REQUESTS", "50000")
+    monkeypatch.setattr(cli, "_run_http", fake_run_http)
+    monkeypatch.setattr(
+        demo.threading, "Thread", lambda *a, **k: type("T", (), {"start": lambda self: None})()
+    )
+    demo.run_demo()
+    assert seen == {"max_requests": 0, "max_rss_mib": 0}
