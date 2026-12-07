@@ -145,12 +145,15 @@ await p.waitForSelector("#drawer[open] td.mono");  // o acesso acima aparece na 
 await p.waitForTimeout(300);
 await p.screenshot({ path: `${out}/link-analise.png` });
 await p.click("#drawer-close");
+await p.waitForSelector("#drawer", { state: "hidden" });
 if (!/^v\d/.test(await p.locator("#version").textContent())) errors.push("versão fora do cabeçalho");
 
 // Detalhe com falhas: a coluna de classe do erro (D-74) aparece na tabela de tentativas.
-await p.goto(base + "/dashboard#open=102%3A5101");
+await p.evaluate(() => openDetail("102:5101"));
 await p.waitForSelector("#drawer[open] td:has-text('http_5xx')");
-await p.click("#drawer-close");
+await p.keyboard.press("Escape");
+await p.waitForSelector("#drawer", { state: "hidden" });
+await p.waitForFunction(() => !location.hash.includes("open="));  // o reload abaixo não reabre
 
 // Bloqueios (D-51, D-58): três tentativas com token errado de um IP de documentação (fica em
 // observação) e um IP banido à mão.
