@@ -11,6 +11,32 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.7.0] - 2026-12-07
+
+Dados de produção para diagnóstico e backtest, sem acesso ao servidor (D-74). Sem migration;
+a API só ganhou rotas e campos.
+
+### Adicionado
+
+- **Link de análise de hoje** (`MENSAGEIRO_ANALYSIS_LINK=true`): um link público que muda todo
+  dia, com dados anonimizados (sem payload, URL, chave, `user_id` nem texto de erro). Copie no
+  painel (aba Links compartilhados) e cole numa IA: a página explica os dados e sugere perguntas.
+  Resumo em JSON e eventos por tentativa, revisão e chave, paginados. Botão **Trocar o link de
+  hoje**, lista de quem abriu, auditoria do primeiro acesso de cada IP e alerta
+  `analysis_link_misuse` acima de `ANALYSIS_LINK_MAX_IPS` IPs no dia. Rotas
+  `GET /v1/analysis-link`, `POST /v1/analysis-link/rotate`, `GET /analysis/{token}`,
+  `.../resumo.json` e `.../eventos.json`; comando `mensageiro analysis-link [--rotate]`.
+- `scripts/backtest.py`: retrato da janela, contrafactual de políticas de retentativa com os
+  dados reais e validação do cenário atual contra o desfecho real.
+- Classe do erro (`error_class`: `http_5xx`, `timeout`, `dns`, `tls`...) no detalhe de cada
+  tentativa, no relatório de falhas (coluna nova, a última do CSV) e nos grupos
+  (`by=error_class`, "por classe do último erro" no painel).
+- `avg_delivery_lag_seconds` em cada grupo de `/v1/stats/groups` (coluna "atraso médio").
+- `degraded_hosts` em `/v1/stats/summary` e **Destinos degradados** no card Workers (modo `serve`).
+- Versão no cabeçalho do painel; resposta do destino expansível no detalhe.
+- Runbook de produção e roteiro de diagnóstico em `docs/operacao.md`.
+- O comentário de prints no PR lista os arquivos gerados de verdade.
+
 ## [1.6.0] - 2026-12-07
 
 Painel mais simples e moderno (D-73). Só o frontend mudou: sem migration, sem mudança na API e

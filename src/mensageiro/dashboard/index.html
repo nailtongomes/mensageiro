@@ -30,7 +30,7 @@
            border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--panel) 88%, transparent);
            backdrop-filter: blur(8px); position: sticky; top: 0; z-index: 3; flex-wrap: wrap; }
   header h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: -.01em; }
-  header .grow { flex: 1; }
+  header .grow, .filters .grow { flex: 1; }
   main { padding: 16px 20px 48px; max-width: 1440px; margin: 0 auto; display: grid; gap: 16px; }
   section.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); min-width: 0; }
   .card > h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted);
@@ -162,11 +162,16 @@
   #toast { inset: auto auto 20px 50%; translate: -50% 0; margin: 0; max-width: min(640px, 92vw); border: 0; border-radius: 8px;
            padding: 10px 14px; color: #fff; background: #1f6f4a; box-shadow: 0 6px 20px rgb(0 0 0 / .25); }
   #toast.err { background: #b42318; }
+  ul.plain { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; font-size: 13px; }
+  #degraded h3 { margin: 14px 0 6px; font-size: 13px; }
+  pre.excerpt { max-height: 160px; margin: 6px 0 0; white-space: pre-wrap; word-break: break-all; }
+  details summary { cursor: pointer; }
 </style>
 </head>
 <body>
 <header>
   <h1>mensageiro</h1>
+  <span id="version" class="muted"></span>
   <span id="demo" class="pill warning" hidden title="mensageiro demo: dados fictícios, destinos test://, nada sai para a rede">DEMO</span>
   <span id="overall" class="pill muted">carregando</span>
   <span id="role" class="pill warning" hidden title="Token de MENSAGEIRO_API_READONLY_TOKENS: consulta e CSV, sem ações">somente leitura</span>
@@ -207,6 +212,7 @@
           <option value="user_id">por usuário (user_id)</option>
           <option value="host">por destino (host)</option>
           <option value="status_code">por último HTTP</option>
+          <option value="error_class">por classe do último erro</option>
           <option value="event">por evento</option>
           <option value="status">por status</option>
           <option value="label">por label…</option>
@@ -222,7 +228,7 @@
         <label class="check"><input type="checkbox" id="g-problems"> só com problemas</label>
       </div>
       <div class="scroll"><table><thead><tr><th>grupo</th><th class="num">total</th><th class="num">pend.</th><th class="num">falhando</th>
-        <th class="num">expirados</th><th class="num">entregues</th><th class="num">mais antigo</th></tr></thead>
+        <th class="num">expirados</th><th class="num">entregues</th><th class="num" title="média do tempo entre a revisão e a entrega">atraso médio</th><th class="num">mais antigo</th></tr></thead>
         <tbody id="groups"></tbody></table></div>
       <p class="muted" style="margin:8px 0 0;font-size:12px">Respeitam os filtros da lista de webhooks. Clique num grupo para filtrar.</p>
     </section>
@@ -230,6 +236,7 @@
       <h2>Workers</h2>
       <div class="scroll"><table><thead><tr><th>id</th><th>modo</th><th>host</th><th class="num">em trânsito</th><th class="num">heartbeat</th></tr></thead>
         <tbody id="workers"></tbody></table></div>
+      <div id="degraded" hidden></div>
       <p class="muted" id="retention" style="margin:12px 0 0;font-size:12px"></p>
     </section>
   </div>
@@ -345,6 +352,8 @@
       <form class="filters write" id="s-form">
         <input id="s-user" placeholder="user_id" required>
         <button class="primary" id="s-create">Gerar link…</button>
+        <span class="grow"></span>
+        <button type="button" id="s-analysis" title="Link público de hoje com dados anonimizados para diagnóstico (D-74)">Link de análise de hoje…</button>
       </form>
       <div class="scroll"><table><thead><tr><th>user_id</th><th>criado</th><th>por</th><th>último uso</th><th></th></tr></thead>
         <tbody id="shares"></tbody></table></div>
@@ -424,6 +433,9 @@ function run(el, fn) {
   const button = el && el.tagName === "BUTTON" ? el : null;
   if (button) { button.disabled = true; button.setAttribute("aria-busy", "true"); }
   r.catch(showError).finally(() => { if (button) { button.disabled = false; button.removeAttribute("aria-busy"); } });
+}
+function table(head, items, row) {
+  return h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, head.map((t) => h("th", {}, t)))), h("tbody", {}, items.map(row))));
 }
 function on(id, fn, event = "click") { const el = $(id); el.addEventListener(event, (ev) => run(el, () => fn(ev))); }
 function h(tag, attrs, ...children) {
@@ -595,6 +607,15 @@ async function loadSummary() {
     h("tr", {}, h("td", { class: "mono" }, x.id), h("td", {}, x.mode), h("td", {}, x.hostname), h("td", { class: "num" }, x.in_flight),
       h("td", { class: "num " + (x.alive ? "ok" : "critical") }, "há " + age(x.heartbeat_age_seconds))),
     5, h("span", { class: "critical" }, "Nenhum worker registrado."));
+  // Destinos em recuo (D-72): só o worker do mesmo processo (serve) sabe; null quando separado.
+  const dg = s.degraded_hosts;
+  $("degraded").hidden = dg == null;
+  if (dg) $("degraded").replaceChildren(h("h3", {}, "Destinos degradados"), dg.length
+    ? h("ul", { class: "plain" }, ...dg.map((x) => h("li", {},
+        h("span", { class: "click mono", onclick: () => setList({ host: x.host, status: "pending" }) }, x.host),
+        h("span", { class: "muted" }, ` · ${x.failures} falha(s) seguidas desde ${dt(x.since)}`,
+          x.next_test_at ? ` · próximo teste ${when(x.next_test_at)}` : ""))))
+    : h("p", { class: "muted" }, "Nenhum destino em recuo."));
 }
 // ------------------------------------------------------------------ grupos
 async function loadGroups() {
@@ -602,7 +623,7 @@ async function loadGroups() {
   $("g-label").hidden = by !== "label";
   if (by === "label") {
     const name = $("g-label").value.trim();
-    if (!name) { fill($("groups"), [], null, 7, "Informe o nome da label."); return; }
+    if (!name) { fill($("groups"), [], null, 8, "Informe o nome da label."); return; }
     by = "label:" + name;
   }
   const q = filterQuery();
@@ -614,8 +635,9 @@ async function loadGroups() {
       h("td", {}, label(x.group), x.problem ? h("span", { class: "chip critical" }, "problema") : null),
       h("td", { class: "num" }, x.total), h("td", { class: "num" }, x.pending), h("td", { class: "num " + (x.failing ? "warning" : "") }, x.failing),
       h("td", { class: "num " + (x.expired ? "critical" : "") }, x.expired), h("td", { class: "num" }, x.delivered),
+      h("td", { class: "num" }, x.avg_delivery_lag_seconds === null ? "—" : age(x.avg_delivery_lag_seconds)),
       h("td", { class: "num" }, age(x.oldest_pending_age_seconds))),
-    7, "Nada aqui.");
+    8, "Nada aqui.");
 }
 function filterByGroup(by, value) {
   const map = { host: "host", event: "event", status: "status", user_id: "user", situation: "situation" };
@@ -767,7 +789,6 @@ async function act(key, path, method, confirm) {
 async function openDetail(key) {
   const d = await api("/v1/webhooks/" + encodeURIComponent(key) + "?attempts=50", { signal: fresh("detail") });
   const reopen = (d.status === "expired" || d.status === "cancelled") && d.payload !== null;
-  const table = (head, items, row) => h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, head.map((t) => h("th", {}, t)))), h("tbody", {}, items.map(row))));
   openDrawer(d.key, [copyButton(d.key, "Copiar chave")],
     h("div", { class: "row write", style: "margin-top:14px" },
       d.status === "pending" ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST") }, "Tentar agora") : null,
@@ -787,11 +808,14 @@ async function openDetail(key) {
       field("política", h("code", {}, JSON.stringify(d.delivery)))),
     h("h3", {}, "Payload atual"), h("pre", {}, d.payload === null ? "(removido pela retenção)" : JSON.stringify(d.payload, null, 2)),
     h("h3", {}, "Tentativas"),
-    d.attempt_log.length ? table(["#", "rev", "início", "ms", "HTTP", "resultado", "erro"], d.attempt_log, (a) => h("tr", {},
+    d.attempt_log.length ? table(["#", "rev", "início", "ms", "HTTP", "resultado", "classe", "erro e resposta"], d.attempt_log, (a) => h("tr", {},
       h("td", {}, a.attempt), h("td", {}, a.revision), h("td", {}, dt(a.started_at)),
       h("td", {}, a.duration_ms), h("td", {}, a.status_code ?? "—"),
       h("td", { class: a.outcome === "delivered" ? "ok" : (a.outcome === "failed" ? "critical" : "muted") }, a.outcome),
-      h("td", { title: a.response_excerpt || "" }, a.error || ""))) : h("p", { class: "muted" }, "Sem tentativas registradas."),
+      h("td", {}, a.error_class || ""),
+      h("td", {}, a.response_excerpt
+        ? h("details", {}, h("summary", {}, a.error || "resposta do destino"), h("pre", { class: "excerpt" }, a.response_excerpt))
+        : a.error || ""))) : h("p", { class: "muted" }, "Sem tentativas registradas."),
     h("h3", {}, "Revisões"),
     table(["rev", "tipo", "source_version", "criada", "resultado"], d.revisions, (r) => h("tr", {},
       h("td", {}, r.revision, r.terminal ? h("span", { class: "chip" }, "terminal") : null), h("td", {}, r.kind), h("td", {}, r.source_version ?? "—"),
@@ -894,6 +918,34 @@ function showShare(d) {
     h("h3", {}, "Iframe"), h("pre", {}, iframe), copyButton(iframe),
     h("p", { class: "muted" }, "Opções na URL: ?tema=escuro|claro e ?atualizar=60 (segundos). Quem pode incorporar: MENSAGEIRO_SHARE_FRAME_ANCESTORS."));
 }
+// ------------------------------------------------------------------ link de análise (D-74)
+async function showAnalysis(info) {
+  info = info || await api("/v1/analysis-link");
+  if (!info.enabled) {
+    openDrawer("Link de análise", [],
+      h("p", { style: "margin-top:14px" }, "Desligado. Para ligar, defina ", h("code", {}, info.how_to_enable), " e reinicie o serviço."),
+      h("p", { class: "muted" }, "O link mostra dados de produção anonimizados (sem payload, URL, chave ou user_id) para uma IA ou o backtest diagnosticarem o serviço. Muda todo dia (UTC)."));
+    return;
+  }
+  const rotate = h("button", { class: "danger small", onclick: async () => {
+    if (!(await ask({ title: "Trocar o link de hoje?", text: "O link atual para de funcionar na hora. Use se ele vazou.", ok: "Trocar", danger: true }))) return;
+    toast("Link de hoje trocado."); showAnalysis(await post("/v1/analysis-link/rotate"));
+  } }, "Trocar o link de hoje");
+  const accesses = info.accesses_today;
+  openDrawer("Link de análise de hoje", [],
+    h("p", { style: "margin-top:14px" }, "Copie e cole numa IA (ou no ", h("code", {}, "scripts/backtest.py"),
+      ") para diagnóstico com dados de produção anonimizados. A página explica os dados e sugere perguntas."),
+    h("pre", {}, info.url), h("div", { class: "row" }, copyButton(info.url), h("a", { href: info.url, target: "_blank", rel: "noreferrer" }, "abrir")),
+    h("p", { class: "muted" }, `Vale até ${dt(info.expires_at)} (${when(info.expires_at)}). Troca automática à meia-noite UTC.`,
+      info.rotations_today ? ` Trocado ${info.rotations_today} vez(es) hoje.` : ""),
+    h("h3", {}, `Acessos hoje (${accesses.length} IP(s); alerta acima de ${info.max_ips})`),
+    accesses.length
+      ? table(["IP", "primeiro acesso", "rota e navegador"], accesses, (x) => h("tr", {},
+          h("td", { class: "mono" }, x.ip), h("td", {}, dt(x.first_at)), h("td", { class: "muted" }, x.detail || "")))
+      : h("p", { class: "muted" }, "Ninguém abriu o link hoje."),
+    h("div", { class: "row write" }, rotate));
+}
+on("s-analysis", () => showAnalysis());
 on("a-share", () => {
   const u = $("f-user").value.trim();
   if (!u) { toast("Filtre por um user_id para compartilhar o painel dele.", "err"); return; }
@@ -977,7 +1029,7 @@ async function start() {
   try {
     const me = await api("/v1/whoami");
     document.body.classList.toggle("readonly", !me.can_write); $("role").hidden = me.can_write;
-    api("/v1/info").then((i) => { $("demo").hidden = !i.demo; }).catch(() => {});
+    api("/v1/info").then((i) => { $("demo").hidden = !i.demo; $("version").textContent = "v" + i.version; }).catch(() => {});
     loadBans().catch(() => {});
   } catch (e) { if (e.message === "401") return; }
   await refresh(); await loadList(true).catch(showError);

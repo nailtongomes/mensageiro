@@ -129,6 +129,32 @@ await p.waitForTimeout(300);
 await p.locator(".tabs").scrollIntoViewIfNeeded();
 await p.screenshot({ path: `${out}/links-compartilhados.png` });
 
+// Link de análise de hoje (D-74): a gaveta mostra o link; ele abre sem token e explica os dados.
+await p.click("#s-analysis");
+await p.waitForSelector("#drawer[open] pre");
+const analysisUrl = (await p.locator("#drawer pre").first().textContent()).trim();
+const doc = await fetch(analysisUrl);
+const docText = await doc.text();
+if (doc.status !== 200 || !docText.includes("Perguntas sugeridas")) errors.push(`link de análise: ${doc.status}`);
+const resumo = await fetch(analysisUrl + "/resumo.json");
+if (resumo.status !== 200 || !(await resumo.json()).destinos) errors.push(`resumo do link de análise: ${resumo.status}`);
+await p.reload();
+await p.click('.tabs button[data-tab="shares"]');
+await p.click("#s-analysis");
+await p.waitForSelector("#drawer[open] td.mono");  // o acesso acima aparece na lista
+await p.waitForTimeout(300);
+await p.screenshot({ path: `${out}/link-analise.png` });
+await p.click("#drawer-close");
+await p.waitForSelector("#drawer", { state: "hidden" });
+if (!/^v\d/.test(await p.locator("#version").textContent())) errors.push("versão fora do cabeçalho");
+
+// Detalhe com falhas: a coluna de classe do erro (D-74) aparece na tabela de tentativas.
+await p.evaluate(() => openDetail("102:5101"));
+await p.waitForSelector("#drawer[open] td:has-text('http_5xx')");
+await p.keyboard.press("Escape");
+await p.waitForSelector("#drawer", { state: "hidden" });
+await p.waitForFunction(() => !location.hash.includes("open="));  // o reload abaixo não reabre
+
 // Bloqueios (D-51, D-58): três tentativas com token errado de um IP de documentação (fica em
 // observação) e um IP banido à mão.
 for (let i = 0; i < 3; i++) {

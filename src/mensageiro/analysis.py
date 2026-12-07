@@ -1,0 +1,784 @@
+"""Link de análise diário (D-74).
+
+Dados de produção preparados para diagnóstico: um link público que troca todo dia (UTC), para
+copiar do painel e colar numa IA, ou para o ``scripts/backtest.py``. Sem payload, secret,
+chave, URL, label, nome de evento nem texto de erro: destinos, clientes e chaves viram apelidos
+estáveis (``destino-3f9a1c0e``), e o erro vira uma classe (``errorclass``).
+
+O token é um HMAC da data com uma chave derivada da primeira chave de criptografia: nada novo
+para configurar nem guardar. "Trocar o link de hoje" registra uma rotação na auditoria e o
+token muda na hora. Cada IP que abre o link entra na auditoria uma vez por dia, e o alerta
+``analysis_link_misuse`` acende acima de ``ANALYSIS_LINK_MAX_IPS`` IPs no dia.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import logging
+from collections import Counter, defaultdict
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
+
+from sqlalchemy import func, select
+
+from . import __version__
+from .errorclass import error_class
+from .policy import resolve
+from .schema import attempts, audit_log, ignored, revisions, webhooks
+from .stats import TtlCache, _percentile
+
+if TYPE_CHECKING:
+    from .alerts import Alerts
+    from .config import Settings
+    from .repository import Repository
+    from .spool import Spool
+    from .stats import Stats
+
+log = logging.getLogger("mensageiro.analysis")
+
+VIEW_ACTION = "analysis_link_view"
+ROTATE_ACTION = "analysis_link_rotate"
+ACTOR = "link-analise"
+DAY_MS = 86_400_000
+HOUR_MS = 3_600_000
+MAX_DAYS = 15
+PAGE_DEFAULT = 2000
+PAGE_MAX = 5000
+EVENT_KINDS = ("tentativas", "revisoes", "chaves")
+_ALIAS_SIZE = {"destino": 8, "cliente": 8, "chave": 12}
+
+
+def _pct(values: list[float], *ps: float, digits: int = 1) -> dict[str, float | None]:
+    values.sort()
+    out: dict[str, float | None] = {}
+    for p in ps:
+        v = _percentile(values, p)
+        out[f"p{round(p * 100)}"] = None if v is None else round(v, digits)
+    return out
+
+
+def _iso(ms: int | None) -> str | None:
+    if ms is None:
+        return None
+    return (
+        datetime.fromtimestamp(ms / 1000, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+    )
+
+
+def _day(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, UTC).date().isoformat()
+
+
+def _hour(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, UTC).strftime("%Y-%m-%dT%H:00Z")
+
+
+class Analysis:
+    def __init__(
+        self,
+        repo: Repository,
+        stats: Stats,
+        alerts: Alerts,
+        keys: list[str],
+        spool: Spool | None = None,
+    ) -> None:
+        self.repo = repo
+        self.db = repo.db
+        self.clock = repo.clock
+        self.settings: Settings = repo.settings
+        self.stats = stats
+        self.alerts = alerts
+        self.spool = spool
+        raw = base64.urlsafe_b64decode(keys[0].strip().encode())
+        self._key = hmac.new(raw, b"mensageiro:analysis-link:v1", hashlib.sha256).digest()
+        self._cache = TtlCache(self.settings.analysis_cache_seconds)
+        self._seen: set[tuple[str, str]] = set()  # (dia, ip) já auditados neste processo
+        # Destinos degradados (D-72): só o processo que roda o worker sabe; a API liga isto.
+        self.degraded_hosts: Callable[[], list[dict[str, Any]] | None] = lambda: None
+
+    @property
+    def enabled(self) -> bool:
+        return self.settings.analysis_link
+
+    # ------------------------------------------------------------ token do dia
+    def _day_bounds(self, now: int | None = None) -> tuple[str, int, int]:
+        now = self.clock.now_ms() if now is None else now
+        start = now - now % DAY_MS
+        return _day(now), start, start + DAY_MS
+
+    def rotations(self, now: int | None = None) -> int:
+        _, start, end = self._day_bounds(now)
+        with self.db.read() as conn:
+            n = conn.execute(
+                select(func.count())
+                .select_from(audit_log)
+                .where(
+                    audit_log.c.action == ROTATE_ACTION,
+                    audit_log.c.at >= start,
+                    audit_log.c.at < end,
+                )
+            ).scalar_one()
+        return int(n)
+
+    def token(self, now: int | None = None) -> str:
+        day, _, _ = self._day_bounds(now)
+        msg = f"link:{day}:{self.rotations(now)}".encode()
+        mac = hmac.new(self._key, msg, hashlib.sha256).digest()
+        return "anl_" + base64.urlsafe_b64encode(mac).decode().rstrip("=")[:32]
+
+    def valid(self, token: str) -> bool:
+        if not self.enabled or len(token) != 36 or not token.startswith("anl_"):
+            return False
+        return hmac.compare_digest(token, self.token())
+
+    def rotate(self, actor: str) -> None:
+        """Invalida o link de hoje; o novo vale até a meia-noite UTC."""
+        day, _, _ = self._day_bounds()
+        self.repo.audit(actor, ROTATE_ACTION, day, 0, None)
+        self._cache = TtlCache(self.settings.analysis_cache_seconds)
+
+    # ------------------------------------------------------------ registro de uso
+    def record_view(self, ip: str, user_agent: str | None, route: str) -> None:
+        """Todo acesso vai para o log; o primeiro de cada IP no dia, também para a auditoria."""
+        day, start, _ = self._day_bounds()
+        log.info("link de análise: %s %s (%s)", ip, route, (user_agent or "-")[:120])
+        if (day, ip) in self._seen:
+            return
+        if len(self._seen) > 1000 or any(d != day for d, _ in list(self._seen)[:1]):
+            self._seen.clear()
+        with self.db.read() as conn:
+            seen = conn.execute(
+                select(audit_log.c.id)
+                .where(
+                    audit_log.c.action == VIEW_ACTION,
+                    audit_log.c.target == ip,
+                    audit_log.c.at >= start,
+                )
+                .limit(1)
+            ).first()
+        if seen is None:
+            note = f"{route} · {(user_agent or '-')[:200]}"
+            self.repo.audit(ACTOR, VIEW_ACTION, ip, 1, note)
+            log.warning("link de análise aberto hoje por um IP novo: %s (%s)", ip, note)
+        self._seen.add((day, ip))
+
+    def accesses_today(self) -> list[dict[str, Any]]:
+        _, start, _ = self._day_bounds()
+        with self.db.read() as conn:
+            rows = conn.execute(
+                select(audit_log.c.at, audit_log.c.target, audit_log.c.note)
+                .where(audit_log.c.action == VIEW_ACTION, audit_log.c.at >= start)
+                .order_by(audit_log.c.at)
+            ).all()
+        return [{"ip": r.target, "first_at": r.at, "detail": r.note} for r in rows]
+
+    def link_info(self, base_url: str) -> dict[str, Any]:
+        _, _, end = self._day_bounds()
+        info: dict[str, Any] = {
+            "enabled": self.enabled,
+            "max_ips": self.settings.analysis_link_max_ips,
+        }
+        if not self.enabled:
+            info["how_to_enable"] = "MENSAGEIRO_ANALYSIS_LINK=true"
+            return info
+        path = f"/analysis/{self.token()}"
+        info.update(
+            path=path,
+            url=base_url.rstrip("/") + path,
+            expires_at=end,
+            rotations_today=self.rotations(),
+            accesses_today=self.accesses_today(),
+        )
+        return info
+
+    # ------------------------------------------------------------ apelidos
+    def alias(self, kind: str, value: str | None) -> str | None:
+        if value is None:
+            return None
+        mac = hmac.new(self._key, f"alias:{kind}:{value}".encode(), hashlib.sha256).hexdigest()
+        return f"{kind}-{mac[: _ALIAS_SIZE[kind]]}"
+
+    def _is_test(self, user_id: str | None) -> bool:
+        return user_id is not None and user_id == self.settings.test_user_id
+
+    # ------------------------------------------------------------ resumo
+    def summary(self, days: int) -> dict[str, Any]:
+        self._cache.seconds = self.settings.analysis_cache_seconds
+        data: dict[str, Any] = self._cache.get(("resumo", days), lambda: self._summary(days))
+        return data
+
+    def config(self) -> dict[str, Any]:
+        s = self.settings
+        return {
+            "retry_schedule": s.retry_schedule,
+            "retry_max_interval": s.retry_max_interval,
+            "retry_jitter": s.retry_jitter,
+            "max_attempts": s.max_attempts,
+            "ttl_seconds": s.ttl_seconds,
+            "timeout_seconds": s.timeout_seconds,
+            "success_status_codes": s.success_status_codes,
+            "concurrency": s.concurrency,
+            "per_host_concurrency": s.per_host_concurrency,
+            "host_degrade_after": s.host_degrade_after,
+            "host_backoff_seconds": s.host_backoff_seconds,
+            "host_backoff_max_seconds": s.host_backoff_max_seconds,
+            "degraded_hosts_share": s.degraded_hosts_share,
+            "version_tie": s.version_tie,
+            "spool_enabled": s.spool_enabled,
+            "max_requests": s.max_requests,
+            "max_rss_mib": s.max_rss_mib,
+            "retention_delivered_seconds": s.retention_delivered_seconds,
+            "retention_failed_seconds": s.retention_failed_seconds,
+            "attempt_retention_seconds": s.attempt_retention_seconds,
+        }
+
+    def _summary(self, days: int) -> dict[str, Any]:
+        now = self.clock.now_ms()
+        since = now - days * DAY_MS
+        with self.db.read() as conn:
+            att = conn.execute(
+                select(
+                    attempts.c.webhook_id,
+                    attempts.c.revision,
+                    attempts.c.attempt,
+                    attempts.c.url_host,
+                    attempts.c.started_at,
+                    attempts.c.duration_ms,
+                    attempts.c.status_code,
+                    attempts.c.success,
+                    attempts.c.outcome,
+                    attempts.c.error,
+                    webhooks.c.user_id,
+                )
+                .select_from(attempts.join(webhooks, webhooks.c.id == attempts.c.webhook_id))
+                .where(attempts.c.started_at >= since)
+                .order_by(attempts.c.started_at)
+            ).all()
+            revs = conn.execute(
+                select(
+                    revisions.c.webhook_id,
+                    revisions.c.revision,
+                    revisions.c.kind,
+                    revisions.c.created_at,
+                    revisions.c.outcome,
+                    webhooks.c.user_id,
+                )
+                .select_from(revisions.join(webhooks, webhooks.c.id == revisions.c.webhook_id))
+                .where(revisions.c.created_at >= since)
+            ).all()
+            finished = conn.execute(
+                select(
+                    webhooks.c.finished_at,
+                    webhooks.c.status,
+                    webhooks.c.finish_reason,
+                    webhooks.c.user_id,
+                    webhooks.c.url_host,
+                ).where(webhooks.c.finished_at >= since)
+            ).all()
+            sizes = [
+                int(n)
+                for (n,) in conn.execute(
+                    select(func.length(webhooks.c.payload)).where(
+                        webhooks.c.updated_at >= since, webhooks.c.payload.is_not(None)
+                    )
+                )
+                if n is not None
+            ]
+            ignored_by: dict[str, int] = dict(
+                conn.execute(
+                    select(ignored.c.reason, func.count())
+                    .where(ignored.c.last_seen_at >= since)
+                    .group_by(ignored.c.reason)
+                ).all()
+            )
+
+        created = {(r.webhook_id, r.revision): r.created_at for r in revs}
+        test_ids = {r.webhook_id for r in revs if self._is_test(r.user_id)}
+        test_ids |= {a.webhook_id for a in att if self._is_test(a.user_id)}
+
+        day_rows: dict[str, dict[str, Any]] = defaultdict(
+            lambda: {
+                "revisoes": 0,
+                "replays": 0,
+                "tentativas": 0,
+                "falhas": 0,
+                "substituidas_em_voo": 0,
+                "entregues": 0,
+                "expiradas": 0,
+                "canceladas": 0,
+                "_lags": [],
+                "_dur": [],
+                "classes": Counter(),
+            }
+        )
+        hours: dict[str, Counter[str]] = defaultdict(Counter)
+        per_minute: Counter[int] = Counter()
+        hosts: dict[str, dict[str, Any]] = defaultdict(
+            lambda: {
+                "tentativas": 0,
+                "falhas": 0,
+                "entregues": 0,
+                "primeira_ok": 0,
+                "primeiras": 0,
+                "classes": Counter(),
+                "http": Counter(),
+                "_dur": [],
+                "_lags": [],
+                "_tent_entrega": [],
+                "_run": None,
+                "_outages": [],
+            }
+        )
+        clients: dict[str, dict[str, Any]] = defaultdict(
+            lambda: {"revisoes": 0, "entregues": 0, "falhas": 0, "expiradas": 0, "_lags": []}
+        )
+        recent_hours = now - 48 * HOUR_MS
+
+        for r in revs:
+            if r.webhook_id in test_ids:
+                continue
+            d = day_rows[_day(r.created_at)]
+            d["revisoes"] += 1
+            d["replays"] += r.kind == "replay"
+            per_minute[r.created_at // 60_000] += 1
+            if r.created_at >= recent_hours:
+                hours[_hour(r.created_at)]["revisoes"] += 1
+            clients[self.alias("cliente", r.user_id) or "(sem user_id)"]["revisoes"] += 1
+
+        for a in att:
+            if a.webhook_id in test_ids:
+                continue
+            host = self.alias("destino", a.url_host) or "?"
+            client = self.alias("cliente", a.user_id) or "(sem user_id)"
+            d = day_rows[_day(a.started_at)]
+            h = hosts[host]
+            d["tentativas"] += 1
+            h["tentativas"] += 1
+            d["_dur"].append(a.duration_ms)
+            h["_dur"].append(a.duration_ms)
+            if a.attempt == 1:
+                h["primeiras"] += 1
+                h["primeira_ok"] += bool(a.success)
+            if a.status_code is not None:
+                h["http"][str(a.status_code)] += 1
+            if a.started_at >= recent_hours:
+                hours[_hour(a.started_at)]["tentativas"] += 1
+            if a.outcome == "superseded":
+                d["substituidas_em_voo"] += 1
+                continue
+            if a.success:
+                end = a.started_at + a.duration_ms
+                d["entregues"] += 1
+                h["entregues"] += 1
+                clients[client]["entregues"] += 1
+                h["_tent_entrega"].append(a.attempt)
+                rev_at = created.get((a.webhook_id, a.revision))
+                if rev_at is not None:
+                    lag = (end - rev_at) / 1000
+                    d["_lags"].append(lag)
+                    h["_lags"].append(lag)
+                    clients[client]["_lags"].append(lag)
+                if h["_run"] is not None:  # fim de um período fora
+                    first, count = h["_run"]
+                    h["_outages"].append({"falhas": count, "segundos": (end - first) / 1000})
+                    h["_run"] = None
+                continue
+            klass = error_class(a.status_code, a.error) or "outro"
+            d["falhas"] += 1
+            h["falhas"] += 1
+            clients[client]["falhas"] += 1
+            d["classes"][klass] += 1
+            h["classes"][klass] += 1
+            if a.started_at >= recent_hours:
+                hours[_hour(a.started_at)]["falhas"] += 1
+            first, count = h["_run"] or (a.started_at, 0)
+            h["_run"] = (first, count + 1)
+
+        for f in finished:
+            if self._is_test(f.user_id):
+                continue
+            d = day_rows[_day(f.finished_at)]
+            if f.status == "expired":
+                d["expiradas"] += 1
+                clients[self.alias("cliente", f.user_id) or "(sem user_id)"]["expiradas"] += 1
+            elif f.status == "cancelled":
+                d["canceladas"] += 1
+
+        def close_day(row: dict[str, Any]) -> dict[str, Any]:
+            lags, dur = row.pop("_lags"), row.pop("_dur")
+            row["atraso_ate_entrega_s"] = _pct(lags, 0.5, 0.95, 0.99)
+            row["duracao_envio_ms"] = _pct(dur, 0.5, 0.95, digits=0)
+            row["classes"] = dict(row["classes"].most_common())
+            return row
+
+        dests = []
+        for name, h in hosts.items():
+            run = h.pop("_run")
+            outages = h.pop("_outages")
+            if run is not None:
+                outages.append(
+                    {"falhas": run[1], "segundos": (now - run[0]) / 1000, "aberto": True}
+                )
+            dur, lags, tries = h.pop("_dur"), h.pop("_lags"), h.pop("_tent_entrega")
+            dests.append(
+                {
+                    "destino": name,
+                    **{k: h[k] for k in ("tentativas", "entregues", "falhas")},
+                    "taxa_falha": round(h["falhas"] / h["tentativas"], 4)
+                    if h["tentativas"]
+                    else None,
+                    "acerto_na_primeira": round(h["primeira_ok"] / h["primeiras"], 4)
+                    if h["primeiras"]
+                    else None,
+                    "tentativas_por_entrega": _pct([float(t) for t in tries], 0.5, 0.95, digits=0)
+                    | {"max": max(tries, default=None)},
+                    "atraso_ate_entrega_s": _pct(lags, 0.5, 0.95),
+                    "duracao_envio_ms": _pct(dur, 0.5, 0.95, digits=0),
+                    "classes": dict(h["classes"].most_common()),
+                    "http": dict(h["http"].most_common(8)),
+                    "periodos_fora": {
+                        "quantos": len(outages),
+                        "maior_s": round(max((o["segundos"] for o in outages), default=0), 1),
+                        "aberto_agora": any(o.get("aberto") for o in outages),
+                    },
+                }
+            )
+        dests.sort(key=lambda x: (-x["falhas"], -x["tentativas"]))
+        cli = [
+            {
+                "cliente": name,
+                **{k: c[k] for k in ("revisoes", "entregues", "falhas", "expiradas")},
+                "atraso_ate_entrega_s": _pct(c["_lags"], 0.5, 0.95),
+            }
+            for name, c in clients.items()
+        ]
+        cli.sort(key=lambda x: (-x["falhas"], -x["revisoes"]))
+        minute_counts = [float(n) for n in per_minute.values()]
+        rev_per_key = Counter((r.webhook_id) for r in revs if r.webhook_id not in test_ids)
+
+        current = self.alerts.summary_snapshot()
+        pending = current["pending"]
+        degraded = self.degraded_hosts()
+        return {
+            "versao": __version__,
+            "backend": self.db.dialect,
+            "gerado_em": _iso(now),
+            "janela": {"dias": days, "desde": _iso(since), "ate": _iso(now)},
+            "configuracao": self.config(),
+            "agora": {
+                "pendentes": {
+                    k: pending[k]
+                    for k in (
+                        "total",
+                        "due",
+                        "in_flight",
+                        "retrying",
+                        "expiring_soon",
+                        "oldest_age_seconds",
+                        "oldest_due_lag_seconds",
+                        "max_attempts",
+                    )
+                },
+                "alertas": [self._alert(a) for a in self.alerts.snapshot()],
+                "workers": [
+                    {
+                        "modo": w["mode"],
+                        "versao": w.get("version"),
+                        "vivo": w["alive"],
+                        "em_transito": w["in_flight"],
+                        "heartbeat_s": w.get("heartbeat_age_seconds"),
+                    }
+                    for w in current["workers"]
+                ],
+                "destinos_degradados": None
+                if degraded is None
+                else [
+                    {
+                        "destino": self.alias("destino", d["host"]),
+                        "falhas_seguidas": d["failures"],
+                        "desde": _iso(d["since"]),
+                        "proximo_teste": _iso(d["next_test_at"]),
+                    }
+                    for d in degraded
+                ],
+                "spool": None
+                if self.spool is None
+                else {
+                    k: v
+                    for k, v in self.spool.stats().items()
+                    if k in ("pending", "oldest_age_seconds", "rejected_last_24h", "size_bytes")
+                },
+                "banco_bytes": self.stats.db_size_bytes(),
+            },
+            "por_dia": [close_day(day_rows[k]) | {"dia": k} for k in sorted(day_rows)],
+            "por_hora_ultimas_48h": [
+                {"hora": k, **{n: hours[k][n] for n in ("revisoes", "tentativas", "falhas")}}
+                for k in sorted(hours)
+            ],
+            "carga": {
+                "revisoes_por_minuto": _pct(minute_counts, 0.5, 0.95, digits=0)
+                | {"max": int(max(minute_counts, default=0))},
+                "revisoes_por_chave": _pct(
+                    [float(n) for n in rev_per_key.values()], 0.5, 0.95, digits=0
+                )
+                | {"max": max(rev_per_key.values(), default=0)},
+                "revisoes_substituidas": sum(
+                    1 for r in revs if r.outcome == "superseded" and r.webhook_id not in test_ids
+                ),
+                "payload_caracteres": _pct([float(n) for n in sizes], 0.5, 0.95, digits=0)
+                | {"max": max(sizes, default=None)},
+            },
+            "destinos": dests,
+            "clientes": cli,
+            "ignorados_por_motivo": {k: int(v) for k, v in ignored_by.items()},
+        }
+
+    def _alert(self, a: Any) -> dict[str, Any]:
+        """Alertas por destino ou cliente levam o host ou o user_id no id e no título."""
+        kind, _, subject = a.id.partition(":")
+        out: dict[str, Any] = {"id": kind, "severidade": a.severity, "desde": _iso(a.since)}
+        if not subject:
+            out["titulo"] = a.title
+        elif kind.startswith("client"):
+            out["cliente"] = self.alias("cliente", subject)
+        elif kind.startswith("destination"):
+            out["destino"] = self.alias("destino", subject)
+        # outro alerta com alvo: fica só o tipo (o alvo poderia identificar alguém)
+        return out
+
+    # ------------------------------------------------------------ eventos
+    def events(self, kind: str, days: int, cursor: int, limit: int) -> dict[str, Any]:
+        """Uma página de eventos anonimizados, do mais antigo para o mais novo (por id)."""
+        now = self.clock.now_ms()
+        since = now - days * DAY_MS
+        rows: Sequence[Any]
+        with self.db.read() as conn:
+            if kind == "tentativas":
+                rows = conn.execute(
+                    select(
+                        attempts.c.id,
+                        attempts.c.revision,
+                        attempts.c.attempt,
+                        attempts.c.url_host,
+                        attempts.c.started_at,
+                        attempts.c.duration_ms,
+                        attempts.c.status_code,
+                        attempts.c.success,
+                        attempts.c.outcome,
+                        attempts.c.error,
+                        webhooks.c.key,
+                        webhooks.c.user_id,
+                    )
+                    .select_from(attempts.join(webhooks, webhooks.c.id == attempts.c.webhook_id))
+                    .where(attempts.c.started_at >= since, attempts.c.id > cursor)
+                    .order_by(attempts.c.id)
+                    .limit(limit)
+                ).all()
+                items = [
+                    {
+                        "id": r.id,
+                        "chave": self.alias("chave", r.key),
+                        "rev": r.revision,
+                        "n": r.attempt,
+                        "destino": self.alias("destino", r.url_host),
+                        "cliente": self.alias("cliente", r.user_id),
+                        "inicio": r.started_at,
+                        "ms": r.duration_ms,
+                        "http": r.status_code,
+                        "ok": bool(r.success),
+                        "resultado": r.outcome,
+                        "classe": None if r.success else error_class(r.status_code, r.error),
+                        "teste": self._is_test(r.user_id),
+                    }
+                    for r in rows
+                ]
+            elif kind == "revisoes":
+                rows = conn.execute(
+                    select(
+                        revisions.c.id,
+                        revisions.c.revision,
+                        revisions.c.kind,
+                        revisions.c.created_at,
+                        revisions.c.outcome,
+                        revisions.c.terminal,
+                        webhooks.c.key,
+                        webhooks.c.user_id,
+                        webhooks.c.url_host,
+                    )
+                    .select_from(revisions.join(webhooks, webhooks.c.id == revisions.c.webhook_id))
+                    .where(revisions.c.created_at >= since, revisions.c.id > cursor)
+                    .order_by(revisions.c.id)
+                    .limit(limit)
+                ).all()
+                items = [
+                    {
+                        "id": r.id,
+                        "chave": self.alias("chave", r.key),
+                        "rev": r.revision,
+                        "tipo": r.kind,
+                        "criada": r.created_at,
+                        "resultado": r.outcome,
+                        "terminal": bool(r.terminal),
+                        "destino": self.alias("destino", r.url_host),
+                        "cliente": self.alias("cliente", r.user_id),
+                        "teste": self._is_test(r.user_id),
+                    }
+                    for r in rows
+                ]
+            else:
+                rows = conn.execute(
+                    select(
+                        webhooks.c.id,
+                        webhooks.c.key,
+                        webhooks.c.user_id,
+                        webhooks.c.url_host,
+                        webhooks.c.status,
+                        webhooks.c.revision,
+                        webhooks.c.attempts,
+                        webhooks.c.created_at,
+                        webhooks.c.revision_created_at,
+                        webhooks.c.finished_at,
+                        webhooks.c.finish_reason,
+                        webhooks.c.expires_at,
+                        webhooks.c.terminal,
+                        webhooks.c.policy,
+                        func.length(webhooks.c.payload).label("size"),
+                    )
+                    .where(webhooks.c.updated_at >= since, webhooks.c.id > cursor)
+                    .order_by(webhooks.c.id)
+                    .limit(limit)
+                ).all()
+                items = [
+                    {
+                        "id": r.id,
+                        "chave": self.alias("chave", r.key),
+                        "destino": self.alias("destino", r.url_host),
+                        "cliente": self.alias("cliente", r.user_id),
+                        "status": r.status,
+                        "motivo_fim": r.finish_reason,
+                        "rev": r.revision,
+                        "tentativas": r.attempts,
+                        "criada": r.created_at,
+                        "revisao_criada": r.revision_created_at,
+                        "fim": r.finished_at,
+                        "expira": r.expires_at,
+                        "terminal": bool(r.terminal),
+                        "politica": resolve(r.policy, self.settings).as_dict()
+                        if r.policy
+                        else None,
+                        "payload_caracteres": r.size,
+                        "teste": self._is_test(r.user_id),
+                    }
+                    for r in rows
+                ]
+        return {
+            "tipo": kind,
+            "desde": _iso(since),
+            "itens": items,
+            "proximo_cursor": items[-1]["id"] if len(items) == limit else None,
+        }
+
+    # ------------------------------------------------------------ documento para a IA
+    def document(self, base: str, days: int) -> str:
+        s = self.summary(days)
+        _, _, end = self._day_bounds()
+        now = s["agora"]
+        total = {
+            k: sum(d[k] for d in s["por_dia"])
+            for k in ("revisoes", "tentativas", "falhas", "entregues", "expiradas")
+        }
+        lines = [
+            "# mensageiro: dados de produção para diagnóstico",
+            "",
+            f"Versão {s['versao']} ({s['backend']}), gerado em {s['gerado_em']}, janela de "
+            f"{days} dia(s) desde {s['janela']['desde']}. Este link vale até {_iso(end)} e "
+            "cada acesso fica registrado.",
+            "",
+            "O mensageiro recebe webhooks por `PUT /v1/webhooks/{chave}` e os entrega com "
+            "retentativa, assinatura e prazo. Uma chave tem revisões (cada conteúdo novo); cada "
+            "revisão tem tentativas de envio até dar certo, expirar ou ser substituída.",
+            "",
+            "## Privacidade",
+            "",
+            "Sem payload, secret, chave real, URL, label, nome de evento ou texto de erro. "
+            "Destinos, clientes e chaves aparecem como apelidos estáveis (`destino-…`, "
+            "`cliente-…`, `chave-…`); o operador sabe quem é quem. O `user_id` de teste fica fora "
+            "dos agregados e marcado com `teste: true` nos eventos.",
+            "",
+            "## Dados",
+            "",
+            f"- Resumo completo (JSON): {base}/resumo.json?dias={days}",
+            f"- Tentativas de envio: {base}/eventos.json?tipo=tentativas&dias={days}",
+            f"- Revisões: {base}/eventos.json?tipo=revisoes&dias={days}",
+            f"- Estado de cada chave: {base}/eventos.json?tipo=chaves&dias={days}",
+            "",
+            f"`dias` vai de 1 a {MAX_DAYS}. Os eventos vêm em páginas de até {PAGE_MAX} "
+            "(`limite`); quando `proximo` não é nulo, abra esse endereço para a página seguinte. "
+            "Instantes em milissegundos desde 1970 (UTC).",
+            "",
+            "Campos das tentativas: `chave`, `rev`, `n` (número da tentativa), `destino`, "
+            "`cliente`, `inicio`, `ms` (duração), `http`, `ok`, `resultado` (`delivered`, "
+            "`failed`, `superseded`: substituída por revisão nova durante o envio) e `classe` "
+            "(`http_4xx`, `http_5xx`, `http_429`, `http_410`, `http_3xx`, `timeout`, `conexao`, "
+            "`dns`, `tls`, `bloqueado`, `outro`).",
+            "",
+            "## Agora",
+            "",
+            f"- Pendentes: {now['pendentes']['total']} (em retentativa "
+            f"{now['pendentes']['retrying']}, vencidas {now['pendentes']['due']}, expiram em "
+            f"breve {now['pendentes']['expiring_soon']}).",
+            "- Alertas: "
+            + (
+                ", ".join(
+                    " ".join(x for x in (a["id"], a.get("destino") or a.get("cliente")) if x)
+                    + f" ({a['severidade']})"
+                    for a in now["alertas"]
+                )
+                or "nenhum"
+            )
+            + ".",
+            "- Destinos degradados: "
+            + (
+                "não informado (worker em outro processo)"
+                if now["destinos_degradados"] is None
+                else (", ".join(d["destino"] for d in now["destinos_degradados"]) or "nenhum")
+            )
+            + ".",
+            "",
+            "## Na janela",
+            "",
+            f"- {total['revisoes']} revisões, {total['tentativas']} tentativas, "
+            f"{total['falhas']} falhas, {total['entregues']} entregas, {total['expiradas']} "
+            "expiradas.",
+        ]
+        worst = [d for d in s["destinos"] if d["falhas"]][:5]
+        if worst:
+            lines.append(
+                "- Destinos com mais falhas: "
+                + "; ".join(
+                    f"{d['destino']} {d['falhas']}/{d['tentativas']} "
+                    f"({', '.join(list(d['classes'])[:2])})"
+                    for d in worst
+                )
+                + "."
+            )
+        lines += [
+            "",
+            "## Perguntas sugeridas",
+            "",
+            "1. O serviço está saudável? Há alertas, pendências antigas ou destinos degradados?",
+            "2. Quais destinos e clientes concentram falhas, e de que classe? É problema do "
+            "destino (4xx, 5xx, DNS, TLS) ou do serviço (timeout, atraso geral)?",
+            "3. O atraso até a entrega (p95, p99) piorou de um dia para o outro? Coincide com "
+            "mudança de versão ou de volume?",
+            "4. A política de retentativa (`configuracao`) faz sentido para o que se vê? Quantas "
+            "tentativas as entregas precisam, e quantas falhas se repetem sem chance de dar certo "
+            "(ex.: 4xx persistente)? O `scripts/backtest.py` do repositório simula políticas "
+            "alternativas com estes eventos.",
+            "5. O volume (`carga`, `por_hora_ultimas_48h`) cabe com folga? Qual o pico por minuto?",
+            "",
+        ]
+        return "\n".join(lines)

@@ -318,6 +318,12 @@ def main(argv: list[str] | None = None) -> None:
     adq.add_argument("--json", action="store_true", help="saída em JSON")
     adq.add_argument("--strict", action="store_true", help="avisos de configuração também falham")
     sub.add_parser("bans", help="lista os IPs banidos por token inválido")
+    anl = sub.add_parser(
+        "analysis-link", help="mostra o link de análise de hoje (D-74; precisa estar ligado)"
+    )
+    anl.add_argument(
+        "--rotate", action="store_true", help="troca o link de hoje (auditado como cli)"
+    )
     unb = sub.add_parser("unban", help="remove o banimento de um IP (auditado como cli)")
     unb.add_argument("ip")
     demo = sub.add_parser(
@@ -389,6 +395,23 @@ def main(argv: list[str] | None = None) -> None:
                 raise SystemExit(f"falha ao criar cenário: {outcome}")
         services.repo.audit("cli", "test_run", user_id, len(requests), run)
         print(json.dumps(summary(user_id, run, requests), indent=2, ensure_ascii=False))
+    elif args.command == "analysis-link":
+        from .services import build_services
+
+        services = build_services(settings)
+        analysis = services.analysis
+        if analysis is None or not analysis.enabled:
+            sys.exit("link de análise desligado: defina MENSAGEIRO_ANALYSIS_LINK=true")
+        if args.rotate:
+            analysis.rotate("cli")
+        info = analysis.link_info(settings.public_url or "")
+        print(info["url"] if settings.public_url else info["path"])
+        if not settings.public_url:
+            print("(defina MENSAGEIRO_PUBLIC_URL para ver o endereço completo)", file=sys.stderr)
+        from datetime import UTC, datetime
+
+        until = datetime.fromtimestamp(info["expires_at"] / 1000, UTC)
+        print(f"vale até {until:%Y-%m-%d %H:%M} UTC", file=sys.stderr)
     elif args.command in ("bans", "unban"):
         from .services import build_services
 

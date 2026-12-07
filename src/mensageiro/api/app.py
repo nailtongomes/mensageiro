@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 import anyio.to_thread
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import (
     BaseModel,
@@ -33,6 +33,7 @@ from sqlalchemy.exc import DataError, SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import __version__
+from ..analysis import EVENT_KINDS, MAX_DAYS, PAGE_DEFAULT, PAGE_MAX
 from ..bans import OPEN_PATHS
 from ..crypto import is_valid_secret
 from ..csvout import to_csv
@@ -1511,7 +1512,13 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         )
         if format == "csv":
             rows = [item for group in data["users"] for item in group["items"]]
-            return csv_response(rows, "falhas.csv", sep)
+            columns: list[str] = []
+            for row in rows:
+                columns.extend(k for k in row if k not in columns and k != "error_class")
+            # coluna nova (1.7.0) vai no fim: não desloca as outras
+            if any("error_class" in row for row in rows):
+                columns.append("error_class")
+            return csv_response(rows, "falhas.csv", sep, columns=columns)
         return data
 
     @app.get("/v1/audit", dependencies=auth, tags=["relatórios"])
@@ -1569,6 +1576,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         summary = dict(cached)  # o spool é do processo e barato: sempre atual
         if services.spool is not None:
             summary["spool"] = services.spool.stats()
+        # D-72: só o processo que roda o worker (serve) sabe; com api e worker separados, None.
+        worker = state["worker"]
+        summary["degraded_hosts"] = None if worker is None else worker.hosts.snapshot()
         return summary
 
     @app.get("/v1/stats/groups", dependencies=auth, tags=["observabilidade"])
@@ -1578,7 +1588,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             str,
             Query(
                 description="host | event | status | situation | user_id | status_code | "
-                "finish_reason | label:<nome>"
+                "finish_reason | error_class | label:<nome>"
             ),
         ] = "host",
         sort: str = "pending",
@@ -1764,6 +1774,95 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             raise HTTPException(404, "link inválido ou revogado")
         response.headers.update(share_headers)
         return shares.cached_view(user_id)
+
+    # ------------------------------------------------------------ link de análise (D-74)
+    analysis = services.analysis
+    analysis_limiter = RateLimiter(settings.share_rate_limit_per_minute)
+    if analysis is not None:
+        # Destinos degradados (D-72): só este processo sabe, quando roda o worker (serve).
+        analysis.degraded_hosts = lambda: (
+            state["worker"].hosts.snapshot() if state["worker"] is not None else None
+        )
+
+    def analysis_guard(token: str, request: Request) -> None:
+        """Limite por IP, token do dia e registro do acesso (sem o token no registro)."""
+        ip = bans.ip_of(request.scope)
+        allowed, retry_after = analysis_limiter.allow(ip)
+        if not allowed:
+            raise HTTPException(
+                429,
+                "muitas requisições; tente de novo em instantes",
+                headers={**share_headers, "retry-after": str(retry_after)},
+            )
+        if analysis is None or not analysis.valid(token):
+            raise HTTPException(404, "link inválido, vencido ou desligado", headers=share_headers)
+        route = request.url.path.replace(token, "…")
+        analysis.record_view(ip, request.headers.get("user-agent"), route)
+
+    analysis_guarded = [Depends(analysis_guard)]
+
+    def analysis_base(request: Request, token: str) -> str:
+        root = settings.public_url or str(request.base_url).rstrip("/")
+        return f"{root}/analysis/{token}"
+
+    Days = Annotated[int, Query(ge=1, le=MAX_DAYS)]
+
+    @app.get("/analysis/{token}", include_in_schema=False, dependencies=analysis_guarded)
+    def analysis_document(token: str, request: Request, dias: Days = 7) -> PlainTextResponse:
+        assert analysis is not None
+        text = analysis.document(analysis_base(request, token), dias)
+        return PlainTextResponse(text, headers=share_headers)
+
+    @app.get(
+        "/analysis/{token}/resumo.json", include_in_schema=False, dependencies=analysis_guarded
+    )
+    def analysis_summary(token: str, response: Response, dias: Days = 7) -> dict[str, Any]:
+        assert analysis is not None
+        response.headers.update(share_headers)
+        return analysis.summary(dias)
+
+    @app.get(
+        "/analysis/{token}/eventos.json", include_in_schema=False, dependencies=analysis_guarded
+    )
+    def analysis_events(
+        token: str,
+        request: Request,
+        response: Response,
+        tipo: Literal["tentativas", "revisoes", "chaves"] = "tentativas",
+        dias: Days = 7,
+        cursor: Annotated[int, Query(ge=0)] = 0,
+        limite: Annotated[int, Query(ge=1, le=PAGE_MAX)] = PAGE_DEFAULT,
+    ) -> dict[str, Any]:
+        assert analysis is not None and tipo in EVENT_KINDS
+        response.headers.update(share_headers)
+        page = analysis.events(tipo, dias, cursor, limite)
+        nxt = page.pop("proximo_cursor")
+        page["proximo"] = (
+            f"{analysis_base(request, token)}/eventos.json?tipo={tipo}&dias={dias}"
+            f"&cursor={nxt}&limite={limite}"
+            if nxt is not None
+            else None
+        )
+        return page
+
+    @app.get("/v1/analysis-link", dependencies=admin, tags=["link de análise"])
+    def get_analysis_link(request: Request, response: Response) -> dict[str, Any]:
+        """Link de análise de hoje (D-74), com quem já o abriu. Desligado: diz como ligar."""
+        response.headers["cache-control"] = "no-store"
+        if analysis is None:
+            raise HTTPException(404, "link de análise indisponível")
+        root = settings.public_url or str(request.base_url).rstrip("/")
+        return analysis.link_info(root)
+
+    @app.post("/v1/analysis-link/rotate", dependencies=admin, tags=["link de análise"])
+    def rotate_analysis_link(request: Request, response: Response, who: Actor) -> dict[str, Any]:
+        """Troca o link de hoje: o atual para na hora; o novo vale até a meia-noite UTC."""
+        response.headers["cache-control"] = "no-store"
+        if analysis is None or not analysis.enabled:
+            raise HTTPException(409, "link de análise desligado (MENSAGEIRO_ANALYSIS_LINK)")
+        analysis.rotate(who)
+        root = settings.public_url or str(request.base_url).rstrip("/")
+        return analysis.link_info(root)
 
     # ------------------------------------------------------------ testes em produção (D-45)
     class TestRunBody(BaseModel):

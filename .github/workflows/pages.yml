@@ -32,6 +32,7 @@ jobs:
     timeout-minutes: 20
     outputs:
       prints-url: ${{ steps.prints.outputs.artifact-url }}
+      prints-list: ${{ steps.list.outputs.files }}
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
@@ -49,6 +50,11 @@ jobs:
         env:
           NODE_PATH: ${{ runner.temp }}/pw/node_modules
         run: uv run --no-dev python scripts/screenshots.py site/prints
+      - id: list
+        name: Lista dos prints (para o comentário)
+        run: |
+          cd site/prints
+          { printf 'files='; ls *.png | sed 's/.*/`&`/' | paste -sd, - | sed 's/,/, /g'; } >> "$GITHUB_OUTPUT"
       - id: prints
         uses: actions/upload-artifact@v6
         with:
@@ -93,9 +99,7 @@ jobs:
             **[baixar prints-do-painel (zip)](${{ needs.build.outputs.prints-url }})**
             · [execução](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})
 
-            `painel.png`, `filtro-usuario.png`, `detalhe.png`, `ignorados.png`, `auditoria.png`,
-            `painel-escuro.png`, `somente-leitura.png`, `compartilhado.png`, `compartilhado-iframe.png`,
-            `compartilhar.png`, `links-compartilhados.png`, `bloqueios.png`.
+            ${{ needs.build.outputs.prints-list }}.
             Artefato guardado por 14 dias.
 
   deploy:

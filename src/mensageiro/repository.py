@@ -40,6 +40,7 @@ from .clock import Clock
 from .config import Settings
 from .crypto import SecretBox, generate_secret, new_message_id, new_token
 from .db import Database
+from .errorclass import error_class
 from .hashing import content_hash, encode_payload, normalize_url, url_host
 from .headers import delivery_headers
 from .policy import DeliveryOverrides, Policy, backoff_seconds, resolve
@@ -1441,6 +1442,7 @@ class Repository:
                 "outcome": a["outcome"],
                 "error": a["error"],
                 "response_excerpt": a["response_excerpt"],
+                "error_class": None if a["success"] else error_class(a["status_code"], a["error"]),
             }
             for a in attempt_rows
         ]

@@ -27,6 +27,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
+from typing import Any
 
 log = logging.getLogger(__name__)
 
@@ -187,6 +188,20 @@ class HostHealth:
                 delay / 1000,
             )
         return state.until
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        """Destinos degradados agora, para o painel e o link de análise. Chamado de outra
+        thread (rota da API): copia o dicionário de uma vez e tolera uma mudança no meio."""
+        try:
+            items = list(self._failing.items())
+        except RuntimeError:
+            return []
+        out = [
+            {"host": h, "failures": s.failures, "since": s.since, "next_test_at": s.until or None}
+            for h, s in items
+            if s.failures >= self.degrade_after and self.enabled
+        ]
+        return sorted(out, key=lambda x: x["since"])
 
     def reset(self, host: str | None = None) -> None:
         """Esquece as falhas de ``host`` (ou de todos): o próximo envio sai sem esperar o recuo,

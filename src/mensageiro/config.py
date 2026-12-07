@@ -192,6 +192,12 @@ class Settings(BaseSettings):
     # cada IP pode fazer até N requisições por minuto em /share/*.
     share_view_cache_seconds: float = Field(default=300.0, ge=0)
     share_rate_limit_per_minute: int = Field(default=120, ge=0)
+    # Link de análise (D-74): dados de produção anonimizados num link público que troca todo dia
+    # (UTC). Desligado por padrão. Alerta quando o link do dia é aberto por mais IPs que o
+    # limite; o resumo fica em cache por ANALYSIS_CACHE_SECONDS.
+    analysis_link: bool = False
+    analysis_link_max_ips: int = Field(default=3, ge=1)
+    analysis_cache_seconds: float = Field(default=600.0, ge=0)
 
     # --- Versão da origem (D-46) -----------------------------------------
     # Mesma source_version com conteúdo diferente: "reject" (409, D-05) ou "replace" (vence o

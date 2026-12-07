@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from sqlalchemy.exc import InterfaceError, OperationalError
 
 from .alerts import Alerts
+from .analysis import Analysis
 from .bans import Bans
 from .clock import Clock
 from .config import Settings
@@ -36,6 +37,7 @@ class Services:
     metrics: Metrics
     bans: Bans
     spool: Spool | None = None
+    analysis: Analysis | None = None
 
 
 def _transient(exc: BaseException) -> bool:
@@ -89,7 +91,8 @@ def build_services(
     db = Database(settings)
     if settings.auto_migrate if run_migrations is None else run_migrations:
         wait_and_migrate(db, settings)
-    box = SecretBox(load_encryption_keys(settings))
+    keys = load_encryption_keys(settings)
+    box = SecretBox(keys)
     repo = Repository(db, settings, box, clock or Clock())
     stats = Stats(repo)
     spool = (
@@ -113,4 +116,7 @@ def build_services(
     metrics.attach_host(settings, alerts.backup)
     for warning in config_warnings(settings):
         log.warning("configuração a revisar [%s]: %s", warning.code, warning.message)
-    return Services(settings, db, repo, stats, alerts, Maintenance(repo), metrics, bans, spool)
+    analysis = Analysis(repo, stats, alerts, keys, spool)
+    return Services(
+        settings, db, repo, stats, alerts, Maintenance(repo), metrics, bans, spool, analysis
+    )
