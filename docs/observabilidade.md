@@ -61,8 +61,8 @@ Além do abaixo, traz `ignored` (`awaiting_review`, `in_window`, `spool_last_24h
 
 ### `GET /v1/stats/groups`
 
-Parâmetros: `by` (`situation`, `user_id`, `host`, `status_code`, `finish_reason`, `event`,
-`status` ou `label:<nome>`), `sort` (`pending`, `failing`, `expired`, `total`, `delivered`,
+Parâmetros: `by` (`situation`, `user_id`, `host`, `status_code`, `error_class`,
+`finish_reason`, `event`, `status` ou `label:<nome>`), `sort` (`pending`, `failing`, `expired`, `total`, `delivered`,
 `oldest_pending_age`), `only_problems`, `limit`, e os mesmos filtros da listagem (`status`,
 `situation`, `user_id`, `url_prefix`, `label`, `event`, `host`...).
 
@@ -74,6 +74,7 @@ Perguntas comuns:
 | Quantos webhooks o usuário 42 tem para receber? | `/v1/webhooks?user_id=42&status=pending&include_total=true&limit=1` |
 | Quais usuários têm mais pendências? | `/v1/stats/groups?by=user_id&status=pending&sort=pending` |
 | Que códigos HTTP os destinos estão devolvendo? | `/v1/stats/groups?by=status_code&situation=retrying` |
+| As falhas são do destino ou da rede (DNS, TLS, timeout)? | `/v1/stats/groups?by=error_class&situation=retrying` |
 | Que tipo de evento não está sendo entregue? | `/v1/stats/groups?by=event&only_problems=true&sort=failing` |
 | Quais clientes (destinos) estão com anomalia? | `/v1/stats/groups?by=host&only_problems=true&sort=failing` |
 | Quem acumulou expirações? | `/v1/stats/groups?by=user_id&sort=expired` |
@@ -81,8 +82,19 @@ Perguntas comuns:
 
 Cada grupo traz `total`, `pending`, `delivered`, `expired`, `cancelled`, `failing` (pendentes
 com falha), `stuck` (pendentes há mais de `ALERT_STUCK_PENDING_SECONDS`), `max_attempts`,
-`oldest_pending_age_seconds`, `sample_error` e `problem`. Com `by=host`, vem também `recent`:
+`oldest_pending_age_seconds`, `sample_error`, `avg_delivery_lag_seconds` (média entre a revisão e
+a entrega, das entregues; `null` sem entregas) e `problem`. Com `by=host`, vem também `recent`:
 tentativas, falhas e último sucesso na janela de alerta.
+
+`error_class` é a classe do último erro ([D-74](decisoes.md)): `http_429`, `http_410`, `http_3xx`,
+`http_4xx`, `http_5xx`, `http_outro` (com resposta HTTP), `timeout`, `bloqueado` (D-57), `dns`,
+`tls`, `conexao` ou `outro`; sem erro, `null`. A mesma classe aparece em cada tentativa do
+detalhe (`attempt_log[].error_class`) e no relatório de falhas (coluna `error_class`, a última
+do CSV).
+
+`/v1/stats/summary` traz também `degraded_hosts`: os destinos em recuo agora (D-72), com
+`failures`, `since` e `next_test_at`. Só o worker do mesmo processo sabe (modo `serve`); com o
+worker separado, vem `null`.
 
 Contagens por label refletem chaves dentro da retenção: depois de `RETENTION_DELIVERED_SECONDS`
 (entregues) ou `RETENTION_FAILED_SECONDS` (demais) as labels de chaves finalizadas são removidas.

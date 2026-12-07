@@ -59,6 +59,7 @@ def main() -> None:
         "MENSAGEIRO_CONFIG_WARNINGS_IGNORE": "weak_token,public_url,encryption_key_in_volume,"
         "private_destinations",
         "MENSAGEIRO_BLOCK_PRIVATE_DESTINATIONS": "false",  # receptor local (D-57)
+        "MENSAGEIRO_ANALYSIS_LINK": "true",  # link de análise (D-74), conferido pelo .mjs
     }
     procs = [
         subprocess.Popen(

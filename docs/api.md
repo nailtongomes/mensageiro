@@ -490,7 +490,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.6.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.7.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -502,6 +502,37 @@ Versão, `demo`, banco, `version_tie`, `ordered_delivery`, `success_status_codes
 `timeout_seconds`, limites, `spool_enabled`, `test_destinations`, `test_user_id`,
 `block_private_destinations`, `allowed_hosts_restricted` ([D-57](decisoes.md)), `ingest_enabled`
 e a configuração do banimento. Não traz segredos. Aceita qualquer token.
+
+## Link de análise: `GET /v1/analysis-link`
+
+Link público, diário e anonimizado com dados de produção para diagnóstico por uma IA ou pelo
+`scripts/backtest.py` ([D-74](decisoes.md)). Desligado por padrão: `MENSAGEIRO_ANALYSIS_LINK=true`.
+
+| Rota | Quem | O que faz |
+|---|---|---|
+| `GET /v1/analysis-link` | token de administração | `url` e `path` de hoje, `expires_at` (meia-noite UTC), `rotations_today`, `accesses_today` (IP, primeiro acesso, rota) e `max_ips`. Desligado: `{"enabled": false, "how_to_enable": ...}` |
+| `POST /v1/analysis-link/rotate` | token de administração | Troca o link de hoje: o anterior para na hora (auditado). `409` se desligado |
+| `GET /analysis/{token}?dias=7` | sem token | Texto em Markdown que explica os dados, com os endereços abaixo, os destaques e perguntas sugeridas |
+| `GET /analysis/{token}/resumo.json?dias=7` | sem token | Agregados: configuração, situação agora, por dia, por hora (48 h), carga, destinos, clientes |
+| `GET /analysis/{token}/eventos.json?tipo=tentativas&dias=7` | sem token | Eventos em páginas (`limite` até 5000, `cursor`); `proximo` traz o endereço da página seguinte. `tipo`: `tentativas`, `revisoes` ou `chaves` |
+
+`dias` vai de 1 a 15. O token é `anl_` + 32 caracteres, um HMAC do dia (UTC) e do número de
+trocas, com uma chave derivada da primeira chave de criptografia: muda à meia-noite UTC, ao
+trocar e ao trocar a chave de criptografia. Token errado ou vencido: `404`. As rotas públicas têm o
+limite por IP de `SHARE_RATE_LIMIT_PER_MINUTE` e os cabeçalhos do painel compartilhado
+(`no-store`, `no-referrer`, `noindex`); o token não aparece no log de acesso.
+
+Fica de fora: payload, secret, chave, URL, labels, nome de evento, `user_id`, texto de erro e
+corpo de resposta. Destinos, clientes e chaves viram apelidos estáveis (`destino-…`, `cliente-…`,
+`chave-…`, HMAC com a mesma chave); o erro vira a classe (`error_class`). O `user_id` de teste
+fica fora dos agregados e marcado nos eventos.
+
+Cada acesso vai para o log; o primeiro de cada IP no dia vai também para a auditoria
+(`analysis_link_view`). Mais de `ANALYSIS_LINK_MAX_IPS` IPs no dia levanta o alerta
+`analysis_link_misuse`. O resumo fica em cache por `ANALYSIS_CACHE_SECONDS` (600 s).
+
+Na linha de comando: `mensageiro analysis-link` mostra o link de hoje (com `PUBLIC_URL`, o
+endereço completo) e `mensageiro analysis-link --rotate` troca.
 
 ## Ingestão de filas legadas: `POST /v1/ingest/{token}`
 

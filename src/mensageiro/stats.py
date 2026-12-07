@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import case, func, or_, select, text, true
 
+from .errorclass import error_class, error_class_expr
 from .repository import (
     CANCELLED,
     DELIVERED,
@@ -392,7 +393,8 @@ class Stats:
         only_problems: bool = False,
     ) -> dict[str, Any]:
         """Agrupa por ``host``, ``event``, ``status``, ``situation``, ``user_id``,
-        ``status_code`` (último HTTP), ``finish_reason`` ou ``label:<nome>``."""
+        ``status_code`` (último HTTP), ``finish_reason``, ``error_class`` (classe do último
+        erro, D-74) ou ``label:<nome>``."""
         now = self.clock.now_ms()
         conds = self.repo.filter_conditions(f)
         source: Any = webhooks
@@ -410,6 +412,8 @@ class Stats:
             dim = webhooks.c.last_status_code
         elif by == "finish_reason":
             dim = webhooks.c.finish_reason
+        elif by == "error_class":
+            dim = error_class_expr(webhooks.c.last_status_code, webhooks.c.last_error)
         elif by.startswith("label:") and len(by) > 6:
             name = by[6:]
             source = webhooks.join(
@@ -419,7 +423,7 @@ class Stats:
         else:
             raise ValueError(
                 "by deve ser host, event, status, situation, user_id, status_code, "
-                "finish_reason ou label:<nome>"
+                "finish_reason, error_class ou label:<nome>"
             )
         if sort not in GROUP_SORTS:
             raise ValueError(f"sort deve ser um de {', '.join(GROUP_SORTS)}")
@@ -431,6 +435,7 @@ class Stats:
                 webhooks.c.status,
                 webhooks.c.attempts,
                 webhooks.c.revision_created_at,
+                webhooks.c.finished_at,
                 webhooks.c.last_error,
                 dim.label("g"),
             )
@@ -452,6 +457,9 @@ class Stats:
             "max_attempts": func.max(case((pending, t.attempts), else_=0)),
             "oldest_pending": func.min(case((pending, t.revision_created_at), else_=None)),
             "last_error": func.max(case((pending, t.last_error), else_=None)),
+            "avg_lag": func.avg(
+                case((t.status == DELIVERED, t.finished_at - t.revision_created_at), else_=None)
+            ),
         }
         sort_expr = {
             "pending": cols["pending"],
@@ -507,6 +515,9 @@ class Stats:
                 if r["oldest_pending"]
                 else None,
                 "sample_error": r["last_error"],
+                "avg_delivery_lag_seconds": round(float(r["avg_lag"]) / 1000, 3)
+                if r["avg_lag"] is not None
+                else None,
             }
             item["problem"] = bool(item["failing"] or item["expired"] or item["stuck"])
             if by == "host":
@@ -593,6 +604,9 @@ class Stats:
                         if r["status"] == EXPIRED
                         else f"{r['finish_reason']} pelo painel/API",
                         "at": r["finished_at"],
+                        "error_class": error_class(r["last_status_code"], r["last_error"])
+                        if r["status"] == EXPIRED
+                        else None,
                     }
                     if include_payload:
                         item["payload"] = json.loads(r["payload"]) if r["payload"] else None

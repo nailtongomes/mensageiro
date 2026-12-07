@@ -181,7 +181,10 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `TEST_CANARY_INTERVAL` | `0` (desligado) | Canário: um `test://ok` a cada N segundos; use ≥ `MAINTENANCE_INTERVAL` |
 | `TEST_CANARY_MAX_SECONDS` | `120` | Alerta `canary` se o canário não for entregue nesse tempo |
 | `SHARE_VIEW_CACHE_SECONDS` | `300` | Cache da visão do link compartilhado por `user_id` |
-| `SHARE_RATE_LIMIT_PER_MINUTE` | `120` | Requisições por IP e minuto em `/share/*` (`0` desliga) |
+| `SHARE_RATE_LIMIT_PER_MINUTE` | `120` | Requisições por IP e minuto em `/share/*` e `/analysis/*` (`0` desliga) |
+| `ANALYSIS_LINK` | `false` | Link de análise diário e anonimizado para diagnóstico ([D-74](decisoes.md)) |
+| `ANALYSIS_LINK_MAX_IPS` | `3` | IPs distintos por dia no link de análise antes do alerta `analysis_link_misuse` |
+| `ANALYSIS_CACHE_SECONDS` | `600` | Cache do resumo do link de análise |
 | `VERSION_TIE` | `reject` | Mesma `source_version` com conteúdo diferente: `reject` (`409`) ou `replace` (vence o último, [D-46](decisoes.md)) |
 | `ALERT_CLIENT_FAILING_MIN` / `_SECONDS` | `5` / `1800` | Alerta por cliente: N entregas falhando há mais de X segundos |
 | `USER_AGENT` | `mensageiro` | Sem `/`, recebe `/<versão>`; com `/`, vai exato (ex.: `Worker-Pet-N3/v1.0`) |
@@ -379,7 +382,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.6.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.7.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -514,6 +517,46 @@ máximo 10 notificações em até 15 s; o resto sai na seguinte. Com o banco for
 - `json`: corpo estruturado com o alerta completo.
 
 A lista de alertas e os limiares estão em [observabilidade.md](observabilidade.md).
+
+## Diagnóstico com IA e backtest
+
+Com `MENSAGEIRO_ANALYSIS_LINK=true` ([D-74](decisoes.md)):
+
+1. Painel → aba **Links compartilhados** → **Link de análise de hoje…** → **Copiar** (ou
+   `mensageiro analysis-link` no servidor).
+2. Cole o link numa IA que acesse a internet e pergunte. A página explica os dados, traz os
+   endereços do resumo e dos eventos e sugere perguntas (saúde, destinos com falha, atraso,
+   política de retentativa, volume).
+3. Para comparar políticas ou versões, no seu computador:
+   `python scripts/backtest.py <link> --dias 15 --salvar backtest-AAAA-MM-DD`. O relatório tem o
+   retrato da janela, o contrafactual (o que outra política de retentativa teria feito, com as
+   observações reais mais próximas no tempo) e a validação (a política atual precisa reproduzir o
+   desfecho real; abaixo de 95% o script avisa e sai com código 2). Rode de novo sobre a pasta
+   salva quando quiser, sem rede.
+
+O link muda à meia-noite UTC. Se vazou, **Trocar o link de hoje** no mesmo lugar: o anterior para
+na hora. Quem abriu aparece na gaveta e na auditoria (`analysis_link_view`); mais IPs que
+`ANALYSIS_LINK_MAX_IPS` no dia levantam o alerta `analysis_link_misuse`. Para desligar de vez,
+`MENSAGEIRO_ANALYSIS_LINK=false` e reinicie.
+
+Rodar antes e depois de um deploy dá uma linha de base para pegar regressão: compare o retrato
+(falhas por classe, atraso p95, acerto na primeira tentativa) dos dois períodos.
+
+## Runbook de produção (serve com SQLite)
+
+| Sintoma | Onde olhar | O que fazer |
+|---|---|---|
+| Selo "crítico" com `worker_down` | Card Workers; `docker compose logs mensageiro` | Reinicie o serviço. Se o heartbeat parar de novo, procure `MemoryError`, disco cheio ou banco travado no log |
+| `delivery_lag` ou vencidos aguardando crescendo | Indicadores; card Workers (em trânsito) | Destino lento ocupa vagas: veja **Destinos degradados** e o grupo `por destino`. Sem destino culpado, CPU ou disco do servidor |
+| `destination_failing:<host>` | Grupo `por classe do último erro` com filtro do host | `http_5xx`/`timeout`: o destino está fora, espere ou fale com o cliente. `dns`/`tls`: domínio ou certificado do cliente. `http_4xx`: URL ou payload; avise o cliente pelo relatório de falhas |
+| `expired_recently` | Relatório de falhas (CSV, coluna `error_class`) | Avalie e use **Tentar agora** ou `/retry` se ainda fizer sentido |
+| `disk_low` | `GET /v1/stats/summary` (`db_size_bytes`), `/data/backup` | Confira a retenção e as cópias antigas; o checkpoint do WAL roda na manutenção |
+| `ip_banned` ou `auth_failures` | Aba **Bloqueios** | Token velho em alguma integração ou varredura. Remova o banimento só se for seu |
+| `analysis_link_misuse` | Gaveta do link de análise (acessos de hoje) | IP desconhecido: **Trocar o link de hoje** |
+| Banco travado (PUT respondendo `202`, spool crescendo) | `GET /v1/spool`; log `database is locked` | O spool segura a ingestão; quando o banco voltar ele drena. Persistindo, reinicie e confira o disco |
+
+Antes de mexer em produção, tire uma cópia:
+`docker compose exec mensageiro mensageiro backup /data/backup/manual.db`.
 
 ## Checklist do dia a dia (5 minutos)
 

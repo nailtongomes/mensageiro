@@ -15,7 +15,7 @@ from . import __version__
 from .backup import AutoBackup
 from .hashing import canary_key, mask_urls
 from .repository import EXPIRED, PENDING, UNDECRYPTABLE, Filters
-from .schema import alert_state, attempts, webhooks
+from .schema import alert_state, attempts, audit_log, webhooks
 from .stats import Stats, TtlCache
 from .upkeep import config_warnings, disk_status
 
@@ -300,6 +300,7 @@ class Alerts:
 
         alerts += self.spool_alerts()
         alerts += self.host_alerts(now)
+        alerts += self.analysis_alerts(now)
         self._attach_since(alerts)
         alerts.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.id))
         return alerts
@@ -588,6 +589,39 @@ class Alerts:
                 "O banimento automático só vem no limite.",
                 value=top,
                 threshold=1,
+            )
+        ]
+
+    def analysis_alerts(self, now: int) -> list[Alert]:
+        """Link de análise (D-74) aberto hoje por mais IPs que o esperado."""
+        from .analysis import DAY_MS, VIEW_ACTION
+
+        s = self.settings
+        if not s.analysis_link:
+            return []
+        with self.db.read() as conn:
+            ips = [
+                ip
+                for (ip,) in conn.execute(
+                    select(audit_log.c.target).where(
+                        audit_log.c.action == VIEW_ACTION, audit_log.c.at >= now - now % DAY_MS
+                    )
+                )
+            ]
+        if len(ips) <= s.analysis_link_max_ips:
+            return []
+        shown = ", ".join(str(ip) for ip in ips[:5]) + (" ..." if len(ips) > 5 else "")
+        return [
+            Alert(
+                "analysis_link_misuse",
+                "warning",
+                "Link de análise aberto por muitos IPs",
+                f"O link de análise de hoje foi aberto por {len(ips)} IPs ({shown}), acima de "
+                f"{s.analysis_link_max_ips} (ANALYSIS_LINK_MAX_IPS). Se não foi você, troque o "
+                "link de hoje no painel (aba Links compartilhados) ou desligue "
+                "MENSAGEIRO_ANALYSIS_LINK.",
+                value=len(ips),
+                threshold=s.analysis_link_max_ips,
             )
         ]
 

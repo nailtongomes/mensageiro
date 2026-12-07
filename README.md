@@ -33,6 +33,9 @@ estava pendente quando chegou `entregue`, só `entregue` é entregue.
   cifrados e mascarados em toda leitura; o destino recebe o valor real.
 - **Painel compartilhado por cliente:** um link único por `user_id`, substituível e revogável,
   só leitura e sem payload, para o cliente acompanhar as entregas ou incorporar num iframe.
+- **Diagnóstico com IA:** um link de análise por dia, público e anonimizado (opt-in), para
+  colar numa IA ou rodar o `scripts/backtest.py` com os dados de produção; troca na hora e cada
+  acesso fica auditado.
 - **Testes em produção:** destinos `test://` resolvidos sem rede e `POST /v1/test-run` (ou
   `mensageiro test-run`) para ver entregas, retentativas, expirações e ignorados no painel;
   canário opcional, retenção curta e fora dos alertas.
@@ -54,7 +57,7 @@ Demo com dados fictícios, sem rede e sem configurar nada (painel em
 `http://localhost:8080/dashboard`, token `demo`):
 
 ```bash
-docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.6.0 demo
+docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.7.0 demo
 ```
 
 Com o [`compose.yaml`](compose.yaml) de exemplo (mensageiro + receptor de demonstração):
@@ -71,7 +74,7 @@ TOKEN=$(openssl rand -hex 32)
 docker run -d --name mensageiro -p 127.0.0.1:8080:8080 \
   -e MENSAGEIRO_API_TOKENS="$TOKEN" \
   -v mensageiro-data:/data \
-  ghcr.io/nailtongomes/mensageiro:1.6.0 serve
+  ghcr.io/nailtongomes/mensageiro:1.7.0 serve
 ```
 
 A porta fica só em `127.0.0.1`. Em produção, ponha o proxy reverso na frente (os compose de

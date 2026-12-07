@@ -885,3 +885,44 @@ de propósito; a API continua servindo qualquer cliente (D-21).
   confere chips de filtro, URL do detalhe, confirmação com nota chegando à auditoria, tema,
   modo somente leitura e que a página não estoura a largura no celular. Qualquer erro no console
   do navegador falha o job de prints do PR.
+
+## Link de análise e classe do erro (versão 1.7.0)
+
+**D-74. Um link público por dia, anonimizado, leva os dados de produção para diagnóstico.** Para
+uma IA ou o `scripts/backtest.py` avaliarem o serviço sem acesso ao servidor nem ao token. Opt-in:
+`MENSAGEIRO_ANALYSIS_LINK=true`.
+
+- **Token sem tabela:** `anl_` + HMAC do dia UTC e do número de trocas do dia, com uma chave
+  derivada da primeira chave de criptografia. Vence à meia-noite UTC. "Trocar o link de hoje"
+  grava uma linha na auditoria (`analysis_link_rotate`), e a contagem dessas linhas entra no
+  HMAC: o link anterior para na hora, em todos os processos, sem migration.
+- **O que sai:** agregados (por dia, por hora, carga, destinos, clientes, configuração da
+  política) e eventos por tentativa, revisão e chave, paginados por id. **O que não sai:**
+  payload, secret, chave, URL, labels, nome de evento, `user_id`, texto de erro e corpo de
+  resposta. Destinos, clientes e chaves viram apelidos estáveis (HMAC); o erro vira a classe.
+  Alertas que levam host ou `user_id` no id saem só com o tipo e o apelido. O `user_id` de teste
+  fica fora dos agregados.
+- **Controle de uso:** limite por IP de `SHARE_RATE_LIMIT_PER_MINUTE`, cabeçalhos do painel
+  compartilhado (D-44), token mascarado no log de acesso. Cada acesso vai para o log; o primeiro de
+  cada IP no dia, para a auditoria (`analysis_link_view`, persiste entre reciclagens, D-71). Mais de
+  `ANALYSIS_LINK_MAX_IPS` (3) IPs no dia levantam o alerta `analysis_link_misuse`.
+- **O documento se explica:** `GET /analysis/{token}` devolve Markdown com o que é o serviço, o
+  que foi omitido, os endereços dos dados, o dicionário de campos, os destaques e perguntas
+  sugeridas. Basta colar o link numa IA.
+- **Barato:** o resumo fica em cache (`ANALYSIS_CACHE_SECONDS`, 600 s) e as consultas usam os
+  índices existentes; os eventos respeitam a retenção das tentativas (15 dias).
+- **Backtest:** o contrafactual usa a observação real mais próxima no tempo (da mesma revisão,
+  depois do mesmo destino, só falhas do servidor) dentro de um raio; sem observação, a entrega fica
+  inconclusiva. O cenário com a política atual precisa reproduzir o desfecho real (≥ 95%) para os
+  outros cenários valerem.
+
+**Classe do erro.** O texto livre de `last_error` vira uma categoria estável: `http_429`,
+`http_410`, `http_3xx`, `http_4xx`, `http_5xx`, `http_outro`, `timeout`, `bloqueado`, `dns`, `tls`,
+`conexao`, `outro`. A mesma regra existe em Python e em SQL (`errorclass.py`, testada nos dois
+bancos) e aparece no detalhe (`attempt_log[].error_class`), no relatório de falhas (coluna nova,
+a última do CSV para não deslocar as outras), nos grupos (`by=error_class`) e no link de análise.
+Só leitura: a classe não muda a política de retentativa (D-59 continua valendo).
+
+Também desta versão: `avg_delivery_lag_seconds` por grupo, `degraded_hosts` no resumo (só no modo
+`serve`, onde o worker está no mesmo processo), versão no cabeçalho do painel e o trecho da
+resposta do destino visível no detalhe.
