@@ -4,53 +4,53 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
 <title>Entregas de webhooks</title>
 <style>
+  /* Mesma paleta do painel interno (D-73); ?tema=escuro|claro fixa o tema. */
   :root {
-    --bg: #f6f7f9; --panel: #fff; --text: #1d2330; --muted: #667085; --line: #e4e7ec;
-    --ok: #12805c; --warn: #b54708; --crit: #c01048; --accent: #2e5aac; --chip: #eef2f7;
+    color-scheme: light dark;
+    --bg: light-dark(#f4f5f8, #0d1016); --panel: light-dark(#fff, #151a22); --text: light-dark(#1b2130, #e6e9ef);
+    --muted: light-dark(#5f6b7d, #98a2b3); --line: light-dark(#e2e5eb, #283040); --chip: light-dark(#eef1f5, #212836);
+    --ok: light-dark(#0f7b55, #3ccb8f); --warn: light-dark(#a84a06, #f5a524); --crit: light-dark(#c01048, #f0507a);
+    --accent: light-dark(#2f5bd3, #7aa2f7);
   }
-  @media (prefers-color-scheme: dark) {
-    :root:not(.light) {
-      --bg: #0f1218; --panel: #171b23; --text: #e6e9ef; --muted: #98a2b3; --line: #2a303b;
-      --ok: #3ccb8f; --warn: #f5a524; --crit: #f0507a; --accent: #7aa2f7; --chip: #222835;
-    }
-  }
-  :root.dark {
-    --bg: #0f1218; --panel: #171b23; --text: #e6e9ef; --muted: #98a2b3; --line: #2a303b;
-    --ok: #3ccb8f; --warn: #f5a524; --crit: #f0507a; --accent: #7aa2f7; --chip: #222835;
-  }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
          background: var(--bg); color: var(--text); }
-  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+  header { display: flex; align-items: center; gap: 10px; padding: 10px 16px;
            border-bottom: 1px solid var(--line); background: var(--panel); flex-wrap: wrap; }
-  header h1 { font-size: 15px; margin: 0; font-weight: 650; }
+  header h1 { font-size: 15px; margin: 0; font-weight: 700; letter-spacing: -.01em; }
   header .grow { flex: 1; }
   main { padding: 12px 16px 24px; max-width: 1200px; margin: 0 auto; display: grid; gap: 12px; }
-  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
-  section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
-               margin: 0 0 8px; font-weight: 600; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px;
-          font-weight: 600; font-size: 12px; background: var(--chip); }
-  .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-  .ok { color: var(--ok); } .warning { color: var(--warn); } .critical { color: var(--crit); }
-  .muted { color: var(--muted); }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+  section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted);
+               margin: 0 0 10px; font-weight: 650; }
+  .pill, .sit { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; white-space: nowrap;
+                background: color-mix(in srgb, currentColor 12%, transparent); }
+  .pill { padding: 2px 10px; font-weight: 650; font-size: 12px; }
+  .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .sit { padding: 1px 8px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .ok { color: var(--ok); } .warning { color: var(--warn); } .critical { color: var(--crit); } .muted { color: var(--muted); }
+  .sit.pending { color: var(--accent); }
   .kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
   .kpi { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
   .kpi .label { color: var(--muted); font-size: 12px; }
-  .kpi .value { font-size: 20px; font-weight: 650; font-variant-numeric: tabular-nums; }
-  .kpi.warn .value { color: var(--warn); } .kpi.crit .value { color: var(--crit); }
+  .kpi .value { font-size: 20px; font-weight: 680; font-variant-numeric: tabular-nums; }
+  .kpi.warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); } .kpi.warn .value { color: var(--warn); }
+  .kpi.crit { border-color: color-mix(in srgb, var(--crit) 45%, var(--line)); } .kpi.crit .value { color: var(--crit); }
   .scroll { overflow-x: auto; }
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  tr:last-child td { border-bottom: 0; }
   th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
   td.num, th.num { text-align: right; }
   .err { color: var(--crit); max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .sit { white-space: nowrap; }
-  .empty { color: var(--muted); padding: 6px 0; }
-  .key { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .empty { color: var(--muted); padding: 14px 8px; text-align: center; }
+  .key { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
   #fail { max-width: 520px; margin: 60px auto; }
 </style>
 </head>
@@ -88,13 +88,13 @@ const SIT = { pending: "aguardando", retrying: "em retentativa", delivered: "ent
   "expired:ttl": "expirado (prazo)", "expired:max_attempts": "expirado (tentativas)", "expired:gone": "expirado (410 do destino)",
   "expired:undecryptable": "expirado (falha interna do serviço)",
   cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
-const SIT_CLASS = { retrying: "warning", delivered: "ok", "expired:ttl": "critical",
+const SIT_CLASS = { pending: "pending", retrying: "warning", delivered: "ok", "expired:ttl": "critical",
   "expired:max_attempts": "critical", "expired:gone": "critical", "expired:undecryptable": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
 const $ = (id) => document.getElementById(id);
 // Opções na query da página: ?tema=escuro|claro&atualizar=60 (segundos, mínimo 10; padrão 60, os dados ficam em cache por até 5 min).
 const opts = new URLSearchParams(location.search);
-if (opts.get("tema") === "escuro") document.documentElement.classList.add("dark");
-if (opts.get("tema") === "claro") document.documentElement.classList.add("light");
+const tema = { escuro: "dark", claro: "light" }[opts.get("tema")];
+if (tema) document.documentElement.dataset.theme = tema;
 const every = Math.max(10, parseInt(opts.get("atualizar") || "60", 10) || 60) * 1000;
 const dataUrl = location.pathname.replace(/\/+$/, "") + "/data";
 
@@ -130,7 +130,7 @@ function kpi(label, value, cls, title) {
 }
 function table(el, items, empty) {
   el.replaceChildren();
-  if (!items.length) { el.append(h("tr", {}, h("td", { class: "empty" }, empty))); return; }
+  if (!items.length) { el.append(h("tr", {}, h("td", { class: "empty", colspan: 7 }, empty))); return; }
   el.append(h("tr", {}, h("th", {}, "Pedido"), h("th", {}, "Situação"), h("th", {}, "Evento"),
     h("th", { class: "num" }, "Tentativas"), h("th", {}, "Último retorno"), h("th", {}, "Destino"),
     h("th", {}, "Atualizado")));
@@ -139,7 +139,7 @@ function table(el, items, empty) {
     const next = x.next_attempt_at ? " · próxima " + when(x.next_attempt_at) : "";
     el.append(h("tr", {},
       h("td", { class: "key" }, x.key),
-      h("td", { class: "sit " + (SIT_CLASS[x.situation] || "") }, SIT[x.situation] || x.situation),
+      h("td", {}, h("span", { class: "sit " + (SIT_CLASS[x.situation] || "") }, SIT[x.situation] || x.situation)),
       h("td", {}, x.event || "—"),
       h("td", { class: "num" }, x.attempts),
       h("td", { class: x.last_error ? "err" : "", title: x.last_error || "" }, ret + next),

@@ -864,3 +864,24 @@ Também desta versão:
   - Recusar `user:senha@` na URL: é como se manda Basic Auth para um webhook do n8n.
   - `CONCURRENCY` maior por padrão: as entregas que esperam gravação ficam em memória até
     `2 × CONCURRENCY`, com o payload; o padrão segue 32.
+
+## Painel moderno sem build (versão 1.6.0)
+
+**D-73. O painel usa só recursos nativos de navegadores de 2025 em diante.** Complementa D-26 (um
+HTML, sem build nem dependências, CSP `default-src 'self'`): `<dialog>` para confirmações e para a
+gaveta de detalhe, popover para o aviso de resultado, `light-dark()` e `color-mix()` para os temas,
+`AbortController` para que uma consulta nova cancele a anterior. Navegadores antigos ficam de fora
+de propósito; a API continua servindo qualquer cliente (D-21).
+
+- Nenhuma mudança de backend para o painel: mesmas rotas, mesma CSP, mesma carga (saúde, alertas e
+  grupos a cada 10 s, uma consulta por vez, nada com a aba escondida). O relógio de "atualizado
+  há" só muda texto.
+- Ação destrutiva pede confirmação numa caixa de diálogo com a contagem (`dry_run`) e a nota da
+  auditoria; `confirm()`, `prompt()` e `alert()` saem do painel.
+- O detalhe aberto entra no fragmento (`open=<chave>`), como os filtros (D-31). Continua fora do
+  servidor e dos logs.
+- O tema escolhido fica no `localStorage` (`mensageiro.tema`), como o token (D-26).
+- `scripts/screenshots.py` virou também o teste de ponta a ponta do painel: além dos prints,
+  confere chips de filtro, URL do detalhe, confirmação com nota chegando à auditoria, tema,
+  modo somente leitura e que a página não estoura a largura no celular. Qualquer erro no console
+  do navegador falha o job de prints do PR.

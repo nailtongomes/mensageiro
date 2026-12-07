@@ -25,7 +25,7 @@ versão exata (`:1.2.3`) no compose. Atualizar é trocar a tag de propósito, de
 `CHANGELOG.md`. Evite `latest`: um `docker compose pull` não deve trocar a versão sem você saber.
 
 Para fixar também o conteúdo (imune a uma tag republicada), use o digest que aparece na release:
-`ghcr.io/nailtongomes/mensageiro:1.5.0@sha256:...`.
+`ghcr.io/nailtongomes/mensageiro:1.6.0@sha256:...`.
 
 ## Como lançar
 
