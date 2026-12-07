@@ -3,107 +3,189 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>mensageiro · painel</title>
 <style>
+  /* D-26/D-73: um HTML só, sem build nem dependências; só recursos nativos de navegadores de 2025+. */
   :root {
-    --bg: #f6f7f9; --panel: #fff; --text: #1d2330; --muted: #667085; --line: #e4e7ec;
-    --ok: #12805c; --warn: #b54708; --crit: #c01048; --accent: #2e5aac; --chip: #eef2f7;
+    color-scheme: light dark;
+    --bg: light-dark(#f4f5f8, #0d1016); --panel: light-dark(#fff, #151a22); --text: light-dark(#1b2130, #e6e9ef);
+    --muted: light-dark(#5f6b7d, #98a2b3); --line: light-dark(#e2e5eb, #283040); --chip: light-dark(#eef1f5, #212836);
+    --ok: light-dark(#0f7b55, #3ccb8f); --warn: light-dark(#a84a06, #f5a524); --crit: light-dark(#c01048, #f0507a);
+    --accent: light-dark(#2f5bd3, #7aa2f7); --on-accent: light-dark(#fff, #0d1016);
+    --radius: 10px; --hdr: 53px;
+    --shadow: 0 1px 2px light-dark(rgb(16 24 40 / .05), rgb(0 0 0 / .3));
   }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0f1218; --panel: #171b23; --text: #e6e9ef; --muted: #98a2b3; --line: #2a303b;
-      --ok: #3ccb8f; --warn: #f5a524; --crit: #f0507a; --accent: #7aa2f7; --chip: #222835;
-    }
-  }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
-  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
-         background: var(--bg); color: var(--text); }
-  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px;
-           border-bottom: 1px solid var(--line); background: var(--panel); position: sticky; top: 0; z-index: 2; }
-  header h1 { font-size: 16px; margin: 0; font-weight: 650; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
+  a { color: var(--accent); }
+  h3 { font-size: 13px; margin: 18px 0 8px; }
+
+  /* cabeçalho */
+  header { display: flex; align-items: center; gap: 10px; padding: 10px 20px; min-height: var(--hdr);
+           border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--panel) 88%, transparent);
+           backdrop-filter: blur(8px); position: sticky; top: 0; z-index: 3; flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: -.01em; }
   header .grow { flex: 1; }
-  main { padding: 16px 20px 40px; max-width: 1400px; margin: 0 auto; display: grid; gap: 16px; }
-  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
-  section h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted);
-               margin: 0 0 10px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px;
-          font-weight: 600; font-size: 12px; background: var(--chip); }
-  .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-  .ok { color: var(--ok); } .warning { color: var(--warn); } .critical { color: var(--crit); }
-  .muted { color: var(--muted); }
-  .kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
-  .kpi { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
-  .kpi .label { color: var(--muted); font-size: 12px; }
-  .kpi .value { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
-  .kpi.warn .value { color: var(--warn); } .kpi.crit .value { color: var(--crit); }
-  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
-  th { color: var(--muted); font-weight: 600; font-size: 12px; }
-  tr.click { cursor: pointer; } tr.click:hover { background: var(--chip); }
-  td.num, th.num { text-align: right; }
-  .err { color: var(--crit); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  input, select, button { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line);
-                          border-radius: 6px; padding: 5px 8px; }
-  button { cursor: pointer; } button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  main { padding: 16px 20px 48px; max-width: 1440px; margin: 0 auto; display: grid; gap: 16px; }
+  section.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); min-width: 0; }
+  .card > h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted);
+               margin: 0 0 12px; font-weight: 650; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .card > h2 .grow { flex: 1; }
+  .grid2 { display: grid; grid-template-columns: 3fr 2fr; gap: 16px; }
+  @media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
+
+  /* cores de estado */
+  .ok { color: var(--ok); } .warning { color: var(--warn); } .critical { color: var(--crit); } .muted { color: var(--muted); }
+  .pill, .sit, .chip { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; white-space: nowrap;
+                       background: color-mix(in srgb, currentColor 12%, transparent); }
+  .pill { padding: 2px 10px; font-weight: 650; font-size: 12px; }
+  .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .sit { padding: 1px 8px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .sit.ok, .sit.warning, .sit.critical { font-weight: 650; }
+  .sit.ok { color: var(--ok); } .sit.warning { color: var(--warn); } .sit.critical { color: var(--crit); }
+  .sit.pending { color: var(--accent); }
+  .chip { padding: 0 7px; font-size: 11px; color: var(--muted); margin-left: 6px; border-radius: 4px; }
+  .chip.critical { color: var(--crit); }
+
+  /* controles */
+  input, select, button, summary { font: inherit; color: inherit; }
+  input, select { background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 5px 9px; min-height: 32px; }
+  input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible, .click:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 1px; }
+  button, .more > summary { background: var(--panel); border: 1px solid var(--line); border-radius: 7px; padding: 5px 11px;
+           min-height: 32px; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  button:hover:not(:disabled), .more > summary:hover { border-color: color-mix(in srgb, var(--accent) 50%, var(--line)); }
+  button:disabled { opacity: .55; cursor: default; }
+  button[aria-busy="true"] { cursor: progress; }
+  button.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
   button.danger { color: var(--crit); }
-  .filters { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; align-items: center; }
-  .filters input { width: 150px; }
-  .alert { border-left: 4px solid; padding: 8px 12px; margin-bottom: 8px; border-radius: 4px; background: var(--chip); }
-  .alert.critical { border-color: var(--crit); } .alert.warning { border-color: var(--warn); }
-  .alert b { color: var(--text); } .alert div { color: var(--text); }
-  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-  @media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
-  #drawer { position: fixed; top: 0; right: 0; bottom: 0; width: min(720px, 100%); background: var(--panel);
-            border-left: 1px solid var(--line); box-shadow: -8px 0 24px rgba(0,0,0,.15); padding: 16px 20px;
-            overflow: auto; transform: translateX(100%); transition: transform .15s; z-index: 5; }
-  #drawer.open { transform: none; }
-  #toast { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: min(640px, 92%);
-           background: #b42318; color: #fff; padding: 10px 14px; border-radius: 6px; z-index: 10;
-           box-shadow: 0 4px 16px rgba(0,0,0,.25); font-size: 14px; }
-  tr.click:focus-visible, td.click:focus-visible { outline: 2px solid var(--accent, #2563eb); outline-offset: -2px; }
-  pre { background: var(--chip); padding: 10px; border-radius: 6px; overflow: auto; max-height: 280px; font-size: 12px; }
-  dl { display: grid; grid-template-columns: 170px 1fr; gap: 4px 12px; margin: 0; }
-  dt { color: var(--muted); } dd { margin: 0; word-break: break-all; }
-  #login { max-width: 420px; margin: 80px auto; }
-  .row { display: flex; gap: 8px; align-items: center; }
-  .chip { background: var(--chip); border-radius: 4px; padding: 1px 6px; font-size: 12px; margin-right: 4px; }
-  .empty { color: var(--muted); padding: 8px 0; }
-  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: -4px 0 12px; }
+  button.danger-solid { background: var(--crit); color: #fff; border-color: var(--crit); font-weight: 600; }
+  button.ghost { border-color: transparent; background: none; }
+  button.ghost:hover:not(:disabled) { background: var(--chip); }
+  button.small { min-height: 26px; padding: 2px 8px; font-size: 12px; }
+  label.check { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); cursor: pointer; }
+  kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; color: var(--muted); }
+
+  /* saúde */
+  .kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(105px, 1fr)); gap: 8px; }
+  .kpi { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; background: var(--panel); }
+  .kpi .label { color: var(--muted); font-size: 12px; }
+  .kpi .value { font-size: 21px; font-weight: 680; font-variant-numeric: tabular-nums; letter-spacing: -.01em; }
+  .kpi.warn { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); } .kpi.warn .value { color: var(--warn); }
+  .kpi.crit { border-color: color-mix(in srgb, var(--crit) 45%, var(--line)); } .kpi.crit .value { color: var(--crit); }
+  .kpi.click { cursor: pointer; } .kpi.click:hover { border-color: var(--accent); }
+  .alerts { display: grid; gap: 8px; margin-bottom: 12px; }
+  .alert { border: 1px solid var(--line); border-left: 4px solid; padding: 8px 12px; border-radius: 8px;
+           display: flex; gap: 6px 12px; flex-wrap: wrap; align-items: center; }
+  .alert.critical { border-left-color: var(--crit); background: color-mix(in srgb, var(--crit) 6%, var(--panel)); }
+  .alert.warning { border-left-color: var(--warn); background: color-mix(in srgb, var(--warn) 6%, var(--panel)); }
+  .alert .msg { flex-basis: 100%; color: var(--text); }
+
+  /* tabelas */
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; background: var(--panel); }
+  .sticky th { position: sticky; top: var(--hdr); z-index: 1; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tr.click { cursor: pointer; } tr.click:hover, td.click:hover { background: var(--chip); }
+  td.click { cursor: pointer; }
+  td.num, th.num { text-align: right; }
+  .err { color: var(--crit); max-width: 360px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  td.empty { color: var(--muted); padding: 18px 8px; text-align: center; }
+  td.actions-cell { white-space: nowrap; text-align: right; }
+  @media (max-width: 1000px) { .scroll { overflow-x: auto; } .sticky th { position: static; } }
+
+  /* abas, filtros e barra de ações */
+  .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: -4px 0 14px; overflow-x: auto; }
   .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 8px 12px; color: var(--muted); font-weight: 600; }
   .tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
-  .badge { background: var(--chip); border-radius: 999px; padding: 0 7px; font-size: 11px; margin-left: 4px; }
+  .badge { background: var(--chip); border-radius: 999px; padding: 0 7px; font-size: 11px; font-weight: 650; }
   .badge:empty { display: none; }
-  .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 10px; margin-bottom: 10px;
-             border: 1px dashed var(--line); border-radius: 8px; }
+  .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .filters input { width: 160px; }
+  .filters input.wide { width: 240px; }
+  .filters input[type="checkbox"], label.check input { width: auto; min-height: 0; padding: 0; accent-color: var(--accent); }
+  .more { display: contents; }
+  .more > summary { list-style: none; color: var(--muted); }
+  .more > summary::-webkit-details-marker { display: none; }
+  .more > summary::after { content: "▾"; font-size: 11px; }
+  .more[open] > summary::after { content: "▴"; }
+  .more > .filters { flex-basis: 100%; margin: 0; padding: 10px; border-radius: 8px; background: var(--chip); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: -2px 0 10px; }
+  .chips:empty { display: none; }
+  .chips button { min-height: 24px; padding: 0 4px 0 10px; border-radius: 999px; font-size: 12px; background: var(--chip); border-color: transparent; }
+  .chips button b { font-weight: 650; }
+  .chips button span { color: var(--muted); padding: 0 4px; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 8px; margin-bottom: 8px;
+             border: 1px solid var(--line); border-radius: 8px; background: color-mix(in srgb, var(--chip) 45%, var(--panel)); }
+  .toolbar .sep { width: 1px; align-self: stretch; background: var(--line); margin: 2px 4px; }
   .pager { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
-  .kpi.click { cursor: pointer; } .kpi.click:hover { border-color: var(--accent); }
-  td.actions-cell { white-space: nowrap; }
-  td.actions-cell button { padding: 2px 8px; font-size: 12px; }
-  .sit { white-space: nowrap; }
+  .intro { color: var(--muted); margin: 0 0 12px; max-width: 900px; }
   body.readonly .write { display: none !important; }
+
+  /* login */
+  #login { max-width: 440px; margin: 10vh auto; padding: 0 16px; }
+  #login form { display: flex; gap: 8px; } #login input { flex: 1; }
+
+  /* gaveta de detalhe e diálogos (<dialog> nativo: foco preso, Esc fecha, fundo escurecido) */
+  dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--panel); color: var(--text); padding: 0;
+           box-shadow: 0 20px 50px rgb(0 0 0 / .25); }
+  dialog::backdrop { background: rgb(10 14 22 / .45); }
+  dialog[open] { animation: pop .14s ease-out; }
+  @keyframes pop { from { opacity: 0; transform: translateY(6px) scale(.98); } }
+  #ask { width: min(480px, calc(100vw - 32px)); }
+  #ask form { padding: 18px 20px; display: grid; gap: 12px; }
+  #ask h2 { margin: 0; font-size: 16px; }
+  #ask p { margin: 0; white-space: pre-line; color: var(--muted); }
+  #ask label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+  #ask menu { display: flex; flex-direction: row-reverse; gap: 8px; margin: 4px 0 0; padding: 0; }
+  #drawer { margin: 0 0 0 auto; width: min(760px, 100vw); max-width: 100vw; height: 100dvh; max-height: 100dvh;
+            border-radius: 0; border-width: 0 0 0 1px; overflow: auto; overscroll-behavior: contain; }
+  #drawer[open] { animation: slide .18s ease-out; }
+  @keyframes slide { from { transform: translateX(40px); opacity: 0; } }
+  .dhead { position: sticky; top: 0; display: flex; gap: 8px; align-items: center; padding: 12px 20px;
+           background: var(--panel); border-bottom: 1px solid var(--line); z-index: 1; }
+  .dhead h2 { margin: 0; flex: 1; font-size: 15px; overflow-wrap: anywhere; }
+  #drawer-body { padding: 4px 20px 24px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  pre { background: var(--chip); padding: 10px 12px; border-radius: 8px; overflow: auto; max-height: 300px; font-size: 12px; margin: 0 0 8px; }
+  dl { display: grid; grid-template-columns: 180px 1fr; gap: 6px 14px; margin: 14px 0 0; }
+  dt { color: var(--muted); } dd { margin: 0; overflow-wrap: anywhere; }
+  @media (max-width: 600px) { dl { grid-template-columns: 1fr; gap: 0; } dd { margin-bottom: 8px; } }
+
+  /* aviso de resultado (popover: fica por cima até dos diálogos) */
+  #toast { inset: auto auto 20px 50%; translate: -50% 0; margin: 0; max-width: min(640px, 92vw); border: 0; border-radius: 8px;
+           padding: 10px 14px; color: #fff; background: #1f6f4a; box-shadow: 0 6px 20px rgb(0 0 0 / .25); }
+  #toast.err { background: #b42318; }
 </style>
 </head>
 <body>
 <header>
   <h1>mensageiro</h1>
   <span id="demo" class="pill warning" hidden title="mensageiro demo: dados fictícios, destinos test://, nada sai para a rede">DEMO</span>
-  <span id="overall" class="pill ok">carregando</span>
-  <span id="meta" class="muted"></span>
+  <span id="overall" class="pill muted">carregando</span>
   <span id="role" class="pill warning" hidden title="Token de MENSAGEIRO_API_READONLY_TOKENS: consulta e CSV, sem ações">somente leitura</span>
+  <span id="meta" class="muted"></span>
   <span class="grow"></span>
-  <label class="muted"><input type="checkbox" id="auto" checked> atualizar a cada 10s</label>
-  <button id="refresh">Atualizar</button>
-  <button id="logout">Sair</button>
+  <span id="ago" class="muted" aria-live="polite"></span>
+  <label class="check" title="Atualiza saúde, alertas e grupos a cada 10 s (pausa em aba escondida)"><input type="checkbox" id="auto" checked> auto</label>
+  <button id="refresh" title="Atualizar (atalho: r)">Atualizar</button>
+  <button id="theme" class="ghost" title="Trocar o tema"><svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M8 1.5a6.5 6.5 0 0 1 0 13z" fill="currentColor"/></svg><span id="theme-label">tema</span></button>
+  <button id="logout" class="ghost">Sair</button>
 </header>
 
 <div id="login" hidden>
-  <section>
+  <section class="card">
     <h2>Acesso</h2>
     <p class="muted">Informe um token de <code>MENSAGEIRO_API_TOKENS</code> (ou de <code>MENSAGEIRO_API_READONLY_TOKENS</code>,
       só consulta). Ele fica só neste navegador.</p>
-    <div class="row"><input id="token" type="password" placeholder="token" style="flex:1">
-      <button class="primary" id="enter">Entrar</button></div>
+    <form id="login-form"><input id="token" type="password" placeholder="token" autocomplete="current-password" required>
+      <button class="primary" id="enter">Entrar</button></form>
     <p id="loginerr" class="critical"></p>
     <p class="muted">Atenção: tentativas com token errado deixam o IP em observação e, no limite, banem o IP até um administrador
       remover o banimento (aba Bloqueios, ou <code>mensageiro unban &lt;ip&gt;</code> no servidor).</p>
@@ -111,74 +193,60 @@
 </div>
 
 <main id="app" hidden>
-  <section>
-    <h2>Saúde <span id="window" class="muted"></span></h2>
+  <section class="card">
+    <h2>Saúde <span id="window" class="muted"></span><span class="grow"></span><span id="alert-count"></span></h2>
+    <div id="alerts" class="alerts"></div>
     <div class="kpis" id="kpis"></div>
   </section>
-  <section>
-    <h2>Alertas</h2>
-    <div id="alerts"></div>
-  </section>
   <div class="grid2">
-    <section>
+    <section class="card">
       <h2>Agrupar situações</h2>
       <div class="filters">
-        <select id="g-by">
-          <option value="situation">situação</option>
-          <option value="user_id">usuário (user_id)</option>
-          <option value="host">destino (host)</option>
-          <option value="status_code">último HTTP</option>
-          <option value="event">evento</option>
-          <option value="status">status</option>
-          <option value="label">label…</option>
+        <select id="g-by" aria-label="agrupar por">
+          <option value="situation">por situação</option>
+          <option value="user_id">por usuário (user_id)</option>
+          <option value="host">por destino (host)</option>
+          <option value="status_code">por último HTTP</option>
+          <option value="event">por evento</option>
+          <option value="status">por status</option>
+          <option value="label">por label…</option>
         </select>
         <input id="g-label" placeholder="nome da label" hidden>
-        <select id="g-sort">
+        <select id="g-sort" aria-label="ordenar por">
           <option value="total">total</option>
           <option value="pending">mais pendentes</option>
           <option value="failing">mais falhando</option>
           <option value="expired">mais expirados</option>
           <option value="oldest_pending_age">pendência mais antiga</option>
         </select>
-        <label class="muted"><input type="checkbox" id="g-problems"> só com problemas</label>
+        <label class="check"><input type="checkbox" id="g-problems"> só com problemas</label>
       </div>
-      <p class="muted" style="margin:0 0 6px">Os grupos respeitam os filtros da lista de webhooks. Clique para filtrar.</p>
-      <table><thead><tr><th>grupo</th><th class="num">total</th><th class="num">pend.</th><th class="num">falhando</th>
+      <div class="scroll"><table><thead><tr><th>grupo</th><th class="num">total</th><th class="num">pend.</th><th class="num">falhando</th>
         <th class="num">expirados</th><th class="num">entregues</th><th class="num">mais antigo</th></tr></thead>
-        <tbody id="groups"></tbody></table>
+        <tbody id="groups"></tbody></table></div>
+      <p class="muted" style="margin:8px 0 0;font-size:12px">Respeitam os filtros da lista de webhooks. Clique num grupo para filtrar.</p>
     </section>
-    <section>
+    <section class="card">
       <h2>Workers</h2>
-      <table><thead><tr><th>id</th><th>modo</th><th>host</th><th class="num">em trânsito</th><th class="num">heartbeat</th></tr></thead>
-        <tbody id="workers"></tbody></table>
-      <p class="muted" id="retention" style="margin-top:12px"></p>
+      <div class="scroll"><table><thead><tr><th>id</th><th>modo</th><th>host</th><th class="num">em trânsito</th><th class="num">heartbeat</th></tr></thead>
+        <tbody id="workers"></tbody></table></div>
+      <p class="muted" id="retention" style="margin:12px 0 0;font-size:12px"></p>
     </section>
   </div>
-  <section>
-    <div class="tabs">
-      <button data-tab="webhooks" class="active">Webhooks <span id="total" class="badge"></span></button>
-      <button data-tab="ignored">Ignorados <span id="ig-badge" class="badge"></span></button>
-      <button data-tab="shares">Links compartilhados <span id="sh-badge" class="badge"></span></button>
-      <button data-tab="bans">Bloqueios <span id="ban-badge" class="badge"></span></button>
-      <button data-tab="audit">Auditoria</button>
+  <section class="card">
+    <div class="tabs" role="tablist">
+      <button data-tab="webhooks" class="active" role="tab">Webhooks <span id="total" class="badge"></span></button>
+      <button data-tab="ignored" role="tab">Ignorados <span id="ig-badge" class="badge"></span></button>
+      <button data-tab="shares" role="tab">Links compartilhados <span id="sh-badge" class="badge"></span></button>
+      <button data-tab="bans" role="tab">Bloqueios <span id="ban-badge" class="badge"></span></button>
+      <button data-tab="audit" role="tab">Auditoria</button>
     </div>
 
     <div id="tab-webhooks">
       <div class="filters">
-        <select id="f-period" title="atualizados no período">
-          <option value="">qualquer data</option>
-          <option value="86400">últimas 24h</option>
-          <option value="604800">últimos 7 dias</option>
-          <option value="1296000">últimos 15 dias</option>
-        </select>
-        <select id="f-status">
-          <option value="">todos os status</option>
-          <option value="pending">pending</option>
-          <option value="delivered">delivered</option>
-          <option value="expired">expired</option>
-          <option value="cancelled">cancelled</option>
-        </select>
-        <select id="f-situation">
+        <input id="f-key" type="search" placeholder="prefixo da chave" title="Atalho: /" class="wide">
+        <input id="f-user" placeholder="user_id">
+        <select id="f-situation" aria-label="situação">
           <option value="">todas as situações</option>
           <option value="pending">aguardando 1º envio</option>
           <option value="retrying">em retentativa</option>
@@ -188,48 +256,65 @@
           <option value="exported">exportado</option>
           <option value="cancelled">cancelado</option>
         </select>
-        <input id="f-user" placeholder="user_id">
-        <input id="f-url" placeholder="prefixo da URL de destino" style="width:240px">
-        <input id="f-key" placeholder="prefixo da chave">
-        <input id="f-event" placeholder="evento">
-        <input id="f-host" placeholder="host destino">
-        <input id="f-label" placeholder="label nome:valor">
-        <select id="f-terminal">
-          <option value="">terminal: qualquer</option>
-          <option value="true">só terminais</option>
-          <option value="false">não terminais</option>
+        <select id="f-period" aria-label="atualizados no período">
+          <option value="">qualquer data</option>
+          <option value="86400">últimas 24h</option>
+          <option value="604800">últimos 7 dias</option>
+          <option value="1296000">últimos 15 dias</option>
         </select>
         <button class="primary" id="f-apply">Filtrar</button>
-        <button id="f-clear">Limpar</button>
+        <button id="f-clear" class="ghost">Limpar</button>
+        <details class="more" id="f-more">
+          <summary>Mais filtros</summary>
+          <div class="filters">
+            <select id="f-status" aria-label="status">
+              <option value="">todos os status</option>
+              <option value="pending">pending</option>
+              <option value="delivered">delivered</option>
+              <option value="expired">expired</option>
+              <option value="cancelled">cancelled</option>
+            </select>
+            <input id="f-url" placeholder="prefixo da URL de destino" class="wide">
+            <input id="f-host" placeholder="host destino">
+            <input id="f-event" placeholder="evento">
+            <input id="f-label" placeholder="label nome:valor">
+            <select id="f-terminal" aria-label="terminal">
+              <option value="">terminal: qualquer</option>
+              <option value="true">só terminais</option>
+              <option value="false">não terminais</option>
+            </select>
+          </div>
+        </details>
       </div>
-      <div class="actions">
+      <div id="f-chips" class="chips" aria-label="filtros ativos"></div>
+      <div class="toolbar">
         <span class="muted">Para o filtro atual:</span>
-        <button id="a-csv" title="Baixa a lista filtrada em CSV (até 5.000 linhas)">Baixar CSV</button>
-        <button id="a-report" title="Expirados, abortados, exportados e ignorados dos últimos 7 dias (respeita o user_id do filtro)">Relatório de falhas 7d (CSV)</button>
-        <button id="a-retry" class="write" title="Antecipa para agora as pendentes filtradas">Tentar pendentes agora</button>
-        <button id="a-abort" class="danger write" title="Exige filtro de usuário, URL, host, chave, evento ou label">Abortar pendentes…</button>
-        <button id="a-export" class="write" title="Baixa as requisições assinadas (NDJSON), sem mudar nada">Exportar NDJSON</button>
-        <button id="a-handoff" class="danger write" title="Exporta e tira da fila: o envio passa para o processo externo">Exportar e assumir envio…</button>
-        <button id="a-share" class="write" title="Gera o link só leitura do painel deste cliente (exige filtro de user_id); substitui o link anterior">Compartilhar painel deste cliente…</button>
-        <span id="a-msg" class="muted"></span>
+        <button id="a-csv" class="small" title="Baixa a lista filtrada em CSV (até 5.000 linhas)">Baixar CSV</button>
+        <button id="a-report" class="small" title="Expirados, abortados, exportados e ignorados dos últimos 7 dias (respeita o user_id do filtro)">Relatório de falhas 7d (CSV)</button>
+        <button id="a-export" class="small write" title="Baixa as requisições assinadas (NDJSON), sem mudar nada">Exportar NDJSON</button>
+        <span class="sep write"></span>
+        <button id="a-retry" class="small write" title="Antecipa para agora as pendentes filtradas">Tentar pendentes agora</button>
+        <button id="a-share" class="small write" title="Gera o link só leitura do painel deste cliente (exige filtro de user_id); substitui o link anterior">Compartilhar painel deste cliente…</button>
+        <button id="a-abort" class="small danger write" title="Exige filtro de usuário, URL, host, chave, evento ou label">Abortar pendentes…</button>
+        <button id="a-handoff" class="small danger write" title="Exporta e tira da fila: o envio passa para o processo externo">Exportar e assumir envio…</button>
       </div>
-      <table><thead><tr><th>chave</th><th>user_id</th><th>situação</th><th class="num">rev</th><th class="num">tent.</th>
+      <div class="scroll"><table class="sticky"><thead><tr><th>chave</th><th>user_id</th><th>situação</th><th class="num">rev</th><th class="num">tent.</th>
         <th>destino</th><th>último erro</th><th>próxima / fim</th><th>atualizado</th></tr></thead>
-        <tbody id="list"></tbody></table>
+        <tbody id="list"></tbody></table></div>
       <div class="pager"><button id="prev">← Anterior</button><span id="page" class="muted"></span><button id="next">Próxima →</button></div>
     </div>
 
     <div id="tab-ignored" hidden>
-      <p class="muted" style="margin-top:0">Pedidos recebidos e não aplicados, com o motivo. <b>Liberar</b> aplica o pedido como nova
+      <p class="intro">Pedidos recebidos e não aplicados, com o motivo. <b>Liberar</b> aplica o pedido como nova
         revisão (falso positivo); <b>Descartar</b> marca como revisado.</p>
       <div class="filters">
-        <select id="i-status">
+        <select id="i-status" aria-label="estado">
           <option value="ignored">aguardando revisão</option>
           <option value="">todos</option>
           <option value="released">liberados</option>
           <option value="dismissed">descartados</option>
         </select>
-        <select id="i-reason">
+        <select id="i-reason" aria-label="motivo">
           <option value="">todos os motivos</option>
           <option value="terminal">chave já em estado terminal</option>
           <option value="spool_conflict">spool: source_version antiga</option>
@@ -240,55 +325,71 @@
         <input id="i-key" placeholder="prefixo da chave">
         <button class="primary" id="i-apply">Filtrar</button>
       </div>
-      <div class="actions">
+      <div class="toolbar">
         <span class="muted">Para o filtro atual:</span>
-        <button id="i-csv">Baixar CSV</button>
-        <button id="i-release-all" class="write" title="Exige filtro de user_id, motivo ou chave; só os que aguardam revisão">Liberar todos…</button>
-        <button id="i-dismiss-all" class="write" title="Exige filtro de user_id, motivo ou chave; só os que aguardam revisão">Descartar todos…</button>
-        <span id="i-msg" class="muted"></span>
+        <button id="i-csv" class="small">Baixar CSV</button>
+        <span class="sep write"></span>
+        <button id="i-release-all" class="small write" title="Exige filtro de user_id, motivo ou chave; só os que aguardam revisão">Liberar todos…</button>
+        <button id="i-dismiss-all" class="small write" title="Exige filtro de user_id, motivo ou chave; só os que aguardam revisão">Descartar todos…</button>
       </div>
-      <table><thead><tr><th>visto por último</th><th>chave</th><th>user_id</th><th>motivo</th><th>detalhe</th>
+      <div class="scroll"><table class="sticky"><thead><tr><th>visto por último</th><th>chave</th><th>user_id</th><th>motivo</th><th>detalhe</th>
         <th class="num">repetições</th><th>estado</th><th></th></tr></thead>
-        <tbody id="ignored"></tbody></table>
+        <tbody id="ignored"></tbody></table></div>
       <div class="pager"><button id="i-prev">← Anterior</button><span id="i-page" class="muted"></span><button id="i-next">Próxima →</button></div>
     </div>
 
     <div id="tab-shares" hidden>
-      <p class="muted" style="margin-top:0">Um link só leitura por cliente (<code>user_id</code>), para ele acompanhar as entregas ou
+      <p class="intro">Um link só leitura por cliente (<code>user_id</code>), para ele acompanhar as entregas ou
         incorporar num iframe. Gerar de novo <b>substitui</b> o link (o anterior para na hora); revogar apaga. O link completo só
         aparece ao gerar.</p>
-      <div class="filters write">
-        <input id="s-user" placeholder="user_id">
+      <form class="filters write" id="s-form">
+        <input id="s-user" placeholder="user_id" required>
         <button class="primary" id="s-create">Gerar link…</button>
-        <span id="s-msg" class="muted"></span>
-      </div>
-      <table><thead><tr><th>user_id</th><th>criado</th><th>por</th><th>último uso</th><th></th></tr></thead>
-        <tbody id="shares"></tbody></table>
+      </form>
+      <div class="scroll"><table><thead><tr><th>user_id</th><th>criado</th><th>por</th><th>último uso</th><th></th></tr></thead>
+        <tbody id="shares"></tbody></table></div>
     </div>
 
     <div id="tab-bans" hidden>
-      <p class="muted" style="margin-top:0">Quem erra o token fica <b>em observação</b> (e acende o alerta). O banimento automático só vem
+      <p class="intro">Quem erra o token fica <b>em observação</b> (e acende o alerta). O banimento automático só vem
         no limite (<span id="ban-limit"></span>); antes disso, corrija o token na origem ou bana à mão. O banimento vale até ser
         removido. Se for um cliente legítimo com token trocado, corrija o token antes de remover, senão ele volta.</p>
       <h3>Em observação</h3>
-      <table><thead><tr><th>última</th><th>IP</th><th class="num">tentativas</th><th>desde</th><th>última rota</th><th>user agent</th><th></th></tr></thead>
-        <tbody id="watching"></tbody></table>
+      <div class="scroll"><table><thead><tr><th>última</th><th>IP</th><th class="num">tentativas</th><th>desde</th><th>última rota</th><th>user agent</th><th></th></tr></thead>
+        <tbody id="watching"></tbody></table></div>
       <h3>Banidos</h3>
-      <table><thead><tr><th>banido em</th><th>IP</th><th class="num">tentativas</th><th>última rota</th><th>user agent</th><th></th></tr></thead>
-        <tbody id="bans"></tbody></table>
+      <div class="scroll"><table><thead><tr><th>banido em</th><th>IP</th><th class="num">tentativas</th><th>última rota</th><th>user agent</th><th></th></tr></thead>
+        <tbody id="bans"></tbody></table></div>
     </div>
 
     <div id="tab-audit" hidden>
-      <p class="muted" style="margin-top:0">Ações administrativas feitas pelo painel, pela API (quem = impressão digital do token) ou pela
-        linha de comando (quem = <code>cli</code>). <button id="u-csv">Baixar CSV</button></p>
-      <table><thead><tr><th>quando</th><th>quem</th><th>ação</th><th>alvo</th><th class="num">itens</th><th>nota</th></tr></thead>
-        <tbody id="audit"></tbody></table>
+      <div class="row" style="margin-bottom:12px">
+        <p class="intro" style="margin:0;flex:1">Ações administrativas feitas pelo painel, pela API (quem = impressão digital do token) ou pela
+          linha de comando (quem = <code>cli</code>).</p>
+        <button id="u-csv" class="small">Baixar CSV</button>
+      </div>
+      <div class="scroll"><table class="sticky"><thead><tr><th>quando</th><th>quem</th><th>ação</th><th>alvo</th><th class="num">itens</th><th>nota</th></tr></thead>
+        <tbody id="audit"></tbody></table></div>
       <div class="pager"><button id="u-prev">← Anterior</button><span id="u-page" class="muted"></span><button id="u-next">Próxima →</button></div>
     </div>
   </section>
+  <p class="muted" style="margin:0;font-size:12px">Atalhos: <kbd>/</kbd> busca por chave · <kbd>r</kbd> atualiza · <kbd>Esc</kbd> fecha.</p>
 </main>
-<aside id="drawer" aria-label="Detalhe"></aside>
-<div id="toast" role="alert" hidden></div>
+
+<dialog id="drawer" aria-labelledby="drawer-title">
+  <div class="dhead"><h2 id="drawer-title"></h2><span id="drawer-tools" class="row"></span>
+    <button id="drawer-close" class="ghost" autofocus>Fechar</button></div>
+  <div id="drawer-body"></div>
+</dialog>
+<dialog id="ask" aria-labelledby="ask-title">
+  <form method="dialog">
+    <h2 id="ask-title"></h2>
+    <p id="ask-text"></p>
+    <label id="ask-note-wrap">Nota para a auditoria (opcional)<input id="ask-note" maxlength="500"></label>
+    <menu><button id="ask-ok" value="ok" class="primary">Confirmar</button><button value="cancel" formnovalidate>Cancelar</button></menu>
+  </form>
+</dialog>
+<div id="toast" popover="manual" role="status"></div>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -297,26 +398,39 @@ let token = store.getItem("mensageiro.token") || "";
 let timer = null;
 const SIT = { pending: "aguardando", retrying: "em retentativa", delivered: "entregue", "expired:ttl": "expirado (prazo)",
   "expired:max_attempts": "expirado (tentativas)", "expired:gone": "expirado (410 do destino)", "expired:undecryptable": "expirado (secret não decifra)", cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
-const SIT_CLASS = { retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", "expired:gone": "critical", "expired:undecryptable": "critical", aborted: "muted", exported: "muted", cancelled: "muted" };
+const SIT_CLASS = { pending: "pending", retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", "expired:gone": "critical", "expired:undecryptable": "critical" };
 const REASON = { terminal: "chave já em estado terminal", spool_conflict: "spool: source_version antiga", spool_stale: "spool: mais antigo que a revisão atual", invalid: "inválido (rota de ingestão)" };
+
+// ------------------------------------------------------------------ utilidades
 let toastTimer = null;
-function showError(e) {
-  const text = e && e.message ? e.message : String(e);
-  if (text === "401") return;  // a tela de login já explica
+function toast(text, kind = "ok") {
   const t = $("toast");
-  t.textContent = "Erro: " + text; t.hidden = false;
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, 6000);
+  t.textContent = text; t.className = kind;
+  if (t.matches(":popover-open")) t.hidePopover();
+  t.showPopover();  // reabrir põe o aviso por cima de um diálogo aberto
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.hidePopover(), kind === "err" ? 8000 : 4500);
 }
+function showError(e) {
+  if (!e || e.name === "AbortError") return;  // consulta trocada por outra mais nova
+  const text = e.message || String(e);
+  if (text === "401") return;  // a tela de login já explica
+  toast("Erro: " + text, "err");
+}
+// Roda uma ação de clique: erro vira aviso e o botão fica desabilitado até terminar (sem clique duplo).
+function run(el, fn) {
+  let r;
+  try { r = fn(); } catch (err) { showError(err); return; }
+  if (!r || typeof r.then !== "function") return;
+  const button = el && el.tagName === "BUTTON" ? el : null;
+  if (button) { button.disabled = true; button.setAttribute("aria-busy", "true"); }
+  r.catch(showError).finally(() => { if (button) { button.disabled = false; button.removeAttribute("aria-busy"); } });
+}
+function on(id, fn, event = "click") { const el = $(id); el.addEventListener(event, (ev) => run(el, () => fn(ev))); }
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
     if (k === "class") el.className = v;
-    else if (k.startsWith("on")) {
-      // Ação que falha (chave já compactada, filtro inválido...) aparece em vez de sumir.
-      el.addEventListener(k.slice(2), (ev) => {
-        try { const r = v(ev); if (r && typeof r.catch === "function") r.catch(showError); } catch (err) { showError(err); }
-      });
-    }
+    else if (k.startsWith("on")) { if (v) el.addEventListener(k.slice(2), (ev) => run(el, () => v(ev))); }
     else if (v !== undefined && v !== null && v !== false) el.setAttribute(k, v);
   }
   if (attrs && attrs.onclick && String(attrs.class || "").split(" ").includes("click")) {
@@ -329,6 +443,13 @@ function h(tag, attrs, ...children) {
   }
   return el;
 }
+// Preenche um <tbody>; sem itens, uma linha explicando.
+function fill(tbody, items, row, cols, empty) {
+  tbody.replaceChildren(...(items.length ? items.map(row) : [h("tr", {}, h("td", { colspan: cols, class: "empty" }, empty))]));
+}
+// Uma consulta por assunto: a nova cancela a anterior, que não sobrescreve mais o resultado novo.
+const controllers = {};
+function fresh(name) { controllers[name]?.abort(); return (controllers[name] = new AbortController()).signal; }
 async function raw(path, opts = {}) {
   const res = await fetch(path, { ...opts, headers: { authorization: "Bearer " + token, ...(opts.headers || {}) } });
   if (res.status === 401) { showLogin("Token inválido."); throw new Error("401"); }
@@ -361,21 +482,83 @@ function bytes(n) {
 }
 function pct(x) { return x === null || x === undefined ? "—" : (x * 100).toFixed(1) + "%"; }
 function days(s) { return Math.round(s / 86400) + " dias"; }
+const sit = (s) => h("span", { class: "sit " + (SIT_CLASS[s] || "") }, SIT[s] || s);
+const field = (k, v) => [h("dt", {}, k), h("dd", {}, v === null || v === undefined || v === "" ? "—" : v)];
+function copyButton(text, label = "Copiar") {
+  return h("button", { class: "small", onclick: async () => {
+    if (!navigator.clipboard) throw new Error("cópia indisponível aqui (exige HTTPS); selecione e copie à mão");
+    await navigator.clipboard.writeText(text); toast("Copiado.");
+  } }, label);
+}
+// Confirmação com <dialog> (no lugar de confirm/prompt): resolve com { note } ou null se cancelou.
+function ask({ title, text, ok = "Confirmar", danger = false, note = false }) {
+  const d = $("ask");
+  $("ask-title").textContent = title; $("ask-text").textContent = text || "";
+  $("ask-note-wrap").hidden = !note; $("ask-note").value = "";
+  $("ask-ok").textContent = ok; $("ask-ok").className = danger ? "danger-solid" : "primary";
+  d.returnValue = "";
+  d.showModal();
+  (note ? $("ask-note") : $("ask-ok")).focus();
+  return new Promise((resolve) => d.addEventListener("close", () =>
+    resolve(d.returnValue === "ok" ? { note: $("ask-note").value.trim() || null } : null), { once: true }));
+}
+function openDrawer(title, tools, ...body) {
+  $("drawer-title").textContent = title;
+  $("drawer-tools").replaceChildren(...tools);
+  $("drawer-body").replaceChildren(...body);
+  const d = $("drawer");
+  if (!d.open) d.showModal();
+  d.scrollTop = 0;
+}
+function closeDrawer() { $("drawer").close(); }
+$("drawer-close").onclick = closeDrawer;
+$("drawer").addEventListener("click", (e) => { if (e.target === $("drawer")) closeDrawer(); });  // clique fora fecha
+$("drawer").addEventListener("close", () => { if (openKey) { openKey = null; saveState(); } });
+class Pager {
+  constructor(prefix, load) {
+    this.p = prefix; this.pages = [null]; this.next = null;
+    $(prefix + "prev").onclick = () => { if (this.pages.length > 1) { this.pages.pop(); load(false).catch(showError); } };
+    $(prefix + "next").onclick = () => { if (this.next) { this.pages.push(this.next); load(false).catch(showError); } };
+  }
+  cursor(reset) { if (reset) this.pages = [null]; return this.pages[this.pages.length - 1]; }
+  show(r, extra = "") {
+    this.next = r.next_cursor;
+    const total = r.total === null || r.total === undefined ? "" : ` de ${Math.max(1, Math.ceil(r.total / 25))}`;
+    $(this.p + "page").textContent = `página ${this.pages.length}${total}${extra}`;
+    $(this.p + "prev").disabled = this.pages.length === 1;
+    $(this.p + "next").disabled = !r.next_cursor;
+  }
+}
 function showLogin(msg) {
   $("app").hidden = true; $("login").hidden = false; $("loginerr").textContent = msg || "";
+  for (const d of document.querySelectorAll("dialog[open]")) d.close();
   if (timer) clearInterval(timer);
   timer = null;
+  $("token").focus();
 }
+// ------------------------------------------------------------------ tema
+const THEME = { "": "automático", light: "claro", dark: "escuro" };
+function applyTheme(t) {
+  if (t) document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
+  $("theme-label").textContent = THEME[t];
+}
+applyTheme(THEME[store.getItem("mensageiro.tema")] ? store.getItem("mensageiro.tema") : "");
+$("theme").onclick = () => {
+  const order = Object.keys(THEME), cur = document.documentElement.dataset.theme || "";
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  store.setItem("mensageiro.tema", next); applyTheme(next);
+};
 // ------------------------------------------------------------------ resumo
 async function loadSummary() {
-  const [s, a] = await Promise.all([api("/v1/stats/summary"), api("/v1/alerts")]);
+  const signal = fresh("summary");
+  const [s, a] = await Promise.all([api("/v1/stats/summary", { signal }), api("/v1/alerts", { signal })]);
   const p = s.pending, w = s.window, ig = s.ignored;
   const overall = $("overall");
   overall.className = "pill " + a.status;
   overall.textContent = { ok: "saudável", warning: "atenção", critical: "crítico" }[a.status];
   const alive = s.workers.filter((x) => x.alive).length;
-  $("meta").textContent = `${s.backend} · ${alive} worker(s) ativo(s) · ${new Date().toLocaleTimeString()}`;
-  $("window").textContent = "(janela: última " + age(s.window_seconds) + ")";
+  $("meta").textContent = `${s.backend} · ${alive} worker(s) ativo(s)`;
+  $("window").textContent = "· janela: última " + age(s.window_seconds);
   const k = (label, value, cls, onclick) => h("div", { class: "kpi " + (cls || "") + (onclick ? " click" : ""), onclick }, h("div", { class: "label" }, label), h("div", { class: "value" }, value));
   $("kpis").replaceChildren(
     k("Pendentes", p.total, "", () => setList({ status: "pending" })),
@@ -394,20 +577,24 @@ async function loadSummary() {
   $("ig-badge").textContent = ig.awaiting_review || "";
   const r = s.retention_seconds;
   $("retention").textContent = `Retenção do detalhe: entregues ${days(r.delivered)}, falhas e cancelados ${days(r.failed)}, ignorados ${days(r.ignored)}, auditoria ${days(r.audit)}.`;
-  $("alerts").replaceChildren(...(a.alerts.length ? a.alerts.map((x) =>
+  const n = a.alerts.length;
+  $("alert-count").className = n ? "pill " + a.status : "muted";
+  $("alert-count").textContent = n ? `${n} alerta(s)` : "nenhum alerta";
+  const link = (text, fn) => h("button", { class: "small", onclick: fn }, text);
+  $("alerts").replaceChildren(...a.alerts.map((x) =>
     h("div", { class: "alert " + x.severity },
-      h("b", {}, x.title), " ", h("span", { class: "pill " + x.severity }, x.severity),
-      x.since ? h("span", { class: "muted" }, " desde " + dt(x.since)) : null,
-      h("div", {}, x.message),
-      x.labels && x.labels.host ? h("button", { onclick: () => setList({ host: x.labels.host, status: "pending" }) }, "ver webhooks deste destino") : null,
-      x.labels && x.labels.user_id ? h("button", { onclick: () => setList({ user: x.labels.user_id, situation: "retrying" }) }, "ver entregas deste cliente") : null,
-      ["ip_banned", "auth_failures"].includes(x.id) ? h("button", { onclick: () => showTab("bans") }, "ver bloqueios") : null,
-      x.id === "ingest_invalid" ? h("button", { onclick: () => { $("i-reason").value = "invalid"; showTab("ignored"); } }, "ver itens inválidos") : null,
-    )) : [h("div", { class: "empty" }, "Nenhum alerta. Tudo certo.")]));
-  $("workers").replaceChildren(...(s.workers.length ? s.workers.map((x) =>
-    h("tr", {}, h("td", {}, x.id), h("td", {}, x.mode), h("td", {}, x.hostname), h("td", { class: "num" }, x.in_flight),
-      h("td", { class: "num " + (x.alive ? "ok" : "critical") }, "há " + age(x.heartbeat_age_seconds))))
-    : [h("tr", {}, h("td", { colspan: 5, class: "critical" }, "Nenhum worker registrado."))]));
+      h("b", {}, x.title), h("span", { class: "pill " + x.severity }, x.severity),
+      x.since ? h("span", { class: "muted" }, "desde " + dt(x.since)) : null,
+      x.labels && x.labels.host ? link("ver webhooks deste destino", () => setList({ host: x.labels.host, status: "pending" })) : null,
+      x.labels && x.labels.user_id ? link("ver entregas deste cliente", () => setList({ user: x.labels.user_id, situation: "retrying" })) : null,
+      ["ip_banned", "auth_failures"].includes(x.id) ? link("ver bloqueios", () => showTab("bans")) : null,
+      x.id === "ingest_invalid" ? link("ver itens inválidos", () => { $("i-reason").value = "invalid"; showTab("ignored"); }) : null,
+      h("div", { class: "msg" }, x.message))));
+  $("alerts").hidden = !n;
+  fill($("workers"), s.workers, (x) =>
+    h("tr", {}, h("td", { class: "mono" }, x.id), h("td", {}, x.mode), h("td", {}, x.hostname), h("td", { class: "num" }, x.in_flight),
+      h("td", { class: "num " + (x.alive ? "ok" : "critical") }, "há " + age(x.heartbeat_age_seconds))),
+    5, h("span", { class: "critical" }, "Nenhum worker registrado."));
 }
 // ------------------------------------------------------------------ grupos
 async function loadGroups() {
@@ -415,20 +602,20 @@ async function loadGroups() {
   $("g-label").hidden = by !== "label";
   if (by === "label") {
     const name = $("g-label").value.trim();
-    if (!name) { $("groups").replaceChildren(h("tr", {}, h("td", { colspan: 7, class: "empty" }, "Informe o nome da label."))); return; }
+    if (!name) { fill($("groups"), [], null, 7, "Informe o nome da label."); return; }
     by = "label:" + name;
   }
   const q = filterQuery();
   q.set("by", by); q.set("sort", $("g-sort").value); q.set("only_problems", $("g-problems").checked); q.set("limit", 30);
-  const g = await api("/v1/stats/groups?" + q);
-  const label = (v) => v === null ? "(vazio)" : (by === "situation" ? (SIT[v] || v) : v);
-  $("groups").replaceChildren(...(g.items.length ? g.items.map((x) =>
+  const g = await api("/v1/stats/groups?" + q, { signal: fresh("groups") });
+  const label = (v) => v === null ? "(vazio)" : (by === "situation" ? sit(v) : v);
+  fill($("groups"), g.items, (x) =>
     h("tr", { class: "click", onclick: () => filterByGroup(by, x.group) },
       h("td", {}, label(x.group), x.problem ? h("span", { class: "chip critical" }, "problema") : null),
       h("td", { class: "num" }, x.total), h("td", { class: "num" }, x.pending), h("td", { class: "num " + (x.failing ? "warning" : "") }, x.failing),
       h("td", { class: "num " + (x.expired ? "critical" : "") }, x.expired), h("td", { class: "num" }, x.delivered),
-      h("td", { class: "num" }, age(x.oldest_pending_age_seconds))))
-    : [h("tr", {}, h("td", { colspan: 7, class: "empty" }, "Nada aqui."))]));
+      h("td", { class: "num" }, age(x.oldest_pending_age_seconds))),
+    7, "Nada aqui.");
 }
 function filterByGroup(by, value) {
   const map = { host: "host", event: "event", status: "status", user_id: "user", situation: "situation" };
@@ -438,33 +625,41 @@ function filterByGroup(by, value) {
 // ------------------------------------------------------------------ webhooks
 const FIELDS = { period: "f-period", status: "f-status", situation: "f-situation", user: "f-user", url: "f-url",
   key: "f-key", event: "f-event", host: "f-host", label: "f-label", terminal: "f-terminal" };
-// Estado na URL (#tab=...&user=42...): links salvos e compartilháveis. Fica no fragmento, que o
-// navegador não envia ao servidor nem a logs.
+const FIELD_LABEL = { period: "período", status: "status", situation: "situação", user: "user_id", url: "URL", key: "chave",
+  event: "evento", host: "host", label: "label", terminal: "terminal" };
+const ADVANCED = ["status", "url", "event", "host", "label", "terminal"];
+// Estado na URL (#tab=...&user=42...&open=chave): links salvos e compartilháveis. Fica no fragmento,
+// que o navegador não envia ao servidor nem a logs.
 const URL_FIELDS = { ...FIELDS, gby: "g-by", gsort: "g-sort", glabel: "g-label",
   istatus: "i-status", ireason: "i-reason", iuser: "i-user", ikey: "i-key" };
 const DEFAULTS = Object.fromEntries(Object.values(URL_FIELDS).map((id) => [id, $(id).value]));
 let currentTab = "webhooks";
+let openKey = null;
 function saveState() {
   const q = new URLSearchParams({ tab: currentTab });
   for (const [k, id] of Object.entries(URL_FIELDS)) { const v = $(id).value.trim(); if (v !== DEFAULTS[id]) q.set(k, v); }
   if ($("g-problems").checked) q.set("gproblems", "1");
+  if (openKey) q.set("open", openKey);
   const hash = "#" + q;
   if (location.hash !== hash) history.replaceState(null, "", hash);
 }
 function loadState() {
   const raw = location.hash.slice(1);
-  if (!raw.includes("=")) return raw || "webhooks";  // links antigos: #ignored, #audit
+  if (!raw.includes("=")) return { tab: raw || "webhooks" };  // links antigos: #ignored, #audit
   const q = new URLSearchParams(raw);
   for (const [k, id] of Object.entries(URL_FIELDS)) if (q.has(k)) $(id).value = q.get(k);
   $("g-problems").checked = q.get("gproblems") === "1";
-  return q.get("tab") || "webhooks";
+  return { tab: q.get("tab") || "webhooks", open: q.get("open") };
 }
-let pages = [null];
+const list = new Pager("", loadList);
 function setList(values, keep) {
   if (!keep) Object.values(FIELDS).forEach((id) => $(id).value = "");
   for (const [k, v] of Object.entries(values)) $(FIELDS[k]).value = v;
-  showTab("webhooks"); loadList(true); loadGroups(); saveState();
-  $("list").scrollIntoView({ behavior: "smooth", block: "start" });
+  showTab("webhooks"); applyFilters();
+  $("tab-webhooks").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function applyFilters() {
+  loadList(true).catch(showError); loadGroups().catch(showError); saveState();
 }
 function filterQuery() {
   const q = new URLSearchParams();
@@ -481,145 +676,147 @@ function filterQuery() {
   if (v("f-terminal")) q.set("terminal", v("f-terminal"));
   return q;
 }
+// Filtros ativos como chips removíveis; "Mais filtros" abre sozinho se um deles está em uso.
+function renderChips() {
+  const chips = [];
+  for (const [k, id] of Object.entries(FIELDS)) {
+    const el = $(id), v = el.value.trim();
+    if (!v) continue;
+    const shown = el.tagName === "SELECT" ? el.selectedOptions[0].textContent : v;
+    chips.push(h("button", { title: "Remover este filtro", onclick: () => { el.value = ""; applyFilters(); } },
+      FIELD_LABEL[k] + ": ", h("b", {}, shown), h("span", { "aria-hidden": "true" }, "×")));
+  }
+  $("f-chips").replaceChildren(...chips);
+  if (ADVANCED.some((k) => $(FIELDS[k]).value.trim())) $("f-more").open = true;
+}
 async function loadList(reset) {
-  if (reset) pages = [null];
   const q = filterQuery();
+  renderChips();
   q.set("limit", 25); q.set("include_total", true);
-  const cur = pages[pages.length - 1];
+  const cur = list.cursor(reset);
   if (cur) q.set("cursor", cur);
-  const r = await api("/v1/webhooks?" + q);
-  const rows = r.items.map((x) => h("tr", { class: "click", onclick: () => openDetail(x.key) },
-    h("td", {}, x.key, x.terminal ? h("span", { class: "chip", title: "estado terminal: novos PUTs diferentes são ignorados" }, "terminal") : null),
+  const r = await api("/v1/webhooks?" + q, { signal: fresh("list") });
+  fill($("list"), r.items, (x) => h("tr", { class: "click", onclick: () => openDetail(x.key) },
+    h("td", { class: "mono" }, x.key, x.terminal ? h("span", { class: "chip", title: "estado terminal: novos PUTs diferentes são ignorados" }, "terminal") : null),
     h("td", {}, x.user_id || "—"),
-    h("td", { class: "sit " + (SIT_CLASS[x.situation] || "") }, (SIT[x.situation] || x.situation) + (x.in_flight ? " ↗" : "")),
+    h("td", {}, sit(x.situation), x.in_flight ? h("span", { class: "muted", title: "em trânsito agora" }, " ↗") : null),
     h("td", { class: "num" }, x.revision), h("td", { class: "num" }, x.attempts),
     h("td", {}, x.host), h("td", { class: "err", title: x.last_error || "" }, x.last_error || ""),
-    h("td", {}, x.status === "pending" ? when(x.next_attempt_at) : when(x.finished_at)), h("td", {}, when(x.updated_at))));
-  $("list").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 9, class: "empty" }, "Nenhum webhook com esses filtros."))]));
+    h("td", {}, x.status === "pending" ? when(x.next_attempt_at) : when(x.finished_at)), h("td", {}, when(x.updated_at))),
+    9, "Nenhum webhook com esses filtros.");
   $("total").textContent = r.total ?? "";
-  $("page").textContent = `página ${pages.length}` + (r.total !== null ? ` de ${Math.max(1, Math.ceil(r.total / 25))}` : "");
-  $("prev").disabled = pages.length === 1;
-  $("next").disabled = !r.next_cursor;
-  $("next").onclick = () => { pages.push(r.next_cursor); loadList(false); };
+  list.show(r);
 }
-$("prev").onclick = () => { if (pages.length > 1) { pages.pop(); loadList(false); } };
 function describeFilter() {
   const q = filterQuery(); q.delete("updated_after");
   return q.toString().replaceAll("&", ", ").replaceAll("=", ": ") || "(sem filtro)";
 }
-function msg(text) { $("a-msg").textContent = text; }
-$("a-retry").onclick = async () => {
-  try { const q = filterQuery(); q.delete("status"); q.delete("situation"); q.set("status", "pending");
-    const r = await post("/v1/bulk/retry?" + q); msg(r.updated + " pendente(s) antecipada(s)."); refresh(); loadList(true); }
-  catch (e) { msg("erro: " + e.message); }
-};
-$("a-abort").onclick = async () => {
-  try {
-    const q = filterQuery(); q.delete("status"); q.delete("situation");
-    const dry = await post("/v1/bulk/abort?" + q + "&dry_run=true");
-    if (!dry.matched) { msg("Nenhuma pendente com esse filtro."); return; }
-    const note = prompt(`Abortar ${dry.matched} pendente(s) do filtro ${describeFilter()}?\nNota para a auditoria (opcional):`, "");
-    if (note === null) return;
-    const r = await post("/v1/bulk/abort?" + q, { note: note || null });
-    msg(r.aborted + " abortada(s). Reative uma delas pelo detalhe, se preciso."); refresh(); loadList(true);
-  } catch (e) { msg("erro: " + e.message); }
-};
+function afterChange() { refresh(); loadList(true).catch(showError); }
+on("a-retry", async () => {
+  const q = filterQuery(); q.delete("status"); q.delete("situation"); q.set("status", "pending");
+  const r = await post("/v1/bulk/retry?" + q);
+  toast(r.updated + " pendente(s) antecipada(s)."); afterChange();
+});
+on("a-abort", async () => {
+  const q = filterQuery(); q.delete("status"); q.delete("situation");
+  const dry = await post("/v1/bulk/abort?" + q + "&dry_run=true");
+  if (!dry.matched) { toast("Nenhuma pendente com esse filtro."); return; }
+  const ok = await ask({ title: `Abortar ${dry.matched} pendente(s)?`, text: `Filtro: ${describeFilter()}\nDá para reativar uma delas pelo detalhe, se preciso.`,
+    ok: "Abortar", danger: true, note: true });
+  if (!ok) return;
+  const r = await post("/v1/bulk/abort?" + q, { note: ok.note });
+  toast(r.aborted + " abortada(s)."); afterChange();
+});
 async function download(path, opts, name) {
   const res = await raw(path, opts);
   const blob = await res.blob();
   const a = h("a", { href: URL.createObjectURL(blob), download: name });
   document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
   return { lines: (await blob.text()).split("\n").filter(Boolean).length, next: res.headers.get("x-next-cursor") };
 }
 const stamp = () => new Date().toISOString().replace(/[:.]/g, "-");
-async function downloadCsv(path, name, out) {
-  try { const r = await download(path, {}, `mensageiro-${name}-${stamp()}.csv`);
-    out(`${Math.max(0, r.lines - 1)} linha(s) em CSV` + (r.next ? " (há mais: refine o filtro ou use a API com cursor)." : ".")); }
-  catch (e) { out("erro: " + e.message); }
+const more = (r) => r.next ? " Há mais: refine o filtro ou use a API com cursor." : "";
+async function downloadCsv(path, name) {
+  const r = await download(path, {}, `mensageiro-${name}-${stamp()}.csv`);
+  toast(`${Math.max(0, r.lines - 1)} linha(s) em CSV.` + more(r));
 }
-$("a-csv").onclick = () => { const q = filterQuery(); q.set("format", "csv"); q.set("limit", 5000); downloadCsv("/v1/webhooks?" + q, "webhooks", msg); };
-$("a-report").onclick = () => {
+on("a-csv", () => { const q = filterQuery(); q.set("format", "csv"); q.set("limit", 5000); return downloadCsv("/v1/webhooks?" + q, "webhooks"); });
+on("a-report", () => {
   const q = new URLSearchParams({ since: Date.now() - 7 * 86400000, kinds: "expired,aborted,exported,ignored", format: "csv", limit: 10000 });
   if ($("f-user").value.trim()) q.set("user_id", $("f-user").value.trim());
-  downloadCsv("/v1/reports/failures?" + q, "falhas-7d", msg);
-};
-$("a-export").onclick = async () => {
-  try { const r = await download("/v1/export?" + filterQuery() + "&limit=5000", {}, `mensageiro-export-${stamp()}.ndjson`);
-    msg(`${r.lines} requisição(ões) exportada(s)` + (r.next ? " (há mais: refine o filtro ou use a API com cursor)." : ".")); }
-  catch (e) { msg("erro: " + e.message); }
-};
-$("a-handoff").onclick = async () => {
-  const note = prompt(`Exportar e TIRAR DA FILA as pendentes/expiradas do filtro ${describeFilter()}?\nO envio passa a ser do processo externo. Nota (opcional):`, "");
-  if (note === null) return;
-  try { const r = await download("/v1/export/handoff?" + filterQuery() + "&limit=5000",
-      { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ note: note || null }) }, `mensageiro-handoff-${stamp()}.ndjson`);
-    msg(`${r.lines} requisição(ões) transferida(s).`); refresh(); loadList(true); }
-  catch (e) { msg("erro: " + e.message); }
-};
-async function act(key, path, method, confirmMsg) {
-  if (confirmMsg && !confirm(confirmMsg)) return;
-  try { await api("/v1/webhooks/" + encodeURIComponent(key) + path, { method }); await openDetail(key); refresh(); loadList(true); }
-  catch (e) { alert(e.message); }
+  return downloadCsv("/v1/reports/failures?" + q, "falhas-7d");
+});
+on("a-export", async () => {
+  const r = await download("/v1/export?" + filterQuery() + "&limit=5000", {}, `mensageiro-export-${stamp()}.ndjson`);
+  toast(`${r.lines} requisição(ões) exportada(s).` + more(r));
+});
+on("a-handoff", async () => {
+  const ok = await ask({ title: "Exportar e tirar da fila?", text: `Filtro: ${describeFilter()}\nAs pendentes e expiradas saem da fila; o envio passa a ser do processo externo.`,
+    ok: "Exportar e assumir", danger: true, note: true });
+  if (!ok) return;
+  const r = await download("/v1/export/handoff?" + filterQuery() + "&limit=5000",
+    { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ note: ok.note }) }, `mensageiro-handoff-${stamp()}.ndjson`);
+  toast(`${r.lines} requisição(ões) transferida(s).` + more(r)); afterChange();
+});
+async function act(key, path, method, confirm) {
+  if (confirm && !(await ask(confirm))) return;
+  await api("/v1/webhooks/" + encodeURIComponent(key) + path, { method });
+  toast("Feito."); await openDetail(key); afterChange();
 }
 async function openDetail(key) {
-  const d = await api("/v1/webhooks/" + encodeURIComponent(key) + "?attempts=50");
-  const field = (k, v) => [h("dt", {}, k), h("dd", {}, v === null || v === undefined || v === "" ? "—" : v)];
-  const drawer = $("drawer");
+  const d = await api("/v1/webhooks/" + encodeURIComponent(key) + "?attempts=50", { signal: fresh("detail") });
   const reopen = (d.status === "expired" || d.status === "cancelled") && d.payload !== null;
-  drawer.replaceChildren(
-    h("div", { class: "row" }, h("h2", { style: "margin:0;flex:1" }, d.key), h("button", { onclick: () => drawer.classList.remove("open") }, "Fechar")),
-    h("div", { class: "row write", style: "margin:12px 0" },
+  const table = (head, items, row) => h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, head.map((t) => h("th", {}, t)))), h("tbody", {}, items.map(row))));
+  openDrawer(d.key, [copyButton(d.key, "Copiar chave")],
+    h("div", { class: "row write", style: "margin-top:14px" },
       d.status === "pending" ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST") }, "Tentar agora") : null,
-      reopen ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST", "Reativar com o mesmo webhook-id e prazo novo?") }, "Reativar") : null,
-      d.status === "delivered" && d.payload !== null ? h("button", { onclick: () => act(d.key, "/replay", "POST", "Reenviar a revisão entregue com nova identidade de mensagem?") }, "Reenviar (replay)") : null,
-      d.status === "pending" ? h("button", { class: "danger", onclick: () => act(d.key, "", "DELETE", "Cancelar esta solicitação?") }, "Cancelar") : null),
+      reopen ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST", { title: "Reativar?", text: "Mesmo webhook-id e prazo novo.", ok: "Reativar" }) }, "Reativar") : null,
+      d.status === "delivered" && d.payload !== null ? h("button", { onclick: () => act(d.key, "/replay", "POST", { title: "Reenviar (replay)?", text: "Reenvia a revisão entregue com nova identidade de mensagem.", ok: "Reenviar" }) }, "Reenviar (replay)") : null,
+      d.status === "pending" ? h("button", { class: "danger", onclick: () => act(d.key, "", "DELETE", { title: "Cancelar esta solicitação?", ok: "Cancelar solicitação", danger: true }) }, "Cancelar") : null),
     h("dl", {},
-      field("situação", SIT[d.situation] || d.situation), field("user_id", d.user_id),
+      field("situação", sit(d.situation)), field("user_id", d.user_id),
       field("terminal", d.terminal ? "sim: PUTs com conteúdo diferente são ignorados" : "não"),
       field("revisão", d.revision), field("source_version", d.source_version), field("message_id", d.message_id),
       field("replay da revisão", d.replay_of_revision), field("evento", d.event), field("destino", d.url),
-      field("labels", Object.entries(d.labels).map(([k, v]) => h("span", { class: "chip" }, k + "=" + v))),
+      field("labels", Object.entries(d.labels).map(([k, v]) => h("span", { class: "chip", style: "margin:0 4px 0 0" }, k + "=" + v))),
       field("tentativas", d.attempts), field("próxima tentativa", d.status === "pending" ? dt(d.next_attempt_at) + " (" + when(d.next_attempt_at) + ")" : null),
       field("expira", d.status === "pending" ? dt(d.expires_at) + " (" + when(d.expires_at) + ")" : null),
       field("último status HTTP", d.last_status_code), field("último erro", d.last_error),
       field("revisão criada", dt(d.revision_created_at)), field("criado", dt(d.created_at)), field("finalizado", dt(d.finished_at)),
-      field("política", JSON.stringify(d.delivery))),
+      field("política", h("code", {}, JSON.stringify(d.delivery)))),
     h("h3", {}, "Payload atual"), h("pre", {}, d.payload === null ? "(removido pela retenção)" : JSON.stringify(d.payload, null, 2)),
     h("h3", {}, "Tentativas"),
-    d.attempt_log.length ? h("table", {}, h("thead", {}, h("tr", {}, ["#", "rev", "início", "ms", "HTTP", "resultado", "erro"].map((t) => h("th", {}, t)))),
-      h("tbody", {}, d.attempt_log.map((a) => h("tr", {}, h("td", {}, a.attempt), h("td", {}, a.revision), h("td", {}, dt(a.started_at)),
-        h("td", {}, a.duration_ms), h("td", {}, a.status_code ?? "—"),
-        h("td", { class: a.outcome === "delivered" ? "ok" : (a.outcome === "failed" ? "critical" : "muted") }, a.outcome),
-        h("td", { title: a.response_excerpt || "" }, a.error || ""))))) : h("div", { class: "empty" }, "Sem tentativas registradas."),
+    d.attempt_log.length ? table(["#", "rev", "início", "ms", "HTTP", "resultado", "erro"], d.attempt_log, (a) => h("tr", {},
+      h("td", {}, a.attempt), h("td", {}, a.revision), h("td", {}, dt(a.started_at)),
+      h("td", {}, a.duration_ms), h("td", {}, a.status_code ?? "—"),
+      h("td", { class: a.outcome === "delivered" ? "ok" : (a.outcome === "failed" ? "critical" : "muted") }, a.outcome),
+      h("td", { title: a.response_excerpt || "" }, a.error || ""))) : h("p", { class: "muted" }, "Sem tentativas registradas."),
     h("h3", {}, "Revisões"),
-    h("table", {}, h("thead", {}, h("tr", {}, ["rev", "tipo", "source_version", "criada", "resultado"].map((t) => h("th", {}, t)))),
-      h("tbody", {}, d.revisions.map((r) => h("tr", {}, h("td", {}, r.revision, r.terminal ? h("span", { class: "chip" }, "terminal") : null), h("td", {}, r.kind), h("td", {}, r.source_version ?? "—"),
-        h("td", {}, dt(r.created_at)), h("td", {}, r.outcome || "em aberto"))))),
-  );
-  drawer.classList.add("open");
+    table(["rev", "tipo", "source_version", "criada", "resultado"], d.revisions, (r) => h("tr", {},
+      h("td", {}, r.revision, r.terminal ? h("span", { class: "chip" }, "terminal") : null), h("td", {}, r.kind), h("td", {}, r.source_version ?? "—"),
+      h("td", {}, dt(r.created_at)), h("td", {}, r.outcome || "em aberto"))));
+  openKey = d.key; saveState();
 }
 // ------------------------------------------------------------------ ignorados
-let ipages = [null];
+const ilist = new Pager("i-", loadIgnored);
 async function loadIgnored(reset) {
-  if (reset) ipages = [null];
   const q = ignoredQuery(true);
   q.set("limit", 25); q.set("include_total", true);
-  const cur = ipages[ipages.length - 1]; if (cur) q.set("cursor", cur);
-  const r = await api("/v1/ignored?" + q);
-  const rows = r.items.map((x) => h("tr", {},
-    h("td", {}, when(x.last_seen_at)), h("td", { class: "click", onclick: () => openIgnored(x.id) }, x.key), h("td", {}, x.user_id || "—"),
+  const cur = ilist.cursor(reset); if (cur) q.set("cursor", cur);
+  const r = await api("/v1/ignored?" + q, { signal: fresh("ignored") });
+  fill($("ignored"), r.items, (x) => h("tr", {},
+    h("td", {}, when(x.last_seen_at)), h("td", { class: "click mono", onclick: () => openIgnored(x.id) }, x.key), h("td", {}, x.user_id || "—"),
     h("td", {}, REASON[x.reason] || x.reason), h("td", { class: "err", title: x.detail || "" }, x.detail || ""),
     h("td", { class: "num" }, x.repeat_count),
-    h("td", { class: x.status === "ignored" ? "warning" : "muted" }, { ignored: "aguardando", released: "liberado (rev " + x.release_revision + ")", dismissed: "descartado" }[x.status]),
+    h("td", {}, h("span", { class: "sit " + (x.status === "ignored" ? "warning" : "") },
+      { ignored: "aguardando", released: "liberado (rev " + x.release_revision + ")", dismissed: "descartado" }[x.status])),
     h("td", { class: "actions-cell write" }, x.status === "ignored" ? [
-      h("button", { class: "primary", onclick: () => resolveIgnored(x, "release") }, "Liberar"), " ",
-      h("button", { onclick: () => resolveIgnored(x, "dismiss") }, "Descartar")] : null)));
-  $("ignored").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 8, class: "empty" }, "Nenhum pedido ignorado com esses filtros."))]));
-  $("i-page").textContent = `página ${ipages.length}` + (r.total !== null ? ` de ${Math.max(1, Math.ceil(r.total / 25))} · ${r.total} no total` : "");
-  $("i-prev").disabled = ipages.length === 1; $("i-next").disabled = !r.next_cursor;
-  $("i-next").onclick = () => { ipages.push(r.next_cursor); loadIgnored(false); };
+      h("button", { class: "small primary", onclick: () => resolveIgnored(x, "release") }, "Liberar"), " ",
+      h("button", { class: "small", onclick: () => resolveIgnored(x, "dismiss") }, "Descartar")] : null)),
+    8, "Nenhum pedido ignorado com esses filtros.");
+  ilist.show(r, r.total !== null ? ` · ${r.total} no total` : "");
 }
-$("i-prev").onclick = () => { if (ipages.length > 1) { ipages.pop(); loadIgnored(false); } };
 function ignoredQuery(withStatus) {
   const q = new URLSearchParams();
   if (withStatus && $("i-status").value) q.set("status", $("i-status").value);
@@ -628,147 +825,131 @@ function ignoredQuery(withStatus) {
   if ($("i-key").value.trim()) q.set("key_prefix", $("i-key").value.trim());
   return q;
 }
-const imsg = (text) => { $("i-msg").textContent = text; };
-$("i-csv").onclick = () => { const q = ignoredQuery(true); q.set("format", "csv"); q.set("limit", 5000); downloadCsv("/v1/ignored?" + q, "ignorados", imsg); };
+on("i-csv", () => { const q = ignoredQuery(true); q.set("format", "csv"); q.set("limit", 5000); return downloadCsv("/v1/ignored?" + q, "ignorados"); });
 async function resolveAll(action) {
   const q = ignoredQuery(false);
-  if (![...q.keys()].length) { imsg("Filtre por user_id, motivo ou prefixo da chave antes de agir em lote."); return; }
-  try {
-    const dry = await post(`/v1/ignored/${action}?${q}&dry_run=true`);
-    if (!dry.matched) { imsg("Nenhum pedido aguardando revisão com esse filtro."); return; }
-    const what = action === "release" ? "LIBERAR (viram novas revisões e serão enviados, do mais antigo para o mais novo)" : "DESCARTAR (ignorar estava certo)";
-    const note = prompt(`${what} ${dry.matched} pedido(s) do filtro ${q.toString().replaceAll("&", ", ").replaceAll("=", ": ")}?\nNota para a auditoria (opcional):`, "");
-    if (note === null) return;
-    const r = await post(`/v1/ignored/${action}?${q}`, { note: note || null });
-    imsg(action === "release" ? `${r.released} liberado(s), ${r.changed} com nova revisão.` : `${r.dismissed} descartado(s).`);
-    loadIgnored(true); refresh();
-  } catch (e) { imsg("erro: " + e.message); }
+  if (![...q.keys()].length) { toast("Filtre por user_id, motivo ou prefixo da chave antes de agir em lote.", "err"); return; }
+  const dry = await post(`/v1/ignored/${action}?${q}&dry_run=true`);
+  if (!dry.matched) { toast("Nenhum pedido aguardando revisão com esse filtro."); return; }
+  const filter = q.toString().replaceAll("&", ", ").replaceAll("=", ": ");
+  const ok = action === "release"
+    ? await ask({ title: `Liberar ${dry.matched} pedido(s)?`, text: `Filtro: ${filter}\nViram novas revisões e serão enviados, do mais antigo para o mais novo.`, ok: "Liberar", note: true })
+    : await ask({ title: `Descartar ${dry.matched} pedido(s)?`, text: `Filtro: ${filter}\nIgnorar estava certo.`, ok: "Descartar", note: true });
+  if (!ok) return;
+  const r = await post(`/v1/ignored/${action}?${q}`, { note: ok.note });
+  toast(action === "release" ? `${r.released} liberado(s), ${r.changed} com nova revisão.` : `${r.dismissed} descartado(s).`);
+  loadIgnored(true).catch(showError); refresh();
 }
-$("i-release-all").onclick = () => resolveAll("release");
-$("i-dismiss-all").onclick = () => resolveAll("dismiss");
+on("i-release-all", () => resolveAll("release"));
+on("i-dismiss-all", () => resolveAll("dismiss"));
 async function resolveIgnored(x, action) {
-  const text = action === "release"
-    ? `Liberar o pedido ignorado de ${x.key}? Ele vira uma nova revisão e será enviado.\nNota (opcional):`
-    : `Descartar (ignorar estava certo) o pedido de ${x.key}?\nNota (opcional):`;
-  const note = prompt(text, ""); if (note === null) return;
-  try { await post(`/v1/ignored/${x.id}/${action}`, { note: note || null }); loadIgnored(true); refresh(); }
-  catch (e) { alert(e.message); }
+  const ok = action === "release"
+    ? await ask({ title: "Liberar o pedido ignorado?", text: `${x.key}\nEle vira uma nova revisão e será enviado.`, ok: "Liberar", note: true })
+    : await ask({ title: "Descartar o pedido?", text: `${x.key}\nIgnorar estava certo.`, ok: "Descartar", note: true });
+  if (!ok) return;
+  await post(`/v1/ignored/${x.id}/${action}`, { note: ok.note });
+  toast(action === "release" ? "Liberado." : "Descartado."); loadIgnored(true).catch(showError); refresh();
 }
 async function openIgnored(id) {
   const d = await api("/v1/ignored/" + id);
-  const field = (k, v) => [h("dt", {}, k), h("dd", {}, v === null || v === undefined || v === "" ? "—" : v)];
-  const drawer = $("drawer");
-  drawer.replaceChildren(
-    h("div", { class: "row" }, h("h2", { style: "margin:0;flex:1" }, "Ignorado #" + d.id), h("button", { onclick: () => drawer.classList.remove("open") }, "Fechar")),
-    h("div", { class: "row", style: "margin:12px 0" }, h("button", { onclick: () => { drawer.classList.remove("open"); openDetail(d.key); } }, "Ver a chave atual")),
-    h("dl", {}, field("chave", d.key), field("user_id", d.user_id), field("motivo", REASON[d.reason] || d.reason), field("detalhe", d.detail),
+  openDrawer("Ignorado #" + d.id, [h("button", { class: "small", onclick: () => openDetail(d.key) }, "Ver a chave atual")],
+    h("dl", {}, field("chave", h("span", { class: "mono" }, d.key)), field("user_id", d.user_id), field("motivo", REASON[d.reason] || d.reason), field("detalhe", d.detail),
       field("estado", d.status), field("revisão da chave quando ignorado", d.current_revision), field("source_version", d.source_version),
       field("terminal", d.terminal ? "sim" : "não"), field("destino", d.url), field("evento", d.event), field("repetições", d.repeat_count),
       field("recebido", dt(d.received_at)), field("visto por último", dt(d.last_seen_at)), field("resolvido", d.resolved_at ? dt(d.resolved_at) + " por " + d.resolved_by : null)),
     h("h3", {}, "Payload"), h("pre", {}, JSON.stringify(d.payload, null, 2)));
-  drawer.classList.add("open");
 }
 // ------------------------------------------------------------------ links compartilhados (D-44)
 async function loadShares() {
-  const r = await api("/v1/shares");
+  const r = await api("/v1/shares", { signal: fresh("shares") });
   $("sh-badge").textContent = r.items.length || "";
-  const rows = r.items.map((x) => h("tr", {},
+  fill($("shares"), r.items, (x) => h("tr", {},
     h("td", { class: "click", onclick: () => setList({ user: x.user_id }) }, x.user_id), h("td", {}, dt(x.created_at)),
-    h("td", {}, x.created_by), h("td", {}, x.last_used_at ? when(x.last_used_at) : "nunca"),
+    h("td", { class: "mono" }, x.created_by), h("td", {}, x.last_used_at ? when(x.last_used_at) : "nunca"),
     h("td", { class: "actions-cell write" },
-      h("button", { onclick: () => createShare(x.user_id, true) }, "Gerar novo"), " ",
-      h("button", { class: "danger", onclick: () => revokeShare(x.user_id) }, "Revogar"))));
-  $("shares").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 5, class: "empty" }, "Nenhum link ativo."))]));
+      h("button", { class: "small", onclick: () => createShare(x.user_id, true) }, "Gerar novo"), " ",
+      h("button", { class: "small danger", onclick: () => revokeShare(x.user_id) }, "Revogar"))),
+    5, "Nenhum link ativo.");
 }
 async function createShare(userId, exists) {
-  if (!userId) { alert("Informe o user_id do cliente."); return; }
-  if (exists === undefined) {
-    try { exists = (await api("/v1/shares")).items.some((x) => x.user_id === userId); } catch (e) { exists = false; }
-  }
-  const q = exists ? `Gerar um link novo para o cliente ${userId}? O link atual para de funcionar na hora.`
-    : `Gerar o link só leitura do painel do cliente ${userId}?`;
-  if (!confirm(q)) return;
-  try {
-    const d = await post("/v1/shares/" + encodeURIComponent(userId));
-    showShare(d); if (currentTab === "shares") loadShares();
-  } catch (e) { alert(e.message); }
+  if (exists === undefined) exists = (await api("/v1/shares")).items.some((x) => x.user_id === userId);
+  const ok = await ask(exists
+    ? { title: `Gerar um link novo para o cliente ${userId}?`, text: "O link atual para de funcionar na hora.", ok: "Gerar novo", danger: true }
+    : { title: `Gerar o link do cliente ${userId}?`, text: "Link só leitura do painel deste cliente.", ok: "Gerar link" });
+  if (!ok) return;
+  showShare(await post("/v1/shares/" + encodeURIComponent(userId)));
+  if (currentTab === "shares") loadShares().catch(showError);
 }
 async function revokeShare(userId) {
-  if (!confirm(`Revogar o link do cliente ${userId}? Quem tiver o link perde o acesso na hora.`)) return;
-  try { await raw("/v1/shares/" + encodeURIComponent(userId), { method: "DELETE" }); loadShares(); }
-  catch (e) { alert(e.message); }
+  if (!(await ask({ title: `Revogar o link do cliente ${userId}?`, text: "Quem tiver o link perde o acesso na hora.", ok: "Revogar", danger: true }))) return;
+  await raw("/v1/shares/" + encodeURIComponent(userId), { method: "DELETE" });
+  toast("Link revogado."); loadShares().catch(showError);
 }
 function showShare(d) {
   const iframe = `<iframe src="${d.url}" style="width:100%;height:720px;border:0" loading="lazy" referrerpolicy="no-referrer" title="Entregas de webhooks"></iframe>`;
-  const copy = (text) => h("button", { onclick: (e) => { navigator.clipboard.writeText(text).then(() => { e.target.textContent = "copiado"; }); } }, "Copiar");
-  const drawer = $("drawer");
-  drawer.replaceChildren(
-    h("div", { class: "row" }, h("h2", { style: "margin:0;flex:1" }, "Link do cliente " + d.user_id), h("button", { onclick: () => drawer.classList.remove("open") }, "Fechar")),
-    h("p", { class: "muted" }, d.replaced ? "O link anterior deste cliente parou de funcionar. " : "",
+  openDrawer("Link do cliente " + d.user_id, [],
+    h("p", { class: "muted", style: "margin-top:14px" }, d.replaced ? "O link anterior deste cliente parou de funcionar. " : "",
       "Este é o único momento em que o link completo aparece: copie e envie ao cliente (ou guarde na origem)."),
-    h("h3", {}, "Link"), h("pre", {}, d.url), h("div", { class: "row" }, copy(d.url), h("a", { href: d.url, target: "_blank", rel: "noreferrer" }, "abrir")),
-    h("h3", {}, "Iframe"), h("pre", {}, iframe), copy(iframe),
+    h("h3", {}, "Link"), h("pre", {}, d.url), h("div", { class: "row" }, copyButton(d.url), h("a", { href: d.url, target: "_blank", rel: "noreferrer" }, "abrir")),
+    h("h3", {}, "Iframe"), h("pre", {}, iframe), copyButton(iframe),
     h("p", { class: "muted" }, "Opções na URL: ?tema=escuro|claro e ?atualizar=60 (segundos). Quem pode incorporar: MENSAGEIRO_SHARE_FRAME_ANCESTORS."));
-  drawer.classList.add("open");
 }
-$("a-share").onclick = () => { const u = $("f-user").value.trim(); if (!u) { msg("Filtre por um user_id para compartilhar o painel dele."); return; } createShare(u); };
-$("s-create").onclick = () => createShare($("s-user").value.trim());
+on("a-share", () => {
+  const u = $("f-user").value.trim();
+  if (!u) { toast("Filtre por um user_id para compartilhar o painel dele.", "err"); return; }
+  return createShare(u);
+});
+on("s-form", (e) => { e.preventDefault(); return createShare($("s-user").value.trim()); }, "submit");
 // ------------------------------------------------------------------ bloqueios (D-51)
 async function loadBans() {
-  const r = await api("/v1/bans");
+  const r = await api("/v1/bans", { signal: fresh("bans") });
   $("ban-badge").textContent = (r.items.length + r.watching.length) || "";
   const hours = Math.round(r.window_seconds / 360) / 10;
   $("ban-limit").textContent = r.enabled ? `${r.max_failures} tentativas em ${hours} h` : "automático desligado (MENSAGEIRO_AUTH_BAN_MAX_FAILURES=0); o manual vale";
-  const watch = r.watching.map((x) => h("tr", {},
-    h("td", {}, dt(x.last_at)), h("td", {}, x.ip),
+  fill($("watching"), r.watching, (x) => h("tr", {},
+    h("td", {}, dt(x.last_at)), h("td", { class: "mono" }, x.ip),
     h("td", { class: "num" }, x.ban_at ? `${x.failures}/${x.ban_at}` : `${x.failures} (isento)`),
     h("td", {}, dt(x.first_at)), h("td", {}, x.last_route || ""),
-    h("td", { class: "muted", title: x.user_agent || "" }, x.user_agent || ""),
+    h("td", { class: "muted err", title: x.user_agent || "" }, x.user_agent || ""),
     h("td", { class: "actions-cell write" },
-      x.exempt ? null : h("button", { onclick: () => banNow(x.ip) }, "Banir agora"),
-      h("button", { onclick: () => forget(x.ip) }, "Dispensar"))));
-  $("watching").replaceChildren(...(watch.length ? watch : [h("tr", {}, h("td", { colspan: 7, class: "empty" }, "Nenhum IP com token inválido na janela."))]));
-  const rows = r.items.map((x) => h("tr", {},
-    h("td", {}, dt(x.banned_at)), h("td", {}, x.ip), h("td", { class: "num" }, x.failures),
-    h("td", {}, x.last_route || ""), h("td", { class: "muted", title: x.user_agent || "" }, x.user_agent || ""),
-    h("td", { class: "actions-cell write" }, h("button", { onclick: () => unban(x.ip) }, "Remover banimento"))));
-  const empty = "Nenhum IP banido.";
-  $("bans").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 6, class: "empty" }, empty))]));
+      x.exempt ? null : h("button", { class: "small danger", onclick: () => banNow(x.ip) }, "Banir agora"), " ",
+      h("button", { class: "small", onclick: () => dropBan(x.ip, `Tirar ${x.ip} da observação?`, "A contagem recomeça do zero.", "Dispensar") }, "Dispensar"))),
+    7, "Nenhum IP com token inválido na janela.");
+  fill($("bans"), r.items, (x) => h("tr", {},
+    h("td", {}, dt(x.banned_at)), h("td", { class: "mono" }, x.ip), h("td", { class: "num" }, x.failures),
+    h("td", {}, x.last_route || ""), h("td", { class: "muted err", title: x.user_agent || "" }, x.user_agent || ""),
+    h("td", { class: "actions-cell write" }, h("button", { class: "small",
+      onclick: () => dropBan(x.ip, `Remover o banimento de ${x.ip}?`, "Se o token dele continuar errado, ele volta a ser banido.", "Remover banimento") }, "Remover banimento"))),
+    6, "Nenhum IP banido.");
 }
 async function banNow(ip) {
-  if (!confirm(`Banir ${ip} agora? Ele recebe 403 em tudo até alguém remover o banimento.`)) return;
-  try { await raw("/v1/bans/" + encodeURIComponent(ip), { method: "POST" }); loadBans(); }
-  catch (e) { alert(e.message); }
+  if (!(await ask({ title: `Banir ${ip} agora?`, text: "Ele recebe 403 em tudo até alguém remover o banimento.", ok: "Banir", danger: true }))) return;
+  await raw("/v1/bans/" + encodeURIComponent(ip), { method: "POST" });
+  toast(ip + " banido."); loadBans().catch(showError);
 }
-async function forget(ip) {
-  if (!confirm(`Tirar ${ip} da observação? A contagem recomeça do zero.`)) return;
-  try { await raw("/v1/bans/" + encodeURIComponent(ip), { method: "DELETE" }); loadBans(); }
-  catch (e) { alert(e.message); }
-}
-async function unban(ip) {
-  if (!confirm(`Remover o banimento de ${ip}? Se o token dele continuar errado, ele volta a ser banido.`)) return;
-  try { await raw("/v1/bans/" + encodeURIComponent(ip), { method: "DELETE" }); loadBans(); }
-  catch (e) { alert(e.message); }
+async function dropBan(ip, title, text, ok) {  // dispensar da observação e remover banimento: mesma chamada
+  if (!(await ask({ title, text, ok }))) return;
+  await raw("/v1/bans/" + encodeURIComponent(ip), { method: "DELETE" });
+  toast("Feito."); loadBans().catch(showError);
 }
 // ------------------------------------------------------------------ auditoria
-let upages = [null];
+const ulist = new Pager("u-", loadAudit);
 async function loadAudit(reset) {
-  if (reset) upages = [null];
-  const q = new URLSearchParams({ limit: 25 }); const cur = upages[upages.length - 1]; if (cur) q.set("cursor", cur);
-  const r = await api("/v1/audit?" + q);
-  const rows = r.items.map((x) => h("tr", {}, h("td", {}, dt(x.at)), h("td", {}, x.actor), h("td", {}, x.action),
-    h("td", { class: "err", title: x.target || "" }, x.target || ""), h("td", { class: "num" }, x.count), h("td", {}, x.note || "")));
-  $("audit").replaceChildren(...(rows.length ? rows : [h("tr", {}, h("td", { colspan: 6, class: "empty" }, "Nenhuma ação administrativa registrada."))]));
-  $("u-page").textContent = "página " + upages.length;
-  $("u-prev").disabled = upages.length === 1; $("u-next").disabled = !r.next_cursor;
-  $("u-next").onclick = () => { upages.push(r.next_cursor); loadAudit(false); };
+  const q = new URLSearchParams({ limit: 25 }); const cur = ulist.cursor(reset); if (cur) q.set("cursor", cur);
+  const r = await api("/v1/audit?" + q, { signal: fresh("audit") });
+  fill($("audit"), r.items, (x) => h("tr", {}, h("td", {}, dt(x.at)), h("td", { class: "mono" }, x.actor), h("td", {}, x.action),
+    h("td", { class: "err", title: x.target || "" }, x.target || ""), h("td", { class: "num" }, x.count), h("td", {}, x.note || "")),
+    6, "Nenhuma ação administrativa registrada.");
+  ulist.show(r);
 }
-$("u-prev").onclick = () => { if (upages.length > 1) { upages.pop(); loadAudit(false); } };
-$("u-csv").onclick = () => downloadCsv("/v1/audit?format=csv&limit=5000", "auditoria", () => {});
+on("u-csv", () => downloadCsv("/v1/audit?format=csv&limit=5000", "auditoria"));
 // ------------------------------------------------------------------ abas e ciclo
+const TABS = ["webhooks", "ignored", "shares", "bans", "audit"];
 function showTab(name) {
-  document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-  ["webhooks", "ignored", "shares", "bans", "audit"].forEach((t) => $("tab-" + t).hidden = t !== name);
+  document.querySelectorAll(".tabs button").forEach((b) => {
+    b.classList.toggle("active", b.dataset.tab === name); b.setAttribute("aria-selected", b.dataset.tab === name);
+  });
+  TABS.forEach((t) => $("tab-" + t).hidden = t !== name);
   if (name === "ignored") loadIgnored(true).catch(showError);
   if (name === "shares") loadShares().catch(showError);
   if (name === "bans") loadBans().catch(showError);
@@ -776,12 +957,23 @@ function showTab(name) {
   currentTab = name; saveState();
 }
 document.querySelectorAll(".tabs button").forEach((b) => b.onclick = () => showTab(b.dataset.tab));
+// Atualização: saúde, alertas e grupos a cada 10 s, uma por vez; o relógio de "atualizado há" só mexe no texto.
+let lastOk = 0, nextAt = 0, refreshing = false, failed = "";
 async function refresh() {
-  try { await Promise.all([loadSummary(), loadGroups()]); } catch (e) { if (e.message !== "401") $("meta").textContent = "erro: " + e.message; }
+  if (refreshing) return;
+  refreshing = true; nextAt = Date.now() + 10000;
+  try { await Promise.all([loadSummary(), loadGroups()]); lastOk = Date.now(); failed = ""; }
+  catch (e) { if (e.name !== "AbortError" && e.message !== "401") failed = "falha ao atualizar: " + e.message; }
+  finally { refreshing = false; tick(); }
+}
+function tick() {
+  const ago = $("ago");
+  ago.className = failed ? "critical" : "muted";
+  ago.textContent = failed || (lastOk ? "atualizado há " + age((Date.now() - lastOk) / 1000) : "");
 }
 async function start() {
   $("login").hidden = true; $("app").hidden = false;
-  const tab = loadState();
+  const state = loadState();
   try {
     const me = await api("/v1/whoami");
     document.body.classList.toggle("readonly", !me.can_write); $("role").hidden = me.can_write;
@@ -789,29 +981,41 @@ async function start() {
     loadBans().catch(() => {});
   } catch (e) { if (e.message === "401") return; }
   await refresh(); await loadList(true).catch(showError);
-  showTab(["ignored", "shares", "bans", "audit"].includes(tab) ? tab : "webhooks");
+  showTab(TABS.includes(state.tab) ? state.tab : "webhooks");
+  if (state.open) openDetail(state.open).catch(showError);
   if (timer) clearInterval(timer);
   // Aba escondida não consulta (cada consulta agrega o banco); ao voltar, atualiza uma vez.
-  timer = setInterval(() => { if ($("auto").checked && !document.hidden) refresh(); }, 10000);
+  timer = setInterval(() => { if (document.hidden) return; tick(); if ($("auto").checked && Date.now() >= nextAt) refresh(); }, 1000);
 }
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && timer && $("auto").checked) refresh();
 });
-$("enter").onclick = () => { token = $("token").value.trim(); store.setItem("mensageiro.token", token); start(); };
-$("token").addEventListener("keydown", (e) => { if (e.key === "Enter") $("enter").click(); });
+$("login-form").addEventListener("submit", (e) => {
+  e.preventDefault(); token = $("token").value.trim(); store.setItem("mensageiro.token", token); start();
+});
 $("logout").onclick = () => { store.removeItem("mensageiro.token"); token = ""; showLogin(); };
-$("refresh").onclick = () => { refresh(); loadList(true).catch(showError); };
-$("f-apply").onclick = () => { loadList(true).catch(showError); loadGroups().catch(showError); saveState(); };
+on("refresh", () => Promise.all([refresh(), loadList(true)]));
+$("f-apply").onclick = applyFilters;
 $("f-clear").onclick = () => setList({});
 $("i-apply").onclick = () => { loadIgnored(true).catch(showError); saveState(); };
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("drawer").classList.remove("open"); });
-Object.values(FIELDS).forEach((id) => $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("f-apply").click(); }));
-["g-by", "g-sort", "g-problems", "g-label"].forEach((id) => $(id).addEventListener("change", () => { loadGroups(); saveState(); }));
-["i-status", "i-reason"].forEach((id) => $(id).addEventListener("change", () => { loadIgnored(true); saveState(); }));
+Object.values(FIELDS).forEach((id) => $(id).addEventListener($(id).tagName === "SELECT" ? "change" : "keydown",
+  (e) => { if (e.type === "change" || e.key === "Enter") applyFilters(); }));
+["g-by", "g-sort", "g-problems", "g-label"].forEach((id) => $(id).addEventListener("change", () => { loadGroups().catch(showError); saveState(); }));
+["i-status", "i-reason"].forEach((id) => $(id).addEventListener("change", () => { loadIgnored(true).catch(showError); saveState(); }));
 ["i-user", "i-key"].forEach((id) => $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("i-apply").click(); }));
-window.addEventListener("hashchange", () => { if (!$("app").hidden) { const t = loadState(); loadList(true); loadGroups(); showTab(t); } });
+// Atalhos: "/" vai para a busca por chave, "r" atualiza (fora de campos de texto e de diálogos).
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey || e.altKey || $("app").hidden || document.querySelector("dialog[open]")) return;
+  if (["INPUT", "SELECT", "TEXTAREA"].includes(e.target.tagName)) return;
+  if (e.key === "/") { e.preventDefault(); if (currentTab !== "webhooks") showTab("webhooks"); $("f-key").focus(); }
+  else if (e.key === "r") { e.preventDefault(); $("refresh").click(); }
+});
+window.addEventListener("hashchange", () => {
+  if ($("app").hidden) return;
+  const state = loadState(); applyFilters(); showTab(TABS.includes(state.tab) ? state.tab : "webhooks");
+  if (state.open && state.open !== openKey) openDetail(state.open).catch(showError);
+});
 if (token) start(); else showLogin();
 </script>
 </body>
-
 </html>

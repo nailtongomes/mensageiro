@@ -35,13 +35,21 @@ await p.waitForTimeout(500);
 await p.evaluate(() => window.scrollTo(0, 0));  // página inteira: cabeçalho fixo no topo
 await p.screenshot({ path: `${out}/filtro-usuario.png`, fullPage: true });
 
+// Filtro ativo vira chip removível.
+const chips = await p.locator("#f-chips button").count();
+if (chips !== 1) errors.push("esperava 1 chip de filtro, veio " + chips);
+await p.locator("#f-chips button").first().click();
+await p.waitForTimeout(300);
+if ((await p.inputValue("#f-user")) !== "") errors.push("remover o chip não limpou o filtro");
 await p.click("#f-clear");
 await p.waitForTimeout(300);
 await p.evaluate(() => openDetail("107:5601"));
-await p.waitForSelector("#drawer.open");
+await p.waitForSelector("#drawer[open]");
 await p.waitForTimeout(300);
 await p.screenshot({ path: `${out}/detalhe.png` });
-await p.evaluate(() => document.getElementById("drawer").classList.remove("open"));
+if (!(await p.evaluate(() => location.hash.includes("open=107%3A5601")))) errors.push("detalhe aberto não foi para a URL");
+await p.keyboard.press("Escape");
+await p.waitForSelector("#drawer", { state: "hidden" });
 
 await p.click('.tabs button[data-tab="ignored"]');
 await p.selectOption("#i-status", "");
@@ -106,12 +114,15 @@ await sh.screenshot({ path: `${out}/compartilhado-iframe.png` });
 // Gerar o link pelo painel (D-48): filtro de user_id + "Compartilhar painel deste cliente…".
 await p.click('.tabs button[data-tab="webhooks"]');
 await p.evaluate(() => { document.getElementById("f-user").value = "103"; });
-p.once("dialog", (d) => d.accept());
 await p.click("#a-share");
-await p.waitForSelector("#drawer.open");
+await p.waitForSelector("#ask[open]");
+await p.waitForTimeout(200);
+await p.screenshot({ path: `${out}/confirmacao.png` });
+await p.click("#ask-ok");
+await p.waitForSelector("#drawer[open]");
 await p.waitForTimeout(300);
 await p.screenshot({ path: `${out}/compartilhar.png` });
-await p.evaluate(() => document.getElementById("drawer").classList.remove("open"));
+await p.click("#drawer-close");
 await p.click('.tabs button[data-tab="shares"]');
 await p.waitForSelector("#shares tr td");
 await p.waitForTimeout(300);
@@ -135,6 +146,33 @@ await p.waitForSelector("#watching tr td");
 await p.waitForTimeout(300);
 await p.evaluate(() => document.querySelector(".tabs").scrollIntoView({ block: "start" }));
 await p.screenshot({ path: `${out}/bloqueios.png` });
+
+// Liberar um ignorado pela caixa de confirmação, com nota; a nota chega à auditoria.
+await p.click('.tabs button[data-tab="ignored"]');
+await p.selectOption("#i-status", "ignored");
+await p.locator("#ignored button.primary").first().click();
+await p.waitForSelector("#ask[open]");
+await p.fill("#ask-note", "liberado pelo teste dos prints");
+await p.click("#ask-ok");
+await p.waitForSelector("#toast:popover-open");
+await p.click('.tabs button[data-tab="audit"]');
+await p.waitForSelector("#audit td:has-text('liberado pelo teste dos prints')");
+
+// Tema manual: o botão alterna e fica guardado no navegador.
+await p.click("#theme");
+const theme = await p.evaluate(() => [document.documentElement.dataset.theme, localStorage.getItem("mensageiro.tema")]);
+if (theme[0] !== "light" || theme[1] !== "light") errors.push("tema manual não aplicado: " + theme);
+
+// Celular: tabelas rolam na horizontal, sem estourar a página.
+const mctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
+await mctx.addInitScript((t) => window.localStorage.setItem("mensageiro.token", t), token);
+const m = await mctx.newPage();
+m.on("pageerror", (e) => errors.push(String(e)));
+m.on("console", (msg) => { if (msg.type() === "error") errors.push(msg.text()); });
+await ready(m);
+const overflow = await m.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+if (overflow > 0) errors.push(`página do celular estoura ${overflow}px na horizontal`);
+await m.screenshot({ path: `${out}/celular.png` });
 
 await browser.close();
 if (errors.length) {

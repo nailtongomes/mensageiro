@@ -11,6 +11,35 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.6.0] - 2026-12-07
+
+Painel mais simples e moderno (D-73). Só o frontend mudou: sem migration, sem mudança na API e
+nenhum arquivo Python do serviço alterado.
+
+### Adicionado
+
+- Confirmações em caixa de diálogo própria, no lugar de `confirm()`/`prompt()` do navegador: dizem
+  quantos itens a ação alcança (pelo `dry_run`), têm campo de nota para a auditoria e botão
+  vermelho nas ações destrutivas.
+- Aviso único de resultado (sucesso ou erro) para toda ação, por cima até da gaveta aberta.
+- Filtros ativos como chips removíveis; filtros menos usados em **Mais filtros**; seletores
+  aplicam na hora.
+- Detalhe do webhook numa gaveta modal (fundo escurecido, foco preso, `Esc` e clique fora fecham)
+  e no fragmento da URL (`#...&open=<chave>`): dá para mandar o link de um item (D-31).
+- Tema claro, escuro ou automático pelo botão do cabeçalho, guardado no navegador.
+- Atalhos `/` (busca por chave) e `r` (atualizar); "atualizado há N s" no cabeçalho.
+- Situação como selo colorido, chaves em fonte monoespaçada com botão de copiar, cabeçalho de
+  tabela fixo e rolagem horizontal das tabelas no celular.
+- Painel compartilhado com a mesma paleta e os mesmos selos (comportamento igual).
+
+### Corrigido
+
+- Trocar o filtro rápido podia mostrar o resultado da consulta anterior, que chegava por último.
+  Agora a consulta nova cancela a anterior.
+- Clicar num indicador sem ação mostrava um aviso de erro.
+- Botões de ação ficam desabilitados enquanto a ação roda (sem clique duplo em abortar ou
+  exportar).
+
 ## [1.5.0] - 2026-12-06
 
 Isolamento por destino (D-72, issue #24). Sem migration e sem mudança de contrato.
