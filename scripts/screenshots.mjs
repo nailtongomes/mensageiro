@@ -198,6 +198,17 @@ m.on("console", (msg) => { if (msg.type() === "error") errors.push(msg.text()); 
 await ready(m);
 const overflow = await m.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
 if (overflow > 0) errors.push(`página do celular estoura ${overflow}px na horizontal`);
+// Alerta com texto longo sem espaço (ex.: config_warning com nome de variável) quebra a linha.
+const alertOverflow = await m.evaluate(() => {
+  const long = "MENSAGEIRO_BLOCK_PRIVATE_DESTINATIONS=false".repeat(2);
+  const el = h("div", { class: "alert warning" }, h("b", {}, long), h("span", { class: "pill warning" }, "atenção"),
+    h("span", { class: "msg" }, long));
+  document.getElementById("alerts").append(el);
+  const extra = document.documentElement.scrollWidth - window.innerWidth;
+  el.remove();
+  return extra;
+});
+if (alertOverflow > 0) errors.push(`alerta com texto longo estoura ${alertOverflow}px no celular`);
 await m.screenshot({ path: `${out}/celular.png` });
 
 await browser.close();

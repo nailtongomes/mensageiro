@@ -676,12 +676,17 @@ class Analysis:
                 ]
         return {
             "tipo": kind,
+            # Os eventos são lidos na hora; o resumo pode ter até ANALYSIS_CACHE_SECONDS.
+            "gerado_em": _iso(now),
             "desde": _iso(since),
             "itens": items,
             "proximo_cursor": items[-1]["id"] if len(items) == limit else None,
         }
 
     # ------------------------------------------------------------ documento para a IA
+    def _cache_minutes(self) -> int:
+        return max(1, round(self.settings.analysis_cache_seconds / 60))
+
     def document(self, base: str, days: int) -> str:
         s = self.summary(days)
         _, _, end = self._day_bounds()
@@ -718,6 +723,10 @@ class Analysis:
             f"`dias` vai de 1 a {MAX_DAYS}. Os eventos vêm em páginas de até {PAGE_MAX} "
             "(`limite`); quando `proximo` não é nulo, abra esse endereço para a página seguinte. "
             "Instantes em milissegundos desde 1970 (UTC).",
+            "",
+            f"O resumo fica em cache por até {self._cache_minutes()} min e os eventos são lidos "
+            "na hora: as contagens podem diferir um pouco. Cada resposta traz `gerado_em`; "
+            "compare por ele.",
             "",
             "Campos das tentativas: `chave`, `rev`, `n` (número da tentativa), `destino`, "
             "`cliente`, `inicio`, `ms` (duração), `http`, `ok`, `resultado` (`delivered`, "

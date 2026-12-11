@@ -926,3 +926,39 @@ Só leitura: a classe não muda a política de retentativa (D-59 continua valend
 Também desta versão: `avg_delivery_lag_seconds` por grupo, `degraded_hosts` no resumo (só no modo
 `serve`, onde o worker está no mesmo processo), versão no cabeçalho do painel e o trecho da
 resposta do destino visível no detalhe.
+
+**D-75. Tudo em português, sem mistura de idiomas; i18n adiada.** Confirma a regra do
+`CLAUDE.md` ("documentação e mensagens em português") depois da revisão de testes da 1.7.0, que
+propôs painel e API em pt-BR e inglês. A produção é em português e ninguém pediu outro idioma;
+um catálogo de traduções tocaria ~300 textos do painel, 29 erros da API e os alertas persistidos
+(que exigiriam migration), com risco de regressão sem ganho medido. O problema real era a
+**mistura**: textos do FastAPI e do navegador em inglês no meio do português. Fica assim:
+
+- **Erros da API.** O `422` passa a ter o mesmo formato dos outros erros: `error:
+  "validation_error"` e `message` em uma linha (ex.: `parâmetro since: campo obrigatório`).
+  `detail` continua com a lista do FastAPI, mesma estrutura (`type`, `loc`, `msg`...), só o `msg`
+  traduzido (D-53). Tipo de erro desconhecido vira `valor inválido (<tipo>)`. No lote
+  (`/v1/webhooks:batch`), o item recusado ganha o mesmo `message`. Os textos padrão do Starlette
+  (`404` de rota inexistente, `405`) saem em português em `message` e `detail`. Os códigos em
+  `error` não mudam: quem quiser outro idioma traduz a partir deles.
+- **Painel.** Datas sempre em pt-BR, no fuso do navegador (o fuso aparece ao passar o mouse na
+  versão, e no rodapé do painel compartilhado). A validade do link de análise mostra também a
+  hora em UTC. Severidade, resultado da tentativa e tipo de revisão aparecem traduzidos; códigos
+  técnicos (`error_class`, ações da auditoria) continuam como códigos.
+- **Plural** nos alertas e no log ("1 webhook expirou").
+- **Pequenos da mesma revisão:** alerta com texto longo sem espaço quebra a linha no celular, em
+  vez de alargar a página; ícone embutido nos painéis e `GET /favicon.ico`; a página de link
+  inválido do painel compartilhado tem estilo e `lang`; "Aguardando (total)" deixa claro que
+  inclui as retentativas, e "Mais recentes" não repete o que já está em "Precisam de atenção";
+  os eventos do link de análise trazem `gerado_em`, e o documento avisa que o resumo pode estar
+  até `ANALYSIS_CACHE_SECONDS` atrás; o `scripts/backtest.py` explica o erro (link vencido,
+  serviço fora, pasta incompleta) e sai com código 1, em vez do traceback.
+- **Verificado, sem mudança:** `kill -9` de um worker com envios em andamento (PostgreSQL, 1 API
+  e 3 workers, 600 chaves). As reservas do worker morto voltaram em ~40 s (`TIMEOUT_SECONDS` +
+  `LEASE_MARGIN_SECONDS`) e todas as 600 foram entregues, com `attempts=1`, sem perda: a
+  tentativa interrompida não conta. A espera vista na revisão era a fila drenando nos workers que
+  sobraram. Documentado em `operacao.md`.
+- **Avaliado e não adotado:** banimento automático desligado por padrão (já recusado, D-58 e
+  D-68); encerrar a retentativa em `4xx` (decidir com o `scripts/backtest.py` sobre dados de
+  produção, cenário `encerrar_no_4xx`); mudar `MAX_RSS_MIB` (sem medição que mostre o teto);
+  aviso ao compartilhar um `user_id` sem entregas (mudaria a resposta de `POST /v1/shares`).

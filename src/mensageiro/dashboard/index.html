@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232f6feb'/%3E%3Cpath d='M7 10h18v12H7z' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='m7 10 9 7 9-7' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round'/%3E%3C/svg%3E">
 <title>mensageiro · painel</title>
 <style>
   /* D-26/D-73: um HTML só, sem build nem dependências; só recursos nativos de navegadores de 2025+. */
@@ -85,6 +86,8 @@
   .alert.critical { border-left-color: var(--crit); background: color-mix(in srgb, var(--crit) 6%, var(--panel)); }
   .alert.warning { border-left-color: var(--warn); background: color-mix(in srgb, var(--warn) 6%, var(--panel)); }
   .alert .msg { flex-basis: 100%; color: var(--text); }
+  /* Texto longo sem espaço (nome de variável, URL) quebra em vez de alargar a página no celular. */
+  .alert, .alert > * { min-width: 0; overflow-wrap: anywhere; }
 
   /* tabelas */
   table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
@@ -408,6 +411,10 @@ let timer = null;
 const SIT = { pending: "aguardando", retrying: "em retentativa", delivered: "entregue", "expired:ttl": "expirado (prazo)",
   "expired:max_attempts": "expirado (tentativas)", "expired:gone": "expirado (410 do destino)", "expired:undecryptable": "expirado (secret não decifra)", cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
 const SIT_CLASS = { pending: "pending", retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", "expired:gone": "critical", "expired:undecryptable": "critical" };
+const SEV = { critical: "crítico", warning: "atenção", ok: "ok" };
+const OUTCOME = { delivered: "entregue", failed: "falhou", superseded: "substituída", expired: "expirou", cancelled: "cancelada" };
+const KIND = { revision: "revisão", replay: "reenvio" };
+const IGN = { ignored: "aguardando", released: "liberado", dismissed: "descartado" };
 const REASON = { terminal: "chave já em estado terminal", spool_conflict: "spool: source_version antiga", spool_stale: "spool: mais antigo que a revisão atual", invalid: "inválido (rota de ingestão)" };
 
 // ------------------------------------------------------------------ utilidades
@@ -485,7 +492,11 @@ function when(ms) {
   const d = (ms - Date.now()) / 1000;
   return d >= 0 ? "em " + age(d) : "há " + age(d);
 }
-function dt(ms) { return ms ? new Date(ms).toLocaleString() : "—"; }
+// Datas sempre em pt-BR, no fuso do navegador (o mesmo idioma dos textos, D-75).
+const DATE = new Intl.DateTimeFormat("pt-BR", { dateStyle: "short", timeStyle: "medium" });
+const UTC_HM = new Intl.DateTimeFormat("pt-BR", { timeZone: "UTC", hour: "2-digit", minute: "2-digit" });
+const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+function dt(ms) { return ms ? DATE.format(ms) : "—"; }
 function bytes(n) {
   if (n === null || n === undefined) return "—";
   const u = ["B", "KiB", "MiB", "GiB", "TiB"]; let i = 0;
@@ -595,7 +606,7 @@ async function loadSummary() {
   const link = (text, fn) => h("button", { class: "small", onclick: fn }, text);
   $("alerts").replaceChildren(...a.alerts.map((x) =>
     h("div", { class: "alert " + x.severity },
-      h("b", {}, x.title), h("span", { class: "pill " + x.severity }, x.severity),
+      h("b", {}, x.title), h("span", { class: "pill " + x.severity }, SEV[x.severity] || x.severity),
       x.since ? h("span", { class: "muted" }, "desde " + dt(x.since)) : null,
       x.labels && x.labels.host ? link("ver webhooks deste destino", () => setList({ host: x.labels.host, status: "pending" })) : null,
       x.labels && x.labels.user_id ? link("ver entregas deste cliente", () => setList({ user: x.labels.user_id, situation: "retrying" })) : null,
@@ -811,15 +822,15 @@ async function openDetail(key) {
     d.attempt_log.length ? table(["#", "rev", "início", "ms", "HTTP", "resultado", "classe", "erro e resposta"], d.attempt_log, (a) => h("tr", {},
       h("td", {}, a.attempt), h("td", {}, a.revision), h("td", {}, dt(a.started_at)),
       h("td", {}, a.duration_ms), h("td", {}, a.status_code ?? "—"),
-      h("td", { class: a.outcome === "delivered" ? "ok" : (a.outcome === "failed" ? "critical" : "muted") }, a.outcome),
+      h("td", { class: a.outcome === "delivered" ? "ok" : (a.outcome === "failed" ? "critical" : "muted") }, OUTCOME[a.outcome] || a.outcome),
       h("td", {}, a.error_class || ""),
       h("td", {}, a.response_excerpt
         ? h("details", {}, h("summary", {}, a.error || "resposta do destino"), h("pre", { class: "excerpt" }, a.response_excerpt))
         : a.error || ""))) : h("p", { class: "muted" }, "Sem tentativas registradas."),
     h("h3", {}, "Revisões"),
     table(["rev", "tipo", "source_version", "criada", "resultado"], d.revisions, (r) => h("tr", {},
-      h("td", {}, r.revision, r.terminal ? h("span", { class: "chip" }, "terminal") : null), h("td", {}, r.kind), h("td", {}, r.source_version ?? "—"),
-      h("td", {}, dt(r.created_at)), h("td", {}, r.outcome || "em aberto"))));
+      h("td", {}, r.revision, r.terminal ? h("span", { class: "chip" }, "terminal") : null), h("td", {}, KIND[r.kind] || r.kind), h("td", {}, r.source_version ?? "—"),
+      h("td", {}, dt(r.created_at)), h("td", {}, OUTCOME[r.outcome] || r.outcome || "em aberto"))));
   openKey = d.key; saveState();
 }
 // ------------------------------------------------------------------ ignorados
@@ -878,7 +889,7 @@ async function openIgnored(id) {
   const d = await api("/v1/ignored/" + id);
   openDrawer("Ignorado #" + d.id, [h("button", { class: "small", onclick: () => openDetail(d.key) }, "Ver a chave atual")],
     h("dl", {}, field("chave", h("span", { class: "mono" }, d.key)), field("user_id", d.user_id), field("motivo", REASON[d.reason] || d.reason), field("detalhe", d.detail),
-      field("estado", d.status), field("revisão da chave quando ignorado", d.current_revision), field("source_version", d.source_version),
+      field("estado", IGN[d.status] || d.status), field("revisão da chave quando ignorado", d.current_revision), field("source_version", d.source_version),
       field("terminal", d.terminal ? "sim" : "não"), field("destino", d.url), field("evento", d.event), field("repetições", d.repeat_count),
       field("recebido", dt(d.received_at)), field("visto por último", dt(d.last_seen_at)), field("resolvido", d.resolved_at ? dt(d.resolved_at) + " por " + d.resolved_by : null)),
     h("h3", {}, "Payload"), h("pre", {}, JSON.stringify(d.payload, null, 2)));
@@ -936,7 +947,7 @@ async function showAnalysis(info) {
     h("p", { style: "margin-top:14px" }, "Copie e cole numa IA (ou no ", h("code", {}, "scripts/backtest.py"),
       ") para diagnóstico com dados de produção anonimizados. A página explica os dados e sugere perguntas."),
     h("pre", {}, info.url), h("div", { class: "row" }, copyButton(info.url), h("a", { href: info.url, target: "_blank", rel: "noreferrer" }, "abrir")),
-    h("p", { class: "muted" }, `Vale até ${dt(info.expires_at)} (${when(info.expires_at)}). Troca automática à meia-noite UTC.`,
+    h("p", { class: "muted" }, `Vale até ${dt(info.expires_at)} no seu horário, ${UTC_HM.format(info.expires_at)} UTC (${when(info.expires_at)}). Troca automática à meia-noite UTC.`,
       info.rotations_today ? ` Trocado ${info.rotations_today} vez(es) hoje.` : ""),
     h("h3", {}, `Acessos hoje (${accesses.length} IP(s); alerta acima de ${info.max_ips})`),
     accesses.length
@@ -1029,7 +1040,7 @@ async function start() {
   try {
     const me = await api("/v1/whoami");
     document.body.classList.toggle("readonly", !me.can_write); $("role").hidden = me.can_write;
-    api("/v1/info").then((i) => { $("demo").hidden = !i.demo; $("version").textContent = "v" + i.version; }).catch(() => {});
+    api("/v1/info").then((i) => { $("demo").hidden = !i.demo; $("version").textContent = "v" + i.version; $("version").title = "horários em " + TZ; }).catch(() => {});
     loadBans().catch(() => {});
   } catch (e) { if (e.message === "401") return; }
   await refresh(); await loadList(true).catch(showError);
