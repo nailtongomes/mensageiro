@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Análise do Mensageiro</title>
+<style>
+:root { font-family: system-ui, sans-serif; color-scheme: light dark; }
+body { max-width: 1100px; margin: auto; padding: 24px; line-height: 1.5; }
+nav, form { display: flex; gap: 16px; flex-wrap: wrap; align-items: center; }
+button, select, textarea { font: inherit; padding: 8px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 10px; border-bottom: 1px solid #8886; }
+.scroll { overflow-x: auto; }
+textarea { box-sizing: border-box; width: 100%; min-height: 240px; }
+#status { min-height: 1.5em; }
+a { color: light-dark(#1459ad, #91baff); }
+</style>
+<h1>Análise do Mensageiro</h1>
+<form id="periodo">
+<label>Período <select id="dias"><option value="1">1 dia</option><option value="7" selected>7 dias</option><option value="15">15 dias</option></select></label>
+<button>Atualizar</button>
+</form>
+<p id="status" role="status">Carregando análise…</p>
+<nav><a id="json">JSON completo</a><a id="markdown">Markdown</a><a id="schema">Dicionário dos dados</a></nav>
+<h2>Situação atual</h2><p id="agora"></p>
+<h2>Comparação com o período anterior</h2>
+<div class="scroll"><table><thead><tr><th>Métrica</th><th>Atual</th><th>Anterior</th><th>Variação</th></tr></thead><tbody id="totais"></tbody></table></div>
+<h2>Destinos</h2>
+<div class="scroll"><table><thead><tr><th>Destino</th><th>Tentativas</th><th>Falhas</th><th>Entregas</th><th>Atraso p95 (s)</th><th>Amostras de atraso</th></tr></thead><tbody id="destinos"></tbody></table></div>
+<h2>Pontos para investigar</h2><ul id="achados"></ul>
+<h2>Cobertura dos dados</h2><p id="cobertura"></p>
+<h2>Compartilhar resumo</h2>
+<button id="copiar" disabled>Copiar resumo para análise</button>
+<p>O resumo inclui o link de leitura válido até meia-noite UTC. Quem receber poderá abrir os dados anonimizados.</p>
+<textarea id="compacto" readonly aria-label="Resumo compacto para compartilhar"></textarea>
+<script>
+const base = location.pathname.replace(/\/painel\/?$/, "");
+const status = document.querySelector("#status");
+const period = document.querySelector("#dias");
+const labels = {revisoes: "Revisões", tentativas: "Tentativas", falhas: "Falhas por tentativa", entregues: "Entregas", expiradas: "Chaves expiradas"};
+let controller;
+function cell(row, value) {
+  const element = document.createElement("td");
+  element.textContent = value ?? "Sem observações";
+  row.append(element);
+}
+async function load() {
+  controller?.abort();
+  controller = new AbortController();
+  const signal = controller.signal;
+  const days = period.value;
+  status.textContent = "Carregando análise…";
+  document.querySelector("#copiar").disabled = true;
+  document.querySelector("#compacto").value = "";
+  for (const [id, path] of [["json", "/resumo.json"], ["markdown", ""], ["schema", "/schema.json"]]) {
+    document.querySelector(`#${id}`).href = `${base}${path}?dias=${days}`;
+  }
+  try {
+    const [response, compact] = await Promise.all([
+      fetch(`${base}/resumo.json?dias=${days}`, {signal}),
+      fetch(`${base}/compacto.md?dias=${days}`, {signal})
+    ]);
+    if (!response.ok || !compact.ok) throw new Error("Não foi possível consultar os dados. Confira a validade do link ou tente novamente mais tarde.");
+    const data = await response.json();
+    const text = await compact.text();
+    if (signal.aborted) return;
+    document.querySelector("#agora").textContent = `${data.agora.pendentes.total} pendentes e ${data.agora.alertas.length} alertas no cálculo do resumo.`;
+    const totals = document.querySelector("#totais");
+    totals.replaceChildren();
+    for (const [name, metric] of Object.entries(data.totais)) {
+      const row = document.createElement("tr");
+      for (const value of [labels[name] || name, metric.atual, metric.anterior, metric.variacao_percentual === null ? "Sem base" : `${metric.variacao_percentual}%`]) cell(row, value);
+      totals.append(row);
+    }
+    const destinations = document.querySelector("#destinos");
+    destinations.replaceChildren();
+    for (const destination of data.destinos) {
+      const row = document.createElement("tr");
+      const first = document.createElement("td");
+      const link = document.createElement("a");
+      link.href = `${base}/eventos.json?dias=${days}&tipo=tentativas&destino=${encodeURIComponent(destination.destino)}`;
+      link.textContent = destination.destino;
+      first.append(link);
+      row.append(first);
+      for (const value of [destination.tentativas, destination.falhas, destination.entregues, destination.atraso_ate_entrega_s.p95, destination.atraso_ate_entrega_s.amostras]) cell(row, value);
+      destinations.append(row);
+    }
+    const findings = document.querySelector("#achados");
+    findings.replaceChildren();
+    for (const finding of data.achados) {
+      const item = document.createElement("li");
+      item.textContent = `${finding.destino}: ${finding.evidencia.falhas} falhas em ${finding.evidencia.tentativas} tentativas. ${finding.investigar}.`;
+      findings.append(item);
+    }
+    if (!data.achados.length) {
+      const item = document.createElement("li");
+      item.textContent = "Nenhum achado pelas regras atuais.";
+      findings.append(item);
+    }
+    document.querySelector("#cobertura").textContent = `${data.cobertura.aviso} Primeira tentativa disponível: ${data.cobertura.primeira_tentativa_disponivel ?? "sem registros"}. Retenção de tentativas: ${data.cobertura.retencao_tentativas_s} s. ${data.metodologia.taxa_falha} ${data.metodologia.testes}`;
+    document.querySelector("#compacto").value = text;
+    document.querySelector("#copiar").disabled = false;
+    status.textContent = `Gerado em ${data.gerado_em}, versão ${data.versao}. Cache de até ${data.cobertura.cache_maximo_s} s. Janela UTC de ${data.janela.desde} a ${data.janela.ate}.`;
+  } catch (error) {
+    if (error.name !== "AbortError") status.textContent = error.message;
+  }
+}
+document.querySelector("#periodo").addEventListener("submit", event => {
+  event.preventDefault();
+  history.replaceState(null, "", `?dias=${period.value}`);
+  load();
+});
+document.querySelector("#copiar").addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(document.querySelector("#compacto").value);
+    status.textContent = "Resumo copiado.";
+  } catch {
+    document.querySelector("#compacto").select();
+    status.textContent = "Selecione e copie o resumo no campo abaixo.";
+  }
+});
+const initial = new URLSearchParams(location.search).get("dias");
+if (["1", "7", "15"].includes(initial)) period.value = initial;
+load();
+</script>
+</html>

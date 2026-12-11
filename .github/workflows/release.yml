@@ -1,6 +1,7 @@
 name: release
 
-# Publica a imagem de uma versão (D-53, D-56). Dois jeitos de começar:
+# Publica a imagem de uma versão (D-53, D-56, D-78). Três jeitos de começar:
+# - push na main com uma versão ainda sem tag;
 # - botão "Run workflow" (aba Actions, na main): lança a versão do pyproject.toml do último
 #   commit da main; a tag vX.Y.Z é criada no fim, junto com a release, só se tudo passar;
 # - git push de uma tag vX.Y.Z (ou vX.Y.Z-rc.N para pré-release).
@@ -8,13 +9,14 @@ name: release
 on:
   push:
     tags: ["v*.*.*"]
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 jobs:
@@ -25,6 +27,7 @@ jobs:
     outputs:
       tag: ${{ steps.v.outputs.tag }}
       sha: ${{ steps.v.outputs.sha }}
+      release: ${{ steps.v.outputs.release }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -35,12 +38,17 @@ jobs:
         run: |
           set -euo pipefail
           version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
-          if [ "${EVENT}" = "workflow_dispatch" ]; then
+          if [ "${EVENT}" = "workflow_dispatch" ] || [ "${GITHUB_REF}" = "refs/heads/main" ]; then
             if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
               echo "::error::Rode o release a partir da main (escolhida: ${GITHUB_REF})."; exit 1
             fi
             tag="v${version}"
             if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+              if [ "${EVENT}" = "push" ]; then
+                echo "release=false" >> "${GITHUB_OUTPUT}"
+                echo "${tag} já publicada; nenhuma nova versão neste commit." >> "${GITHUB_STEP_SUMMARY}"
+                exit 0
+              fi
               echo "::error::${tag} já existe. Suba a versão no pyproject.toml e no CHANGELOG.md (docs/release.md)."; exit 1
             fi
           else
@@ -52,17 +60,20 @@ jobs:
           if ! grep -q "^## \[${version}\]" CHANGELOG.md; then
             echo "::error::CHANGELOG.md sem a seção ## [${version}]."; exit 1
           fi
+          echo "release=true" >> "${GITHUB_OUTPUT}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
           echo "Versão ${tag} no commit ${GITHUB_SHA}" >> "${GITHUB_STEP_SUMMARY}"
 
   # Job que chama workflow reutilizável não aceita timeout-minutes: valem os do ci.yml.
   checks:
+    if: needs.prepare.outputs.release == 'true'
     needs: [prepare]
     uses: ./.github/workflows/ci.yml
 
   upgrade:
     name: migração a partir da versão anterior
+    if: needs.prepare.outputs.release == 'true'
     needs: [prepare]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -88,6 +99,7 @@ jobs:
 
   benchmark:
     name: benchmark contra baseline
+    if: needs.prepare.outputs.release == 'true'
     needs: [prepare]
     runs-on: ubuntu-24.04
     timeout-minutes: 20

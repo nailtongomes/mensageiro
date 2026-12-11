@@ -171,3 +171,19 @@ def validation_message(errors: Iterable[Mapping[str, Any]], limit: int = 5) -> s
     if len(items) > limit:
         parts.append(f"e mais {len(items) - limit}")
     return "; ".join(parts) or HTTP_MESSAGES[422]
+
+
+def recovery(status: int) -> dict[str, object]:
+    """Orientação aditiva; retryable refere-se a repetir a mesma requisição à API."""
+    instructions = {
+        401: "Confira o token e o cabeçalho Authorization antes de repetir.",
+        403: "Use uma credencial com permissão para esta operação.",
+        404: "Confira a rota e a validade do link compartilhado.",
+        409: "Leia a versão atual e reconcilie o estado antes de reenviar.",
+        429: "Aguarde o Retry-After antes de repetir com recuo.",
+        503: "Aguarde o Retry-After, quando presente, e repita com recuo.",
+    }
+    return {
+        "retryable": status in (408, 429, 503),
+        "next_action": instructions.get(status, "Confira os campos e a documentação da operação."),
+    }

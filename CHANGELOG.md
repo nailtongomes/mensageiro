@@ -11,6 +11,20 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.8.0] - 2026-12-11
+
+### Adicionado
+
+- Contrato versionado e dicionário JSON para a análise compartilhada.
+- Cobertura e limitações do histórico, amostras de percentis e denominadores explícitos.
+- Corte temporal e filtros por apelidos e classe na paginação de eventos.
+- Resumo compacto copiável, painel de análise e achados com evidências.
+- Comparação de janelas equivalentes, incluindo latência por destino.
+- Guia de agentes em `/agents.md` e descoberta em `/v1/info`.
+- Orientação estruturada para erros e validação de pedidos sem gravação ou envio.
+- Release automático ao entrar na main com uma versão ainda sem tag, após os gates existentes.
+
+
 ## [1.7.1] - 2026-12-11
 
 Correções da revisão de testes da 1.7.0: tudo em português, sem mistura de idiomas (D-75). Sem
