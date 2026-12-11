@@ -962,3 +962,22 @@ um catálogo de traduções tocaria ~300 textos do painel, 29 erros da API e os 
   D-68); encerrar a retentativa em `4xx` (decidir com o `scripts/backtest.py` sobre dados de
   produção, cenário `encerrar_no_4xx`); mudar `MAX_RSS_MIB` (sem medição que mostre o teto);
   aviso ao compartilhar um `user_id` sem entregas (mudaria a resposta de `POST /v1/shares`).
+
+## Análise para humanos e agentes (versão 1.8.0)
+
+**D-76. A análise ganha um contrato versionado e evidências explícitas.** Amplia D-74 com
+`schema_version`, dicionário em `schema.json`, cobertura desconhecida explicitamente, amostras,
+denominadores, comparação com a janela anterior e achados determinísticos. A retenção impede
+prometer histórico completo. O corte da paginação fixa a janela temporal, sem prometer snapshot
+transacional entre requisições. Filtros aceitam somente apelidos HMAC e classes de erro.
+O painel e o resumo compacto usam a mesma autorização diária, auditoria e limites existentes.
+
+**D-77. Agentes descobrem e validam antes de operar.** `/agents.md` explica o contrato e
+`/v1/info` indica os recursos. `POST /v1/webhooks/{key}/validate` reaproveita as validações do PUT
+e exige o mesmo papel completo. Não grava pedidos nem faz conexões ao destino. O resultado
+informa limites da validação. Erros ganham orientação aditiva para repetição da chamada à API.
+
+**D-78. Release automático de versão nova na main.** Amplia D-56. Um push na main com versão
+sem tag inicia o release existente, incluindo CI, atualização, benchmark, publicação multiarch
+e atestado. Versão já publicada pula os jobs. Disparo manual e por tag continuam disponíveis.
+A concorrência serializa releases e a tag aponta para o commit verificado.

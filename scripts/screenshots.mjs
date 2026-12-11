@@ -5,7 +5,7 @@ const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 
 const [base, token, out, readonlyToken] = process.argv.slice(2);
-const browser = await chromium.launch();
+const browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
 const errors = [];
 
 async function page(colorScheme = "light", tok = token) {
@@ -210,6 +210,25 @@ const alertOverflow = await m.evaluate(() => {
 });
 if (alertOverflow > 0) errors.push(`alerta com texto longo estoura ${alertOverflow}px no celular`);
 await m.screenshot({ path: `${out}/celular.png` });
+
+// Análise compartilhada: dados, filtros, cópia, links e largura no celular.
+const analysisInfo = await (await fetch(base + "/v1/analysis-link", {headers: {authorization: "Bearer " + token}})).json();
+const analysisPage = await page();
+await analysisPage.goto(base + analysisInfo.path + "/painel?dias=1");
+await analysisPage.waitForFunction(() => !document.querySelector("#copiar").disabled);
+if (!(await analysisPage.locator("#compacto").inputValue()).includes("Resumo de operação")) errors.push("resumo compacto ausente");
+await analysisPage.screenshot({path: `${out}/analise.png`, fullPage: true});
+await analysisPage.selectOption("#dias", "7");
+await analysisPage.locator("#periodo button").click();
+await analysisPage.waitForFunction(() => !document.querySelector("#copiar").disabled && location.search === "?dias=7");
+if (!(await analysisPage.locator("#json").getAttribute("href")).includes("dias=7")) errors.push("período não propagado");
+await analysisPage.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+await analysisPage.locator("#copiar").click();
+await analysisPage.waitForFunction(() => document.querySelector("#status").textContent === "Resumo copiado.");
+if (!(await analysisPage.evaluate(() => navigator.clipboard.readText())).includes("/resumo.json?dias=7")) errors.push("cópia incompleta");
+await analysisPage.setViewportSize({width: 390, height: 844});
+if (await analysisPage.evaluate(() => document.documentElement.scrollWidth > innerWidth)) errors.push("análise estoura no celular");
+await analysisPage.screenshot({path: `${out}/analise-celular.png`, fullPage: true});
 
 await browser.close();
 if (errors.length) {

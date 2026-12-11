@@ -949,6 +949,8 @@ async function showAnalysis(info) {
     h("pre", {}, info.url), h("div", { class: "row" }, copyButton(info.url), h("a", { href: info.url, target: "_blank", rel: "noreferrer" }, "abrir")),
     h("p", { class: "muted" }, `Vale até ${dt(info.expires_at)} no seu horário, ${UTC_HM.format(info.expires_at)} UTC (${when(info.expires_at)}). Troca automática à meia-noite UTC.`,
       info.rotations_today ? ` Trocado ${info.rotations_today} vez(es) hoje.` : ""),
+    h("div", { class: "row" }, h("a", { href: info.url + "/painel", target: "_blank", rel: "noreferrer" }, "Abrir análise visual"),
+      h("button", { onclick: async () => { const response = await fetch(info.url + "/compacto.md"); if (!response.ok) { toast("Falha ao consultar o resumo.", true); return; } const text = await response.text(); openDrawer("Resumo para análise", [], h("pre", {}, text), copyButton(text)); } }, "Preparar resumo para copiar")),
     h("h3", {}, `Acessos hoje (${accesses.length} IP(s); alerta acima de ${info.max_ips})`),
     accesses.length
       ? table(["IP", "primeiro acesso", "rota e navegador"], accesses, (x) => h("tr", {},

@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from importlib import resources
 from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import anyio.to_thread
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response
@@ -36,14 +36,16 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .. import __version__
 from ..analysis import EVENT_KINDS, MAX_DAYS, PAGE_DEFAULT, PAGE_MAX
+from ..analysis_schema import SCHEMA
 from ..bans import OPEN_PATHS
 from ..crypto import is_valid_secret
 from ..csvout import to_csv
 from ..db import current_revision, head_revision
+from ..errorclass import CLASSES
 from ..guard import host_problem
 from ..hashing import canonical_json, encode_payload, mask_urls
 from ..ingest import Ingestor, Outcome, Spooled
-from ..policy import DeliveryOverrides, validate_overrides
+from ..policy import DeliveryOverrides, resolve, validate_overrides
 from ..repository import (
     IGNORED_REASONS,
     IGNORED_STATUSES,
@@ -64,7 +66,7 @@ from ..stats import REPORT_KINDS, TtlCache
 from ..testrun import check_test_url, is_test_url, run_id, scenario_requests
 from ..testrun import summary as test_run_summary
 from ..versions import parse_source_version
-from .errors import http_message, translate, validation_message
+from .errors import http_message, recovery, translate, validation_message
 
 log = logging.getLogger(__name__)
 
@@ -678,7 +680,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     @app.exception_handler(ServiceError)
     async def service_error(_: Request, exc: ServiceError) -> JSONResponse:
         return JSONResponse(
-            {"error": exc.code, "message": exc.message, **exc.details},
+            {"error": exc.code, "message": exc.message, **exc.details, **recovery(exc.status_code)},
             status_code=exc.status_code,
         )
 
@@ -692,6 +694,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             {
                 "error": HTTP_ERROR_CODES.get(exc.status_code, "http_error"),
                 "message": message,
+                **recovery(exc.status_code),
                 "detail": message if isinstance(exc.detail, str) else exc.detail,
             },
             status_code=exc.status_code,
@@ -706,6 +709,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return JSONResponse(
             {
                 "error": "validation_error",
+                **recovery(422),
                 "message": validation_message(errors),
                 "detail": jsonable_encoder(translate(errors)),
             },
@@ -732,7 +736,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             )
         log.warning("banco indisponível: %s", exc)
         return JSONResponse(
-            {"error": "database_unavailable", "message": "banco principal indisponível"},
+            {
+                "error": "database_unavailable",
+                "message": "banco principal indisponível",
+                **recovery(503),
+            },
             status_code=503,
             headers={"Retry-After": "5"},
         )
@@ -869,6 +877,21 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             errors = validate_overrides(body.delivery, settings)
             if errors:
                 raise ServiceError("; ".join(errors))
+
+    @app.post("/v1/webhooks/{key}/validate", dependencies=admin, tags=["webhooks"])
+    def validate_webhook(key: KeyParam, body: PutBody) -> dict[str, Any]:
+        check_put(body)
+        return {
+            "valid": True,
+            "key": key,
+            "delivery": resolve(
+                body.delivery.to_json() if body.delivery else None, settings
+            ).as_dict(),
+            "warnings": [
+                "Validação de formato e configuração; DNS, receptor, estado atual da "
+                "chave e conflitos de versão só são verificados na operação real."
+            ],
+        }
 
     def to_request(key: str, body: PutBody) -> PutRequest:
         return PutRequest(
@@ -1864,18 +1887,80 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         dias: Days = 7,
         cursor: Annotated[int, Query(ge=0)] = 0,
         limite: Annotated[int, Query(ge=1, le=PAGE_MAX)] = PAGE_DEFAULT,
+        corte: Annotated[int | None, Query(ge=0, le=2**63 - 1)] = None,
+        destino: Annotated[str | None, Query(pattern=r"^destino-[0-9a-f]{8}$")] = None,
+        cliente: Annotated[str | None, Query(pattern=r"^cliente-[0-9a-f]{8}$")] = None,
+        chave: Annotated[str | None, Query(pattern=r"^chave-[0-9a-f]{12}$")] = None,
+        classe: Annotated[str | None, Query(max_length=30)] = None,
     ) -> dict[str, Any]:
         assert analysis is not None and tipo in EVENT_KINDS
         response.headers.update(share_headers)
-        page = analysis.events(tipo, dias, cursor, limite)
+        if corte is not None and corte > repo.clock.now_ms() + 1:
+            raise HTTPException(422, "corte não pode estar no futuro")
+        if classe is not None and (classe not in CLASSES or tipo != "tentativas"):
+            raise HTTPException(422, "classe válida exige tipo=tentativas")
+        page = analysis.events(
+            tipo,
+            dias,
+            cursor,
+            limite,
+            end=corte,
+            destination=destino,
+            client=cliente,
+            key=chave,
+            klass=classe,
+        )
         nxt = page.pop("proximo_cursor")
+        params = {
+            "tipo": tipo,
+            "dias": dias,
+            "cursor": nxt,
+            "limite": limite,
+            "corte": page["corte"],
+            "destino": destino,
+            "cliente": cliente,
+            "chave": chave,
+            "classe": classe,
+        }
+        query = urlencode({k: v for k, v in params.items() if v is not None})
         page["proximo"] = (
-            f"{analysis_base(request, token)}/eventos.json?tipo={tipo}&dias={dias}"
-            f"&cursor={nxt}&limite={limite}"
-            if nxt is not None
-            else None
+            f"{analysis_base(request, token)}/eventos.json?{query}" if nxt is not None else None
         )
         return page
+
+    @app.get(
+        "/analysis/{token}/schema.json", include_in_schema=False, dependencies=analysis_guarded
+    )
+    def analysis_schema(token: str, response: Response) -> dict[str, Any]:
+        response.headers.update(share_headers)
+        return SCHEMA
+
+    @app.get(
+        "/analysis/{token}/compacto.md", include_in_schema=False, dependencies=analysis_guarded
+    )
+    def analysis_compact(token: str, request: Request, dias: Days = 7) -> PlainTextResponse:
+        assert analysis is not None
+        return PlainTextResponse(
+            analysis.compact(analysis_base(request, token), dias), headers=share_headers
+        )
+
+    @app.get("/analysis/{token}/painel", include_in_schema=False, dependencies=analysis_guarded)
+    def analysis_panel(token: str) -> HTMLResponse:
+        html = resources.files("mensageiro").joinpath("dashboard/analysis.html").read_text("utf-8")
+        return HTMLResponse(
+            html,
+            headers={
+                **share_headers,
+                "Content-Security-Policy": "default-src 'self'; "
+                "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                "frame-ancestors 'none'; base-uri 'none'",
+            },
+        )
+
+    @app.get("/agents.md", include_in_schema=False)
+    def agent_guide() -> PlainTextResponse:
+        guide = resources.files("mensageiro").joinpath("agents.md").read_text("utf-8")
+        return PlainTextResponse(guide)
 
     @app.get("/v1/analysis-link", dependencies=admin, tags=["link de análise"])
     def get_analysis_link(request: Request, response: Response) -> dict[str, Any]:
@@ -1926,6 +2011,10 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
         return {
             "version": __version__,
+            "agent_guide": "/agents.md",
+            "openapi": "/openapi.json",
+            "validation_path": "/v1/webhooks/{key}/validate",
+            "analysis_schema_version": 1,
             "demo": settings.demo,
             "backend": services.db.dialect,
             "version_tie": settings.version_tie,

@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import func, select
 
 from . import __version__
-from .errorclass import error_class
+from .errorclass import error_class, error_class_expr
 from .policy import resolve
 from .schema import attempts, audit_log, ignored, revisions, webhooks
 from .stats import TtlCache, _percentile
@@ -53,7 +53,7 @@ _ALIAS_SIZE = {"destino": 8, "cliente": 8, "chave": 12}
 
 def _pct(values: list[float], *ps: float, digits: int = 1) -> dict[str, float | None]:
     values.sort()
-    out: dict[str, float | None] = {}
+    out: dict[str, float | None] = {"amostras": len(values)}
     for p in ps:
         v = _percentile(values, p)
         out[f"p{round(p * 100)}"] = None if v is None else round(v, digits)
@@ -207,8 +207,145 @@ class Analysis:
     # ------------------------------------------------------------ resumo
     def summary(self, days: int) -> dict[str, Any]:
         self._cache.seconds = self.settings.analysis_cache_seconds
-        data: dict[str, Any] = self._cache.get(("resumo", days), lambda: self._summary(days))
+        data: dict[str, Any] = self._cache.get(("resumo", days), lambda: self.report(days))
         return data
+
+    def report(self, days: int) -> dict[str, Any]:
+        """Enriquece a janela atual com evidências e uma comparação de mesma duração."""
+        end = self.clock.now_ms() + 1
+        current = self._summary(days, end)
+        previous = self._summary(days, end - days * DAY_MS)
+        totals = {}
+        for name in ("revisoes", "tentativas", "falhas", "entregues", "expiradas"):
+            a = sum(d[name] for d in current["por_dia"])
+            b = sum(d[name] for d in previous["por_dia"])
+            totals[name] = {
+                "atual": a,
+                "anterior": b,
+                "diferenca": a - b,
+                "variacao_percentual": round((a - b) * 100 / b, 1) if b else None,
+            }
+        rates = {
+            period: {
+                "numerador": totals["falhas"][period],
+                "denominador": totals["tentativas"][period],
+                "valor": round(totals["falhas"][period] / totals["tentativas"][period], 4)
+                if totals["tentativas"][period]
+                else None,
+            }
+            for period in ("atual", "anterior")
+        }
+        current["schema_version"] = 1
+        current["totais"] = totals
+        current_lag = {d["destino"]: d["atraso_ate_entrega_s"] for d in current["destinos"]}
+        previous_lag = {d["destino"]: d["atraso_ate_entrega_s"] for d in previous["destinos"]}
+        current["comparacao"] = {
+            "janela_anterior": previous["janela"],
+            "metricas": totals,
+            "taxas": rates,
+            "latencia_por_destino": [
+                {
+                    "destino": name,
+                    "atual": current_lag.get(name),
+                    "anterior": previous_lag.get(name),
+                }
+                for name in sorted(current_lag.keys() | previous_lag.keys())
+            ],
+            "cobertura_completa": None,
+            "aviso": "Retenção e compactação podem remover histórico de qualquer janela. "
+            "Ausência de registros não comprova ausência de tráfego.",
+        }
+        with self.db.read() as conn:
+            first = conn.execute(select(func.min(attempts.c.started_at))).scalar_one()
+            first_revision = conn.execute(select(func.min(revisions.c.created_at))).scalar_one()
+        current["cobertura"] = {
+            "primeira_tentativa_disponivel": _iso(first),
+            "primeira_revisao_disponivel": _iso(first_revision),
+            "retencao_tentativas_s": self.settings.attempt_retention_seconds,
+            "retencao_entregues_s": self.settings.retention_delivered_seconds,
+            "retencao_falhas_s": self.settings.retention_failed_seconds,
+            "completa": None,
+            "aviso": current["comparacao"]["aviso"],
+            "destinos_degradados_disponiveis": current["agora"]["destinos_degradados"] is not None,
+            "cache_maximo_s": self.settings.analysis_cache_seconds,
+        }
+        current["achados"] = []
+        for d in current["destinos"]:
+            d["denominadores"] = {
+                "taxa_falha": {
+                    "numerador": d["falhas"],
+                    "denominador": d["tentativas"],
+                    "unidade": "tentativas incluindo substituídas em voo",
+                },
+                "acerto_na_primeira": {
+                    "numerador": d["primeiras_com_sucesso"],
+                    "denominador": d["primeiras_tentativas"],
+                },
+            }
+            if d["falhas"]:
+                current["achados"].append(
+                    {
+                        "codigo": "destination_failures",
+                        "severidade": "aviso",
+                        "destino": d["destino"],
+                        "evidencia": {
+                            "falhas": d["falhas"],
+                            "tentativas": d["tentativas"],
+                            "classes": d["classes"],
+                            "http": d["http"],
+                        },
+                        "investigar": "Confira a rota e a autenticação do receptor"
+                        if any(k.startswith("http_4") for k in d["classes"])
+                        else "Confira disponibilidade, rede e tempo de resposta do receptor",
+                    }
+                )
+        current["metodologia"] = {
+            "taxa_falha": "Falhas por tentativa; substituições em voo entram no denominador.",
+            "entregues": "Tentativas bem-sucedidas por revisão, incluindo replays.",
+            "expiradas": (
+                "Estado atual das chaves finalizadas na janela; revisões podem ser substituídas."
+            ),
+            "latencia": (
+                "Do cadastro da revisão à resposta de sucesso, só quando ambos estão disponíveis."
+            ),
+            "amostras": (
+                "Quantidade efetivamente usada no percentil; null indica ausência de observações."
+            ),
+            "testes": "O user_id de teste é excluído dos agregados e marcado nos eventos.",
+        }
+        return current
+
+    def compact(self, base: str, days: int) -> str:
+        s = self.summary(days)
+        lines = [
+            "# Resumo de operação do Mensageiro",
+            "",
+            f"Gerado em {s['gerado_em']}. Janela de {days} dias (UTC).",
+            f"Versão {s['versao']}. Formato {s['schema_version']}.",
+            "",
+        ]
+        lines += [f"- {name}: {value['atual']}" for name, value in s["totais"].items()]
+        lines += [
+            f"- Pendentes agora: {s['agora']['pendentes']['total']}",
+            f"- Alertas agora: {len(s['agora']['alertas'])}",
+            "",
+        ]
+        for finding in s["achados"]:
+            e = finding["evidencia"]
+            lines.append(
+                f"- {finding['destino']}: {e['falhas']} falhas em "
+                f"{e['tentativas']} tentativas. {finding['investigar']}."
+            )
+        lines += [
+            "",
+            s["cobertura"]["aviso"],
+            "Contagens de tentativas e revisões têm denominadores diferentes.",
+            f"Resumo em cache por até {s['cobertura']['cache_maximo_s']} segundos.",
+            f"Dados e metodologia em {base}/resumo.json?dias={days}",
+            f"Dicionário em {base}/schema.json",
+            "",
+        ]
+        return "\n".join(lines)
 
     def config(self) -> dict[str, Any]:
         s = self.settings
@@ -235,8 +372,8 @@ class Analysis:
             "attempt_retention_seconds": s.attempt_retention_seconds,
         }
 
-    def _summary(self, days: int) -> dict[str, Any]:
-        now = self.clock.now_ms()
+    def _summary(self, days: int, end: int | None = None) -> dict[str, Any]:
+        now = self.clock.now_ms() + 1 if end is None else end
         since = now - days * DAY_MS
         with self.db.read() as conn:
             att = conn.execute(
@@ -254,7 +391,7 @@ class Analysis:
                     webhooks.c.user_id,
                 )
                 .select_from(attempts.join(webhooks, webhooks.c.id == attempts.c.webhook_id))
-                .where(attempts.c.started_at >= since)
+                .where(attempts.c.started_at >= since, attempts.c.started_at < now)
                 .order_by(attempts.c.started_at)
             ).all()
             revs = conn.execute(
@@ -267,7 +404,7 @@ class Analysis:
                     webhooks.c.user_id,
                 )
                 .select_from(revisions.join(webhooks, webhooks.c.id == revisions.c.webhook_id))
-                .where(revisions.c.created_at >= since)
+                .where(revisions.c.created_at >= since, revisions.c.created_at < now)
             ).all()
             finished = conn.execute(
                 select(
@@ -276,7 +413,7 @@ class Analysis:
                     webhooks.c.finish_reason,
                     webhooks.c.user_id,
                     webhooks.c.url_host,
-                ).where(webhooks.c.finished_at >= since)
+                ).where(webhooks.c.finished_at >= since, webhooks.c.finished_at < now)
             ).all()
             sizes = [
                 int(n)
@@ -430,6 +567,8 @@ class Analysis:
                     "taxa_falha": round(h["falhas"] / h["tentativas"], 4)
                     if h["tentativas"]
                     else None,
+                    "primeiras_tentativas": h["primeiras"],
+                    "primeiras_com_sucesso": h["primeira_ok"],
                     "acerto_na_primeira": round(h["primeira_ok"] / h["primeiras"], 4)
                     if h["primeiras"]
                     else None,
@@ -550,12 +689,43 @@ class Analysis:
         return out
 
     # ------------------------------------------------------------ eventos
-    def events(self, kind: str, days: int, cursor: int, limit: int) -> dict[str, Any]:
+    def events(
+        self,
+        kind: str,
+        days: int,
+        cursor: int,
+        limit: int,
+        *,
+        end: int | None = None,
+        destination: str | None = None,
+        client: str | None = None,
+        key: str | None = None,
+        klass: str | None = None,
+    ) -> dict[str, Any]:
         """Uma página de eventos anonimizados, do mais antigo para o mais novo (por id)."""
-        now = self.clock.now_ms()
+        now = self.clock.now_ms() + 1 if end is None else end
         since = now - days * DAY_MS
         rows: Sequence[Any]
         with self.db.read() as conn:
+            filters = []
+            for name, column, alias in (
+                (
+                    "destino",
+                    attempts.c.url_host if kind == "tentativas" else webhooks.c.url_host,
+                    destination,
+                ),
+                ("cliente", webhooks.c.user_id, client),
+                ("chave", webhooks.c.key, key),
+            ):
+                if alias is not None:
+                    matches = [
+                        value
+                        for (value,) in conn.execute(select(column).distinct())
+                        if self.alias(name, value) == alias
+                    ]
+                    filters.append(column.in_(matches))
+            if klass is not None:
+                filters.append(error_class_expr(attempts.c.status_code, attempts.c.error) == klass)
             if kind == "tentativas":
                 rows = conn.execute(
                     select(
@@ -573,7 +743,12 @@ class Analysis:
                         webhooks.c.user_id,
                     )
                     .select_from(attempts.join(webhooks, webhooks.c.id == attempts.c.webhook_id))
-                    .where(attempts.c.started_at >= since, attempts.c.id > cursor)
+                    .where(
+                        attempts.c.started_at >= since,
+                        attempts.c.started_at < now,
+                        attempts.c.id > cursor,
+                        *filters,
+                    )
                     .order_by(attempts.c.id)
                     .limit(limit)
                 ).all()
@@ -609,7 +784,12 @@ class Analysis:
                         webhooks.c.url_host,
                     )
                     .select_from(revisions.join(webhooks, webhooks.c.id == revisions.c.webhook_id))
-                    .where(revisions.c.created_at >= since, revisions.c.id > cursor)
+                    .where(
+                        revisions.c.created_at >= since,
+                        revisions.c.created_at < now,
+                        revisions.c.id > cursor,
+                        *filters,
+                    )
                     .order_by(revisions.c.id)
                     .limit(limit)
                 ).all()
@@ -647,7 +827,12 @@ class Analysis:
                         webhooks.c.policy,
                         func.length(webhooks.c.payload).label("size"),
                     )
-                    .where(webhooks.c.updated_at >= since, webhooks.c.id > cursor)
+                    .where(
+                        webhooks.c.updated_at >= since,
+                        webhooks.c.updated_at < now,
+                        webhooks.c.id > cursor,
+                        *filters,
+                    )
                     .order_by(webhooks.c.id)
                     .limit(limit)
                 ).all()
@@ -675,6 +860,8 @@ class Analysis:
                     for r in rows
                 ]
         return {
+            "schema_version": 1,
+            "corte": now,
             "tipo": kind,
             # Os eventos são lidos na hora; o resumo pode ter até ANALYSIS_CACHE_SECONDS.
             "gerado_em": _iso(now),
@@ -716,6 +903,9 @@ class Analysis:
             "## Dados",
             "",
             f"- Resumo completo (JSON): {base}/resumo.json?dias={days}",
+            f"- Visão humana: {base}/painel?dias={days}",
+            f"- Resumo compacto: {base}/compacto.md?dias={days}",
+            f"- Dicionário de campos: {base}/schema.json",
             f"- Tentativas de envio: {base}/eventos.json?tipo=tentativas&dias={days}",
             f"- Revisões: {base}/eventos.json?tipo=revisoes&dias={days}",
             f"- Estado de cada chave: {base}/eventos.json?tipo=chaves&dias={days}",

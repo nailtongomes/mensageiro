@@ -25,7 +25,7 @@ versão exata (`:1.2.3`) no compose. Atualizar é trocar a tag de propósito, de
 `CHANGELOG.md`. Evite `latest`: um `docker compose pull` não deve trocar a versão sem você saber.
 
 Para fixar também o conteúdo (imune a uma tag republicada), use o digest que aparece na release:
-`ghcr.io/nailtongomes/mensageiro:1.7.1@sha256:...`.
+`ghcr.io/nailtongomes/mensageiro:1.8.0@sha256:...`.
 
 ## Como lançar
 
@@ -35,7 +35,8 @@ Para fixar também o conteúdo (imune a uma tag republicada), use o digest que a
    também a tag da imagem (`ghcr.io/nailtongomes/mensageiro:X.Y.Z`) nos compose, no
    `deploy/.env.example` e nos docs; `test_image_tag_matches_version` aponta o que faltar.
 2. Faça o merge com o CI verde.
-3. Lance pelo GitHub ([D-56](decisoes.md)): aba **Actions** → workflow **release** → **Run
+3. O release inicia automaticamente após o merge de uma versão nova ([D-78](decisoes.md)).
+   Para retomar uma publicação que falhou, use a aba **Actions** → workflow **release** → **Run
    workflow**, com a branch `main`. O workflow lê a versão do `pyproject.toml`, confere a seção
    no `CHANGELOG.md` e recusa uma versão que já tem tag. A tag `vX.Y.Z` só é criada no fim,
    junto com a release, se tudo passar. Pelo celular (app do GitHub) ou pela linha de comando:
@@ -107,3 +108,10 @@ docker run --rm -p 127.0.0.1:8080:8080 -v mensageiro-demo:/data mensageiro:dev d
 Uma pasta do host (`-v $PWD/demo:/data`) é criada pelo Docker como root, e o container roda
 como o usuário `10001`: a demo não consegue gravar. Se quiser a pasta, rode antes
 `sudo chown 10001:10001 demo`.
+
+### Release automático a partir da 1.8.0
+
+Ao fazer merge na main com uma versão sem tag, o workflow `release` inicia automaticamente os
+mesmos gates do disparo manual. Atualize juntos `pyproject.toml`, `src/mensageiro/__init__.py`,
+`uv.lock` e `CHANGELOG.md` no PR. Pushes de uma versão já publicada pulam a publicação.
+O botão manual permanece disponível para retomar uma publicação que falhou.

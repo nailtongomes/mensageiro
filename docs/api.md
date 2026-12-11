@@ -493,7 +493,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.7.1 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.8.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -645,3 +645,31 @@ Por quanto tempo o detalhe (payload, tentativas, histórico) continua disponíve
 painel depois do desfecho: entregues 7 dias, expirados/cancelados/abortados/exportados 15 dias,
 ignorados 15 dias da última repetição, auditoria 90 dias. Tudo configurável; ver
 [operacao.md](operacao.md#retenção-auto-prune-e-janela-de-deduplicação).
+
+## Análise para humanos e agentes (1.8.0)
+
+O documento do link diário aponta para `/painel` (HTML), `/compacto.md` (texto para copiar) e
+`/schema.json` (dicionário versionado). Todas essas rotas usam o token diário, expiração,
+limite por IP e cabeçalhos de privacidade do link original. O botão de copiar inclui a URL de
+leitura e informa sua validade. O painel funciona sem dependências externas.
+
+O resumo ganha `schema_version=1`, `cobertura`, `metodologia`, `totais`, `comparacao` e `achados`.
+Percentis ganham `amostras`; destinos ganham `denominadores`, `primeiras_tentativas` e
+`primeiras_com_sucesso`. A comparação usa a janela imediatamente anterior, com duração igual.
+Variação percentual com base zero é null. A cobertura histórica é desconhecida, pois retenção e
+compactação removem dados. As latências incluem somente amostras com cadastro e entrega
+observáveis. Achados são sugestões de investigação com evidências, sem alterar a entrega.
+
+Eventos aceitam `corte` (epoch ms, limite superior exclusivo), `destino`, `cliente` e `chave`
+(apelidos HMAC recebidos no resumo/eventos) e `classe` (somente `tipo=tentativas`). A primeira
+página fixa o corte e `proximo` preserva corte e filtros. `gerado_em` continua indicando a
+consulta atual. Retenção e atualizações concorrentes podem alterar dados entre páginas.
+
+`GET /agents.md` oferece um guia público sem dados de produção. `/v1/info` anuncia esse guia,
+OpenAPI, versão do contrato de análise e caminho da validação.
+
+`POST /v1/webhooks/{key}/validate` exige token completo e recebe o mesmo corpo do PUT. Usa as
+mesmas validações de formato e configuração e retorna `valid`, `key`, `delivery` e `warnings`.
+Não confirma DNS, disponibilidade do receptor ou conflitos com o estado atual da chave.
+Erros tratados por ServiceError, HTTP e validação ganham `retryable` e `next_action`.
+`retryable` orienta a repetição da chamada à API, independentemente da política de entrega.
