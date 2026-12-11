@@ -180,7 +180,7 @@ def test_guide_discovery_and_recovery(client, anon):
 def test_superseded_attempts_have_explicit_denominator(client, anon, services, clock):
     seed(client, services, clock)
     with services.db.write() as conn:
-        row_id = conn.execute(select(attempts.c.id).where(attempts.c.success.is_(False))).scalar()
+        row_id = conn.execute(select(attempts.c.id).where(attempts.c.success == 0)).scalar()
         conn.execute(attempts.update().where(attempts.c.id == row_id).values(outcome="superseded"))
     summary = services.analysis.summary(1)
     bad = next(d for d in summary["destinos"] if d["falhas"])
