@@ -157,6 +157,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `TTL_SECONDS` | `604800` | Prazo para entregar cada revisão (7 dias) |
 | `MAX_ATTEMPTS` | vazio | Sem limite de tentativas: vale o prazo |
 | `TIMEOUT_SECONDS` | `10` | Timeout total de cada envio |
+| `LEASE_MARGIN_SECONDS` | `30` | Folga da reserva: a entrega em andamento de um worker que morreu volta para a fila em `TIMEOUT_SECONDS` + esta folga (40 s no padrão), sem contar tentativa |
 | `CONCURRENCY` | `32` | Envios HTTP simultâneos por worker (a gravação do resultado não ocupa vaga, D-42) |
 | `PER_HOST_CONCURRENCY` | `8` | Envios simultâneos por destino: um destino lento não bloqueia os outros |
 | `HOST_DEGRADE_AFTER` | `1` | Falhas seguidas do servidor (sem resposta, `5xx`, `429`) para o destino ficar degradado: um envio por vez, com recuo, e as pendentes dele vão para o fim do recuo ([D-72](decisoes.md)); `0` desliga |
@@ -382,7 +383,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.7.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.7.1 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -532,7 +533,8 @@ Com `MENSAGEIRO_ANALYSIS_LINK=true` ([D-74](decisoes.md)):
    retrato da janela, o contrafactual (o que outra política de retentativa teria feito, com as
    observações reais mais próximas no tempo) e a validação (a política atual precisa reproduzir o
    desfecho real; abaixo de 95% o script avisa e sai com código 2). Rode de novo sobre a pasta
-   salva quando quiser, sem rede.
+   salva quando quiser, sem rede. Link vencido, serviço fora ou pasta incompleta: o script diz o
+   que houve e sai com código 1.
 
 O link muda à meia-noite UTC. Se vazou, **Trocar o link de hoje** no mesmo lugar: o anterior para
 na hora. Quem abriu aparece na gaveta e na auditoria (`analysis_link_view`); mais IPs que
@@ -553,6 +555,7 @@ Rodar antes e depois de um deploy dá uma linha de base para pegar regressão: c
 | `disk_low` | `GET /v1/stats/summary` (`db_size_bytes`), `/data/backup` | Confira a retenção e as cópias antigas; o checkpoint do WAL roda na manutenção |
 | `ip_banned` ou `auth_failures` | Aba **Bloqueios** | Token velho em alguma integração ou varredura. Remova o banimento só se for seu |
 | `analysis_link_misuse` | Gaveta do link de análise (acessos de hoje) | IP desconhecido: **Trocar o link de hoje** |
+| Worker morreu no meio de envios (`kill -9`, falta de memória) | Card Workers; pendentes com reserva | Nada a fazer: as reservas dele voltam em `TIMEOUT_SECONDS` + `LEASE_MARGIN_SECONDS` (40 s) e outro worker reenvia (pode repetir a entrega, com o mesmo `webhook-id`) |
 | Banco travado (PUT respondendo `202`, spool crescendo) | `GET /v1/spool`; log `database is locked` | O spool segura a ingestão; quando o banco voltar ele drena. Persistindo, reinicie e confira o disco |
 
 Antes de mexer em produção, tire uma cópia:

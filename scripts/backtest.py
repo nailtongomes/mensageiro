@@ -25,7 +25,10 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import socket
+import ssl
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
@@ -43,10 +46,54 @@ VALIDATION_MIN = 0.95
 
 
 # ------------------------------------------------------------------ entrada
+class LoadError(Exception):
+    """Falha ao obter os dados, com mensagem pronta para quem roda o script."""
+
+
+LINK_HINT = (
+    "Copie o link de hoje no painel (Links compartilhados → Link de análise de hoje) ou com "
+    "`mensageiro analysis-link`."
+)
+
+
+def _network_reason(reason: object) -> str:
+    if isinstance(reason, ConnectionRefusedError):
+        return "conexão recusada (o serviço está no ar?)"
+    if isinstance(reason, socket.gaierror):
+        return "nome não encontrado (DNS)"
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "tempo esgotado"
+    if isinstance(reason, ssl.SSLError):
+        return "erro de TLS (certificado?)"
+    return "falha de rede"
+
+
 def fetch_json(url: str) -> Any:
     req = urllib.request.Request(url, headers={"user-agent": "mensageiro-backtest"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.load(resp)
+    host = urllib.parse.urlsplit(url).netloc
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise LoadError(
+                "o link de análise não vale mais: ele muda todo dia à meia-noite UTC e pode ter "
+                "sido trocado no painel (ou o link de análise está desligado). " + LINK_HINT
+            ) from None
+        if exc.code == 429:
+            raise LoadError("acessos demais por minuto; espere um minuto e rode de novo") from None
+        if exc.code == 422:
+            raise LoadError("parâmetro recusado pelo serviço: --dias vai de 1 a 15") from None
+        raise LoadError(f"o serviço respondeu HTTP {exc.code} em {host}") from None
+    except urllib.error.URLError as exc:
+        raise LoadError(f"não consegui falar com {host}: {_network_reason(exc.reason)}") from None
+    except TimeoutError:
+        raise LoadError(f"não consegui falar com {host}: tempo esgotado") from None
+    except json.JSONDecodeError:
+        raise LoadError(
+            f"a resposta de {host} não é JSON: confira se o endereço é o link de análise. "
+            + LINK_HINT
+        ) from None
 
 
 def download(link: str, days: int) -> dict[str, Any]:
@@ -73,7 +120,24 @@ def load(source: str, days: int, save: str | None = None) -> dict[str, Any]:
                 (folder / f"{name}.json").write_text(json.dumps(value, ensure_ascii=False))
         return data
     folder = Path(source)
-    return {name: json.loads((folder / f"{name}.json").read_text()) for name in ("resumo", *KINDS)}
+    if not folder.is_dir():
+        raise LoadError(
+            f"{source} não é um link (http/https) nem uma pasta existente. " + LINK_HINT
+        )
+    names = ("resumo", *KINDS)
+    missing = [f"{n}.json" for n in names if not (folder / f"{n}.json").is_file()]
+    if missing:
+        raise LoadError(
+            f"faltam arquivos em {source}: {', '.join(missing)}. A pasta vem de uma execução "
+            "anterior com --salvar."
+        )
+    data = {}
+    for name in names:
+        try:
+            data[name] = json.loads((folder / f"{name}.json").read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise LoadError(f"{folder / f'{name}.json'} não é JSON válido") from None
+    return data
 
 
 # ------------------------------------------------------------------ modelo
@@ -379,7 +443,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--salvar", help="pasta onde guardar os JSON baixados")
     parser.add_argument("--saida", help="arquivo Markdown (padrão: a tela)")
     args = parser.parse_args(argv)
-    data = load(args.fonte, args.dias, args.salvar)
+    try:
+        data = load(args.fonte, args.dias, args.salvar)
+    except LoadError as exc:
+        # Mensagem legível em vez do traceback; 1 = não rodou (2 = validação abaixo de 95%).
+        print(f"erro: {exc}", file=sys.stderr)
+        return 1
     text, results = report(data, args.raio)
     if args.saida:
         Path(args.saida).write_text(text)

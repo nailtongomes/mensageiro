@@ -17,6 +17,7 @@ from .hashing import canary_key, mask_urls
 from .repository import EXPIRED, PENDING, UNDECRYPTABLE, Filters
 from .schema import alert_state, attempts, audit_log, webhooks
 from .stats import Stats, TtlCache
+from .texts import plural
 from .upkeep import config_warnings, disk_status
 
 if TYPE_CHECKING:
@@ -159,8 +160,8 @@ class Alerts:
                     "stuck_pending",
                     "warning",
                     "Webhooks pendentes há muito tempo",
-                    f"{stuck} webhooks seguem sem confirmação há mais de "
-                    f"{s.alert_stuck_pending_seconds // 3600}h.",
+                    plural(stuck, "webhook segue", "webhooks seguem")
+                    + f" sem confirmação há mais de {s.alert_stuck_pending_seconds // 3600}h.",
                     value=stuck,
                     threshold=0,
                 )
@@ -172,7 +173,7 @@ class Alerts:
                     "expiring_soon",
                     "warning",
                     "Webhooks perto de expirar",
-                    f"{expiring_soon} webhooks expiram nas próximas "
+                    f"{plural(expiring_soon, 'webhook expira', 'webhooks expiram')} nas próximas "
                     f"{s.alert_expiring_within_seconds // 3600}h sem confirmação.",
                     value=expiring_soon,
                     threshold=0,
@@ -186,7 +187,8 @@ class Alerts:
                     "expired_recently",
                     "critical",
                     "Webhooks expirados sem entrega",
-                    f"{expired_recent} webhooks expiraram sem confirmação nas últimas 24h. "
+                    f"{plural(expired_recent, 'webhook expirou', 'webhooks expiraram')} sem "
+                    "confirmação nas últimas 24h. "
                     "Use /retry para reabrir se ainda fizer sentido.",
                     value=expired_recent,
                     threshold=0,
@@ -200,7 +202,8 @@ class Alerts:
                     "undecryptable",
                     "critical",
                     "Entregas encerradas: segredo não decifra",
-                    f"{undecryptable} entregas encerradas nas últimas 24h: segredo não decifra "
+                    plural(undecryptable, "entrega encerrada", "entregas encerradas")
+                    + " nas últimas 24h: segredo não decifra "
                     "com MENSAGEIRO_ENCRYPTION_KEYS (chave removida ou trocada). Nada foi "
                     "enviado. Restaure a chave antiga na lista (depois da atual) e reabra com "
                     "/retry as de GET /v1/webhooks?situation=expired:undecryptable.",
@@ -241,7 +244,8 @@ class Alerts:
                     f"destination_failing:{g['group']}",
                     "warning",
                     f"Destino falhando: {g['group']}",
-                    f"{g['failing']} webhooks pendentes com falha para {g['group']} "
+                    plural(g["failing"], "webhook pendente", "webhooks pendentes")
+                    + f" com falha para {g['group']} "
                     f"(até {g['max_attempts']} tentativas). Último erro: {g['sample_error']}",
                     value=g["failing"],
                     threshold=0,
@@ -273,8 +277,10 @@ class Alerts:
                     "ingest_invalid",
                     "warning",
                     "Itens inválidos na rota de ingestão",
-                    f"{invalid} itens recebidos por POST /v1/ingest nas últimas 24h eram "
-                    "inválidos: a fila de origem recebeu 200 e não vai repetir. Revise em "
+                    plural(invalid, "item recebido", "itens recebidos")
+                    + " por POST /v1/ingest nas últimas 24h "
+                    + ("era inválido" if invalid == 1 else "eram inválidos")
+                    + ": a fila de origem recebeu 200 e não vai repetir. Revise em "
                     "GET /v1/ignored?reason=invalid (o motivo está em detail), corrija a "
                     "origem e descarte os revisados.",
                     value=invalid,
@@ -289,7 +295,8 @@ class Alerts:
                     "spool_ignored",
                     "warning",
                     "Pedidos do spool ignorados na consolidação",
-                    f"{spool_ignored} pedidos aceitos pelo spool (202) não foram aplicados nas "
+                    f"{plural(spool_ignored, 'pedido aceito', 'pedidos aceitos')} pelo spool (202) "
+                    f"{'não foi aplicado' if spool_ignored == 1 else 'não foram aplicados'} nas "
                     "últimas 24h: source_version antiga ou mais antigos que a revisão atual. "
                     "Revise em GET /v1/ignored?reason=spool_conflict,spool_stale e libere os "
                     "falsos positivos.",

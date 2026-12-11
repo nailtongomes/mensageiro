@@ -19,6 +19,8 @@ from urllib.parse import urlsplit
 
 import anyio.to_thread
 from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import (
@@ -62,6 +64,7 @@ from ..stats import REPORT_KINDS, TtlCache
 from ..testrun import check_test_url, is_test_url, run_id, scenario_requests
 from ..testrun import summary as test_run_summary
 from ..versions import parse_source_version
+from .errors import http_message, translate, validation_message
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +79,15 @@ WORKER_RESTART_MAX_SECONDS = 60.0
 WORKER_STABLE_SECONDS = 300.0
 # Espera pela consolidação do spool em andamento ao desligar.
 SPOOL_CLOSE_SECONDS = 5.0
+FAVICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
+    '<rect width="32" height="32" rx="7" fill="#2f6feb"/>'
+    '<path d="M7 10h18v12H7z" fill="none" stroke="#fff" stroke-width="2.2" '
+    'stroke-linejoin="round"/>'
+    '<path d="m7 10 9 7 9-7" fill="none" stroke="#fff" stroke-width="2.2" '
+    'stroke-linejoin="round"/></svg>'
+)
+
 HTTP_ERROR_CODES = {
     401: "unauthorized",
     403: "forbidden",
@@ -674,15 +686,30 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     async def http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
         # Mesmo formato dos outros erros ({"error", "message"}, api.md); "detail" continua
         # para quem já lê o formato do FastAPI (D-53: /v1 só ganha campos).
-        message = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+        # O texto padrão do Starlette ("Method Not Allowed", "Not Found") vira português (D-75).
+        message = http_message(exc.status_code, exc.detail)
         return JSONResponse(
             {
                 "error": HTTP_ERROR_CODES.get(exc.status_code, "http_error"),
                 "message": message,
-                "detail": exc.detail,
+                "detail": message if isinstance(exc.detail, str) else exc.detail,
             },
             status_code=exc.status_code,
             headers=getattr(exc, "headers", None),
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+        # Mesmo formato dos outros erros, em português; "detail" continua com a lista do
+        # FastAPI (D-53), com o "msg" de cada item traduzido (D-75).
+        errors = exc.errors()
+        return JSONResponse(
+            {
+                "error": "validation_error",
+                "message": validation_message(errors),
+                "detail": jsonable_encoder(translate(errors)),
+            },
+            status_code=422,
         )
 
     @app.exception_handler(OverflowError)
@@ -949,9 +976,10 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                     "key": key if isinstance(key, str) else None,
                     "status_code": 422,
                     "error": "validation_error",
+                    "message": validation_message(exc.errors()),
                     # Sem os valores recebidos: o payload pode ter dados sensíveis.
-                    "detail": exc.errors(
-                        include_url=False, include_input=False, include_context=False
+                    "detail": translate(
+                        exc.errors(include_url=False, include_input=False, include_context=False)
                     ),
                 }
                 continue
@@ -1689,6 +1717,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     share_html = (
         resources.files("mensageiro").joinpath("dashboard/share.html").read_text(encoding="utf-8")
     )
+    share_invalid_html = (
+        resources.files("mensageiro")
+        .joinpath("dashboard/share-invalid.html")
+        .read_text(encoding="utf-8")
+    )
     share_headers = {
         "cache-control": "no-store",
         "referrer-policy": "no-referrer",
@@ -1752,8 +1785,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     def share_page(token: str) -> HTMLResponse:
         if shares.resolve(token) is None:
             return HTMLResponse(
-                "<!doctype html><meta charset=utf-8><title>Link inválido</title>"
-                "<p>Link inválido ou revogado.</p>",
+                share_invalid_html,
                 status_code=404,
                 headers=share_headers,
             )
@@ -2025,6 +2057,15 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     @app.get("/", include_in_schema=False)
     def root() -> RedirectResponse:
         return RedirectResponse("/dashboard")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def favicon() -> Response:
+        # O painel já traz o ícone embutido; isto evita o 404 de quem pede o padrão.
+        return Response(
+            FAVICON_SVG,
+            media_type="image/svg+xml",
+            headers={"cache-control": "public, max-age=86400"},
+        )
 
     @app.get("/dashboard", include_in_schema=False)
     def dashboard() -> HTMLResponse:

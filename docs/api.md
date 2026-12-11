@@ -17,8 +17,10 @@ objetos em JSON na célula; `sep=;` para o Excel em português). Até 5.000 linh
 
 **Erros** vêm como `{"error": "<código>", "message": "<texto>"}`, mais campos do caso
 (ex.: `current_source_version`). Os de autenticação, permissão, rota e limite (`401`, `403`,
-`404`, `429`) também trazem `detail`, o formato antigo. Erro de validação (`422`) segue o formato
-do FastAPI (`detail` com a lista). Texto com NUL (`\u0000`) em `url`, `user_id` ou `labels` é
+`404`, `405`, `429`) também trazem `detail`, o formato antigo. Erro de validação (`422`) vem como
+`{"error": "validation_error", "message": "parâmetro since: campo obrigatório", "detail": [...]}`:
+`message` resume em uma linha e `detail` mantém a lista do FastAPI (`type`, `loc`, `msg`), com o
+`msg` em português ([D-75](decisoes.md)). Texto com NUL (`\u0000`) em `url`, `user_id` ou `labels` é
 recusado (`422`), assim como `url` com espaço ou caractere de controle (`\r`, `\n`, `\t`,
 `\x7f`). Corpo acima de `MAX_BODY_BYTES` responde `413`, com ou sem `Content-Length`, e corpo que
 não chega inteiro em `HTTP_BODY_TIMEOUT_SECONDS` (30 s) responde `408 request_timeout`
@@ -213,7 +215,8 @@ completo. A resposta é `200` com um resultado por item, na ordem enviada:
   {"index": 1, "status_code": 409, "key": "42:124", "error": "conflict",
    "message": "source_version menor que a atual", "current_source_version": 5},
   {"index": 2, "status_code": 422, "key": "42:125", "error": "validation_error",
-   "detail": [{"type": "missing", "loc": ["url"], "msg": "Field required"}]}
+   "message": "url: campo obrigatório",
+   "detail": [{"type": "missing", "loc": ["url"], "msg": "campo obrigatório"}]}
  ]}
 ```
 
@@ -490,7 +493,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.7.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.7.1 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o

@@ -11,6 +11,37 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.7.1] - 2026-12-11
+
+Correções da revisão de testes da 1.7.0: tudo em português, sem mistura de idiomas (D-75). Sem
+migration; a API só ganhou campos.
+
+### Corrigido
+
+- Erro de validação (`422`) no mesmo formato dos outros: `error: "validation_error"` e `message`
+  em português (ex.: `parâmetro since: campo obrigatório`). `detail` mantém a lista do FastAPI,
+  com o `msg` traduzido. Itens recusados em `/v1/webhooks:batch` também ganham `message`.
+- `405` e `404` de rota inexistente em português ("método não permitido nesta rota").
+- Plural nos alertas e no log: "1 webhook expirou".
+- Painel no celular: alerta com texto longo sem espaço (ex.: `config_warning` com nome de
+  variável) alargava a página; agora quebra a linha.
+- Datas do painel e do painel compartilhado sempre em pt-BR, no fuso do navegador (antes seguiam o
+  idioma do navegador, no meio de textos em português). Severidade, resultado da tentativa e tipo
+  de revisão traduzidos.
+- `GET /favicon.ico` respondia `404`; os painéis trazem o ícone embutido.
+- Página de link inválido do painel compartilhado com estilo e `lang="pt-BR"`.
+- `scripts/backtest.py` explica o erro (link vencido, serviço fora, pasta incompleta) e sai com
+  código 1, em vez do traceback.
+
+### Alterado
+
+- Painel compartilhado: "Aguardando (total)" deixa claro que inclui as retentativas, e "Mais
+  recentes" não repete o que já está em "Precisam de atenção".
+- Link de análise: a validade mostra também a hora em UTC; os eventos trazem `gerado_em`, e o
+  documento avisa que o resumo pode estar até `ANALYSIS_CACHE_SECONDS` atrás.
+- `docs/operacao.md`: `LEASE_MARGIN_SECONDS` e o que acontece quando um worker morre no meio de
+  envios (verificado com PostgreSQL e 3 workers: nada se perde, volta em ~40 s).
+
 ## [1.7.0] - 2026-12-07
 
 Dados de produção para diagnóstico e backtest, sem acesso ao servidor (D-74). Sem migration;

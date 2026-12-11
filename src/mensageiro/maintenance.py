@@ -21,6 +21,7 @@ from .db import MAINTENANCE_LOCK_ID
 from .hashing import canary_key
 from .repository import CANCELLED, DELIVERED, EXPIRED, PENDING, PutRequest, Repository
 from .schema import attempts, audit_log, ignored, labels, revisions, webhooks, workers
+from .texts import plural
 
 log = logging.getLogger(__name__)
 
@@ -142,7 +143,9 @@ class Maintenance:
             if len(rows) < self.settings.prune_batch:
                 break
         if total:
-            log.warning("%d webhooks expiraram sem confirmação", total)
+            log.warning(
+                "%s sem confirmação", plural(total, "webhook expirou", "webhooks expiraram")
+            )
         return total
 
     def _max_batches(self) -> int:

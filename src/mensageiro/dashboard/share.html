@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
 <meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%232f6feb'/%3E%3Cpath d='M7 10h18v12H7z' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='m7 10 9 7 9-7' fill='none' stroke='%23fff' stroke-width='2.2' stroke-linejoin='round'/%3E%3C/svg%3E">
 <title>Entregas de webhooks</title>
 <style>
   /* Mesma paleta do painel interno (D-73); ?tema=escuro|claro fixa o tema. */
@@ -72,11 +73,11 @@
     <div class="scroll"><table id="attention"></table></div>
   </section>
   <section>
-    <h2>Mais recentes</h2>
+    <h2 id="recent-title">Mais recentes</h2>
     <div class="scroll"><table id="recent"></table></div>
   </section>
   <p class="muted">Somente leitura. Mostra a situação de cada pedido no serviço de entrega, sem o
-    conteúdo enviado. Atualiza sozinho.</p>
+    conteúdo enviado. Atualiza sozinho. Horários no fuso deste navegador.</p>
 </main>
 <section id="fail" hidden>
   <h2>Painel indisponível</h2>
@@ -117,12 +118,11 @@ function age(seconds) {
   if (seconds < 172800) return (seconds / 3600).toFixed(1) + " h";
   return Math.round(seconds / 86400) + " d";
 }
-function when(ms) {
-  if (!ms) return "—";
-  const d = new Date(ms);
-  return d.toLocaleDateString(undefined, { day: "2-digit", month: "2-digit" }) + " " +
-    d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-}
+// Datas em pt-BR, no fuso do navegador (o mesmo idioma dos textos, D-75).
+const WHEN = new Intl.DateTimeFormat("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+const CLOCK = new Intl.DateTimeFormat("pt-BR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
+function when(ms) { return ms ? WHEN.format(ms).replace(",", "") : "—"; }
 function pct(x) { return x === null || x === undefined ? "—" : (x * 100).toFixed(1) + "%"; }
 function kpi(label, value, cls, title) {
   return h("div", { class: "kpi " + (cls || ""), title },
@@ -157,8 +157,8 @@ function render(d) {
   overall.textContent = bad ? "com falhas" : (p.retrying || late ? "atenção" : "normal");
   $("kpis").replaceChildren(
     kpi("Entregues", w.delivered, ""),
-    kpi("Aguardando", p.total, late ? "warn" : "", "Pedidos ainda não entregues"),
-    kpi("Em retentativa", p.retrying, p.retrying ? "warn" : "", "Destino respondeu erro; nova tentativa agendada"),
+    kpi("Aguardando (total)", p.total, late ? "warn" : "", "Todos os pedidos ainda não entregues, inclusive os em retentativa"),
+    kpi("Em retentativa", p.retrying, p.retrying ? "warn" : "", "Parte dos aguardando: o destino respondeu erro e há nova tentativa agendada"),
     kpi("Expirados", w.expired, w.expired ? "crit" : "", "Não entregues dentro do prazo"),
     kpi("Falha nas tentativas", pct(w.failure_rate), w.failure_rate > 0.2 ? "warn" : ""),
     kpi("Tempo até entregar (p95)", age(w.delivery_lag_seconds.p95), ""),
@@ -166,8 +166,13 @@ function render(d) {
   );
   $("attention-box").hidden = !d.attention.length;
   table($("attention"), d.attention, "Nada pendente com erro.");
-  table($("recent"), d.recent, "Nenhum pedido no período de retenção.");
-  $("updated").textContent = "atualizado " + new Date(d.generated_at).toLocaleTimeString();
+  // "Mais recentes" sem repetir o que já está em "Precisam de atenção".
+  const shown = new Set(d.attention.map((x) => x.key));
+  const recent = d.recent.filter((x) => !shown.has(x.key));
+  $("recent-title").textContent = d.attention.length ? "Outros mais recentes" : "Mais recentes";
+  table($("recent"), recent, d.recent.length ? "Os mais recentes já estão em “Precisam de atenção”." : "Nenhum pedido no período de retenção.");
+  $("updated").textContent = "atualizado às " + CLOCK.format(d.generated_at);
+  $("updated").title = "horários em " + TZ;
   $("view").hidden = false;
   $("fail").hidden = true;
 }
