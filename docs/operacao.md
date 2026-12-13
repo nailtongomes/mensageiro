@@ -383,7 +383,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.10.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.11.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -611,3 +611,12 @@ Em `/v1/spool`, observe `max_file_percent` (70/90%, maior arquivo incluindo WAL)
 `no_progress_seconds` (120/300 s com o mesmo primeiro item) e `unreadable_files` (aviso
 imediato, crítico após 60 s). A observação começa por processo. Com arquivo ilegível,
 totais podem estar incompletos. Preserve os arquivos e investigue permissões, disco e banco.
+
+
+## Espera e resultado incerto no painel
+
+Consultas JSON têm prazo de 15 segundos. Se a atualização falhar, os dados anteriores e a
+idade da última atualização completa permanecem visíveis. Atualize novamente após verificar
+conectividade. Uma ação administrativa com comunicação interrompida pode ter sido concluída.
+Confira o estado antes de repetir. Um token ou link gerado cuja resposta se perdeu pode exigir
+nova emissão. O painel não repete automaticamente essas ações.

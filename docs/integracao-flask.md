@@ -110,7 +110,7 @@ destinos `test://` sob o `user_id` de teste. Ele não depende do código do Flas
 própria imagem:
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.10.0 adequacy \
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.11.0 adequacy \
   --url https://mensageiro.exemplo.com --token "$MENSAGEIRO_TOKEN" \
   --ingest-token "$MENSAGEIRO_INGEST_TOKEN"
 ```
@@ -417,3 +417,11 @@ Se o banco estiver inacessível para validar revogação, tokens do painel receb
 `Retry-After`. Mantenha o reenvio da fila de contingência. Uma falha de escrita após
 autenticação ainda pode ir para o spool. Operações administrativas como criar links,
 ler secrets e executar smoke continuam exigindo credenciais globais com as permissões adequadas.
+
+
+## Espera solicitada pelo servidor
+
+O cliente de exemplo interpreta `Retry-After` em segundos ou data HTTP, inclusive nas falhas
+HTTP do lote. Valores negativos, não finitos e inválidos são ignorados. Datas passadas indicam
+zero segundos. `Decision.retry_after` informa o atraso ao chamador; o cliente não dorme nem
+agenda reenvios por conta própria. O outbox continua sendo responsabilidade do FlaskHub.

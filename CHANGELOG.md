@@ -11,6 +11,22 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.11.0] - 2026-12-13
+
+### Adicionado
+
+- Capacidades específicas em whoami e orientação de permissão nas recusas 403, preservando
+  can_write, can_publish e as regras existentes. O painel explica o papel ao gerar tokens.
+
+### Corrigido
+
+- Prazo de 15 segundos nas consultas JSON do painel, com dados anteriores preservados e
+  indicação de desatualização. Falhas de comunicação em ações indicam resultado incerto.
+- Proteção contra submissões repetidas e cliques sintéticos duplicados nas ações do painel.
+- Cliente FlaskHub aceita Retry-After numérico ou data HTTP e o preserva nas falhas de lote.
+
+Sem migração de banco ou alteração das permissões de publicação.
+
 ## [1.10.0] - 2026-12-13
 
 ### Corrigido
