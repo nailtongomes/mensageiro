@@ -3,13 +3,14 @@
 As rotas `/v1/*` e `/metrics` usam `Authorization: Bearer <token>`, exceto a ingestão
 por token na URL. Tokens globais administrativos vêm de `MENSAGEIRO_API_TOKENS`
 (lista separada por vírgula, para trocar sem derrubar o serviço). Tokens de aplicação
-`publisher` e `reader` têm o escopo descrito em na seção de aplicações e credenciais abaixo.
+`publisher` e `reader` têm o escopo descrito na seção de aplicações e credenciais abaixo.
 `/health`, `/ready` e a casca HTML de `/dashboard` são abertos; os dados do painel usam o token.
 
 **Tokens só de leitura** (`MENSAGEIRO_API_READONLY_TOKENS`, D-28): servem para o painel de
 consulta, monitoramento e automações que só leem (ex.: o relatório do n8n). Acessam todos os
 `GET` (inclusive payloads, CSV e `/metrics`), menos exportação e secrets; recebem `403` em `PUT`,
-`POST` e `DELETE`. `GET /v1/whoami` responde `{"role": "admin" | "read", "actor": "token:…",
+`POST` e `DELETE`, exceto o smoke padrão sem URL descrito abaixo.
+`GET /v1/whoami` responde `{"role": "admin" | "read", "actor": "token:…",
 "can_write": true | false}` para tokens globais. Para credenciais de aplicação, veja
 `can_publish` e o significado administrativo de `can_write` na seção de aplicações abaixo.
 
