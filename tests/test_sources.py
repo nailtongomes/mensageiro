@@ -78,6 +78,32 @@ def test_flaskhub_rotation(client, repo):
     assert client.patch("/v1/sources/1?enabled=false").status_code == 409
 
 
+@pytest.mark.parametrize("new_source", [False, True])
+def test_publisher_publishes_but_cannot_administer_links_smoke_or_secret(client, new_source):
+    sid = create(client) if new_source else 1
+    headers = auth(issue(client, sid))
+    assert client.put(KEY, json=BODY, headers=headers).status_code == 201
+    assert client.get(KEY, headers=headers).status_code == 200
+    me = client.get("/v1/whoami", headers=headers).json()
+    assert me["role"] == "publisher" and me["source_id"] == sid
+    assert me["can_publish"] is True and me["can_write"] is False
+    admin_headers = scope(sid)
+    link = client.post("/v1/shares/42", headers=admin_headers)
+    assert link.status_code == 201
+    for method, path in [
+        ("POST", "/v1/shares/42"),
+        ("GET", "/v1/shares"),
+        ("DELETE", "/v1/shares/42"),
+        ("POST", "/v1/smoke"),
+        ("GET", KEY + "/secret"),
+    ]:
+        response = client.request(method, path, headers=headers)
+        assert response.status_code == 403, (method, path, response.text)
+    assert client.get(KEY + "/secret", headers=admin_headers).status_code == 200
+    assert client.get(link.json()["path"] + "/data").status_code == 200
+    assert len(client.get("/v1/shares", headers=admin_headers).json()["items"]) == 1
+
+
 def test_same_user_and_key(client, clock):
     sid = create(client)
     pub = auth(issue(client, sid))

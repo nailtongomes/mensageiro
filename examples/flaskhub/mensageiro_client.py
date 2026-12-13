@@ -237,7 +237,10 @@ Alert = Callable[[Decision], None]
 
 @dataclass
 class MensageiroClient:
-    http: httpx.Client  # base_url do mensageiro e Authorization: Bearer <token de escrita>
+    # base_url do mensageiro e Authorization: Bearer. publish/publish_many aceitam
+    # publisher da aplicação ou token global de MENSAGEIRO_API_TOKENS (aplicação 1).
+    # share_link exige token global administrativo em um cliente separado.
+    http: httpx.Client
     save_outbox: SaveOutbox
     alert: Alert = field(default=lambda d: log.error("mensageiro: %s %s", d.key, d.detail))
     breaker: CircuitBreaker = field(default_factory=CircuitBreaker)
@@ -274,7 +277,10 @@ class MensageiroClient:
         """Gera o link só leitura do painel deste cliente (D-44) e devolve a URL completa.
 
         Gerar de novo **substitui** o link anterior: chame uma vez e guarde a URL no FlaskHub
-        (ex.: ``client_prefs["mensageiro_share_url"]``). Exige token de escrita."""
+        (ex.: ``client_prefs["mensageiro_share_url"]``). Exige token global administrativo
+        de ``MENSAGEIRO_API_TOKENS``; um token de aplicação ``publisher`` recebe 403.
+        Use outra instância com credencial administrativa. Para outra aplicação,
+        configure nela ``X-Mensageiro-Source-Id`` com o ID desejado."""
         resp = self.http.post(f"/v1/shares/{user_id}", timeout=_t(self.timeout))
         resp.raise_for_status()
         return str(resp.json()["url"])

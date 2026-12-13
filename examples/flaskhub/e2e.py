@@ -62,7 +62,7 @@ TZ = timezone(timedelta(hours=-3))
 @dataclass
 class Config:
     mensageiro_url: str
-    token: str  # token de escrita do mensageiro (o mesmo do FlaskHub)
+    token: str  # publisher da aplicação ou token global administrativo do mensageiro
     n8n_url: str  # .../webhook/mensageiro-e2e (URL de produção do fluxo ativo)
     secret: str  # whsec_..., o mesmo colado no nó Code do n8n
     n8n_log_url: str | None = None  # padrão: n8n_url + "-log"
@@ -306,7 +306,7 @@ class E2E:
             return False
         if resp.status_code != 200:
             hints = {
-                401: "token errado: use o token de escrita (MENSAGEIRO_API_TOKENS)",
+                401: "token errado: use publisher da aplicação ou token global de MENSAGEIRO_API_TOKENS",
                 403: "IP do FlaskHub banido ou token só de leitura; veja a aba Bloqueios (D-58)",
             }
             report.step(
