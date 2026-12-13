@@ -11,6 +11,20 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.9.0] - 2026-12-13
+
+### Adicionado
+
+- Aplicações no painel e na API, tokens de publicação, leitura e ingestão com rotação gradual.
+- Isolamento de chaves, usuários, estatísticas e links por aplicação. O histórico, o spool antigo
+  e as credenciais de ambiente continuam na aplicação padrão.
+- Visão das últimas 24 horas com entregas recuperadas e tentativas extras.
+
+### Atualização
+
+- Faça backup e atualize todos os processos antes de cadastrar outro publicador. A migração 0007
+  recria tabelas no SQLite. Veja a [troca gradual no FlaskHub](docs/integracao-flask.md).
+
 ## [1.8.0] - 2026-12-11
 
 ### Adicionado

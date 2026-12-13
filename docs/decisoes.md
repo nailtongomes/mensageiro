@@ -981,3 +981,14 @@ informa limites da validação. Erros ganham orientação aditiva para repetiç�
 sem tag inicia o release existente, incluindo CI, atualização, benchmark, publicação multiarch
 e atestado. Versão já publicada pula os jobs. Disparo manual e por tag continuam disponíveis.
 A concorrência serializa releases e a tag aponta para o commit verificado.
+
+## Aplicações na versão 1.9.0
+
+**D-79. A credencial identifica a aplicação.** IPs de saída podem ser compartilhados ou mudar.
+A aplicação 1 mantém as credenciais de ambiente, os dados e os links existentes. A migração
+0007 substitui a unicidade da chave e do usuário de links por unicidade dentro da aplicação.
+O contexto da requisição delimita consultas. O pedido carrega o identificador explicitamente
+no escritor e no spool para continuar correto mesmo em lotes de várias origens. A autenticação
+de tokens gerenciados consulta o banco a cada requisição para respeitar revogações.
+O identificador da aplicação participa do HMAC da análise e dos apelidos, mantendo o formato
+anterior para a aplicação 1. Alertas operacionais e limites de entrega por destino são globais.

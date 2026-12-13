@@ -166,7 +166,7 @@ class Ingestor:
             return self._to_spool(items)
         # Ordena por chave (estável: a ordem de cada chave se mantém). Assim escritores
         # paralelos (PostgreSQL) travam linhas sempre na mesma ordem e não entram em deadlock.
-        order = sorted(range(len(items)), key=lambda i: items[i][0].key)
+        order = sorted(range(len(items)), key=lambda i: (items[i][0].source_id, items[i][0].key))
         try:
             applied = self.repo.put_many([items[i][0] for i in order])
         except Exception as exc:

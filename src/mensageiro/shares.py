@@ -30,6 +30,7 @@ from .repository import (
     situation_of,
 )
 from .schema import attempts, ignored, share_links, webhooks
+from .scope import source_id
 
 if TYPE_CHECKING:
     from .repository import Repository
@@ -65,28 +66,28 @@ class Shares:
         self.clock = repo.clock
         # Visão por user_id em cache (SHARE_VIEW_CACHE_SECONDS): cada iframe aberto atualiza
         # sozinho, e várias abas do mesmo cliente não viram várias leituras do banco.
-        self._cache: OrderedDict[str, tuple[int, dict[str, Any]]] = OrderedDict()
+        self._cache: OrderedDict[tuple[int, str], tuple[int, dict[str, Any]]] = OrderedDict()
         self._cache_lock = threading.Lock()
 
     def cached_view(self, user_id: str) -> dict[str, Any]:
         ttl_ms = int(self.repo.settings.share_view_cache_seconds * 1000)
         now = self.clock.now_ms()
         with self._cache_lock:
-            hit = self._cache.get(user_id)
+            hit = self._cache.get((source_id.get(), user_id))
             if hit is not None and now - hit[0] < ttl_ms:
                 return hit[1]
         data = self.view(user_id)
         if ttl_ms > 0:
             with self._cache_lock:
-                self._cache[user_id] = (now, data)
-                self._cache.move_to_end(user_id)
+                self._cache[source_id.get(), user_id] = (now, data)
+                self._cache.move_to_end((source_id.get(), user_id))
                 while len(self._cache) > VIEW_CACHE_MAX_USERS:
                     self._cache.popitem(last=False)
         return data
 
     def forget(self, user_id: str) -> None:
         with self._cache_lock:
-            self._cache.pop(user_id, None)
+            self._cache.pop((source_id.get(), user_id), None)
 
     # ------------------------------------------------------------ gestão (token completo)
     def create(self, user_id: str, actor: str) -> dict[str, Any]:
@@ -95,12 +96,17 @@ class Shares:
         now = self.clock.now_ms()
         with self.db.write() as conn:
             replaced = (
-                conn.execute(delete(share_links).where(share_links.c.user_id == user_id)).rowcount
+                conn.execute(
+                    delete(share_links).where(
+                        share_links.c.source_id == source_id.get(), share_links.c.user_id == user_id
+                    )
+                ).rowcount
                 > 0
             )
             conn.execute(
                 insert(share_links),
                 {
+                    "source_id": source_id.get(),
                     "user_id": user_id,
                     "token_hash": token_hash(token),
                     "created_at": now,
@@ -121,7 +127,11 @@ class Shares:
     def revoke(self, user_id: str, actor: str) -> None:
         now = self.clock.now_ms()
         with self.db.write() as conn:
-            gone = conn.execute(delete(share_links).where(share_links.c.user_id == user_id))
+            gone = conn.execute(
+                delete(share_links).where(
+                    share_links.c.source_id == source_id.get(), share_links.c.user_id == user_id
+                )
+            )
             if not gone.rowcount:
                 raise NotFound("nenhum link ativo para este user_id", user_id=user_id)
             self.repo._audit(conn, actor, "share_revoke", user_id, 1, None, now)
@@ -134,7 +144,9 @@ class Shares:
                     share_links.c.created_at,
                     share_links.c.created_by,
                     share_links.c.last_used_at,
-                ).order_by(share_links.c.user_id)
+                )
+                .where(share_links.c.source_id == source_id.get())
+                .order_by(share_links.c.user_id)
             ).mappings()
             return [dict(r) for r in rows]
 
@@ -147,9 +159,9 @@ class Shares:
         with self.db.read() as conn:
             row = (
                 conn.execute(
-                    select(share_links.c.user_id, share_links.c.last_used_at).where(
-                        share_links.c.token_hash == digest
-                    )
+                    select(
+                        share_links.c.source_id, share_links.c.user_id, share_links.c.last_used_at
+                    ).where(share_links.c.token_hash == digest)
                 )
                 .mappings()
                 .first()
@@ -164,13 +176,14 @@ class Shares:
                     .where(share_links.c.token_hash == digest)
                     .values(last_used_at=now)
                 )
+        source_id.set(row["source_id"])
         return str(row["user_id"])
 
     def view(self, user_id: str) -> dict[str, Any]:
         """Resumo de um cliente para o painel compartilhado (sem payload, URL nem secrets)."""
         now = self.clock.now_ms()
         since = now - VIEW_WINDOW_SECONDS * 1000
-        mine = webhooks.c.user_id == user_id
+        mine = (webhooks.c.source_id == source_id.get()) & (webhooks.c.user_id == user_id)
         with self.db.read() as conn:
             by_status = {s: 0 for s in (PENDING, DELIVERED, EXPIRED, CANCELLED)}
             for status, count in conn.execute(
@@ -213,7 +226,9 @@ class Shares:
             )
             awaiting = conn.execute(
                 select(func.count()).where(
-                    ignored.c.user_id == user_id, ignored.c.status == "ignored"
+                    ignored.c.source_id == source_id.get(),
+                    ignored.c.user_id == user_id,
+                    ignored.c.status == "ignored",
                 )
             ).scalar_one()
             cols = (

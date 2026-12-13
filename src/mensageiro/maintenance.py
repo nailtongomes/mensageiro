@@ -161,7 +161,9 @@ class Maintenance:
         now = self.clock.now_ms()
         with self.db.read() as conn:
             last = conn.execute(
-                select(webhooks.c.revision_created_at).where(webhooks.c.key == key)
+                select(webhooks.c.revision_created_at).where(
+                    webhooks.c.source_id == 1, webhooks.c.key == key
+                )
             ).scalar()
         if last is not None and now - last < s.test_canary_interval * 1000:
             return False
