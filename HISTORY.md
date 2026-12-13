@@ -4,6 +4,7 @@ Uma linha por merge (benchmark smoke em SQLite no runner do GitHub; ruído alto)
 
 | commit | data | PUT/s | PUT p95 ms | envio→entrega p95 ms | entregas/s | banco travado: recusados | vulns | achados S | noqa S | deps |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `45c08ea` | 2026-12-13 | 523.5 | 74.41 | 115.57 | 662.2 | 0 | 0 | 0 | 6 | 36 |
 | `c0d38ff` | 2026-12-13 | 504.6 | 78.01 | 131.73 | 688.5 | 0 | 0 | 0 | 6 | 36 |
 | `05e1653` | 2026-12-13 | 452.9 | 93.18 | 143.59 | 617.1 | 0 | 0 | 0 | 6 | 36 |
 | `b0bb092` | 2026-12-13 | 305.7 | 131.9 | 194.43 | 405.8 | 0 | 0 | 0 | 6 | 36 |
