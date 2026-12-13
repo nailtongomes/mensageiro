@@ -5,6 +5,7 @@ set -euo pipefail
 
 CURRENT="${1:-HEAD}"
 PREV="$(git describe --tags --abbrev=0 --match 'v*.*.*' "${CURRENT}^" 2>/dev/null || true)"
+PREV="${2:-$PREV}"
 if [[ -z "${PREV}" ]]; then
   echo "Nenhuma versão anterior a ${CURRENT}: nada a testar."
   exit 0

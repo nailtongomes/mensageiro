@@ -302,6 +302,7 @@ class Maintenance:
                     conn.execute(
                         select(webhooks.c.id)
                         .where(
+                            webhooks.c.source_id == 1,
                             webhooks.c.user_id == user_id,
                             webhooks.c.status.in_(TERMINAL),
                             webhooks.c.finished_at < cutoff,
@@ -322,7 +323,9 @@ class Maintenance:
                     )
                 conn.execute(
                     delete(ignored).where(
-                        ignored.c.user_id == user_id, ignored.c.last_seen_at < cutoff
+                        ignored.c.source_id == 1,
+                        ignored.c.user_id == user_id,
+                        ignored.c.last_seen_at < cutoff,
                     )
                 )
             total += len(ids)

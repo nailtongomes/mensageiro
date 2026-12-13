@@ -41,6 +41,7 @@ from ..bans import OPEN_PATHS
 from ..crypto import is_valid_secret
 from ..csvout import to_csv
 from ..db import current_revision, head_revision
+from ..diagnostics import markdown
 from ..errorclass import CLASSES
 from ..guard import host_problem
 from ..hashing import canonical_json, encode_payload, mask_urls
@@ -801,6 +802,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         "whoami",
         "info",
         "efficiency",
+        "diagnosis",
     }
     publishable = {"put_webhook", "put_webhooks_batch", "validate_webhook"}
 
@@ -960,6 +962,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     def to_request(key: str, body: PutBody) -> PutRequest:
         return PutRequest(
             source_id=source_id.get(),
+            publication=True,
             key=key,
             url=body.url,
             payload=body.payload,
@@ -1684,6 +1687,24 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         applications.revoke(ident, tid, who)
         return Response(status_code=204)
 
+    @app.put("/v1/sources/{ident}/monitor", dependencies=admin, tags=["aplicações"])
+    def monitor_source(
+        ident: int, max_silence_minutes: Annotated[int, Query(ge=0, le=525600)], who: Actor
+    ) -> dict[str, Any]:
+        return applications.monitor(ident, max_silence_minutes, who)
+
+    @app.get("/v1/reports/health", dependencies=auth, tags=["relatórios"])
+    def application_health() -> dict[int, dict[str, Any]]:
+        return services.alerts.diagnostics.reports()
+
+    @app.get("/v1/reports/usage", dependencies=admin, tags=["relatórios"])
+    def usage() -> dict[str, Any]:
+        return applications.usage()
+
+    @app.get("/v1/reports/diagnosis", dependencies=auth, tags=["relatórios"])
+    def diagnosis() -> dict[str, Any]:
+        return services.alerts.diagnostics.get(source_id.get())
+
     @app.get("/v1/reports/efficiency", dependencies=auth, tags=["relatórios"])
     def efficiency() -> dict[str, Any]:
         return applications.efficiency()
@@ -1980,6 +2001,21 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     Days = Annotated[int, Query(ge=1, le=MAX_DAYS)]
 
+    @app.get(
+        "/analysis/{token}/diagnostico.json", include_in_schema=False, dependencies=analysis_guarded
+    )
+    def diagnostic_json(response: Response) -> dict[str, Any]:
+        response.headers.update(share_headers)
+        return diagnosis()
+
+    @app.get(
+        "/analysis/{token}/diagnostico.md", include_in_schema=False, dependencies=analysis_guarded
+    )
+    def diagnostic_md() -> PlainTextResponse:
+        return PlainTextResponse(
+            markdown(diagnosis()), headers=share_headers, media_type="text/markdown"
+        )
+
     @app.get("/analysis/{token}", include_in_schema=False, dependencies=analysis_guarded)
     def analysis_document(token: str, request: Request, dias: Days = 7) -> PlainTextResponse:
         assert analysis is not None
@@ -2130,6 +2166,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return {
             "version": __version__,
             "agent_guide": "/agents.md",
+            "diagnosis": "/v1/reports/diagnosis",
             "applications": {
                 "identity": "token",
                 "roles": ["publisher", "reader", "ingest"],

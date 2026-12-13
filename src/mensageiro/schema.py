@@ -30,6 +30,9 @@ sources = Table(
     Column("slug", String(48), nullable=False, unique=True),
     Column("name", String(100), nullable=False),
     Column("enabled", Integer, nullable=False, server_default="1"),
+    Column("max_silence_minutes", Integer, nullable=False, server_default="0"),
+    Column("monitor_since", BigInteger),
+    Column("last_publication_at", BigInteger),
 )
 source_tokens = Table(
     "source_tokens",

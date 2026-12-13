@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import time
@@ -13,9 +14,10 @@ from sqlalchemy import delete, func, insert, or_, select, update
 
 from . import __version__
 from .backup import AutoBackup
+from .diagnostics import Diagnostics
 from .hashing import canary_key, mask_urls
 from .repository import EXPIRED, PENDING, UNDECRYPTABLE, Filters
-from .schema import alert_state, attempts, audit_log, webhooks
+from .schema import alert_state, attempts, audit_log, source_tokens, sources, webhooks
 from .stats import Stats, TtlCache
 from .texts import plural
 from .upkeep import config_warnings, disk_status
@@ -28,7 +30,9 @@ log = logging.getLogger(__name__)
 
 
 def not_user(user_id: str) -> Any:
-    return or_(webhooks.c.user_id.is_(None), webhooks.c.user_id != user_id)
+    return or_(
+        webhooks.c.source_id != 1, webhooks.c.user_id.is_(None), webhooks.c.user_id != user_id
+    )
 
 
 SEVERITY_ORDER = {"critical": 0, "warning": 1, "info": 2}
@@ -67,6 +71,7 @@ class Alert:
 class Alerts:
     def __init__(self, stats: Stats, spool: Spool | None = None, bans: Bans | None = None) -> None:
         self.stats = stats
+        self.diagnostics = Diagnostics(stats)
         self.spool = spool
         self.bans = bans
         self.settings = stats.settings
@@ -306,6 +311,25 @@ class Alerts:
                 )
             )
 
+        alerts += self.publisher_alerts(now)
+        for sid, report in self.diagnostics.reports().items():
+            for f in report["findings"]:
+                if f["code"] in {
+                    "queue_growing",
+                    "failures_rising",
+                    "latency_rising",
+                    "retries_rising",
+                    "throughput_down",
+                }:
+                    alerts.append(
+                        Alert(
+                            f"{f['code']}:{sid}",
+                            "warning",
+                            f"Tendência de piora na aplicação {sid}",
+                            f"{f['current']} {f['unit']}. {f['recommended_action']}",
+                            labels={"source_id": str(sid)},
+                        )
+                    )
         alerts += self.spool_alerts()
         alerts += self.host_alerts(now)
         alerts += self.analysis_alerts(now)
@@ -313,12 +337,126 @@ class Alerts:
         alerts.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.id))
         return alerts
 
+    def publisher_alerts(self, now: int) -> list[Alert]:
+        day = 86400000
+        out = []
+        with self.db.read() as conn:
+            apps = conn.execute(select(sources).where(sources.c.enabled == 1)).all()
+            t = source_tokens.c
+            tokens = conn.execute(
+                select(t.id, t.source_id, t.role, t.created_at, t.last_used_at, t.expires_at).where(
+                    t.revoked_at.is_(None)
+                )
+            ).all()
+        for app in apps:
+            sid = app.id
+            labels = {"source_id": str(sid)}
+            last = max(app.monitor_since or 0, app.last_publication_at or 0)
+            if app.max_silence_minutes and now - last >= app.max_silence_minutes * 60000:
+                out.append(
+                    Alert(
+                        f"publisher_silent:{sid}",
+                        "warning",
+                        f"Aplicação {sid} sem publicações",
+                        f"Sem publicação confirmada há {(now - last) // 60000} min. "
+                        "Verifique o publicador e o spool.",
+                        (now - last) // 60000,
+                        app.max_silence_minutes,
+                        labels,
+                    )
+                )
+            own = [r for r in tokens if r.source_id == sid]
+            active = [r for r in own if r.expires_at is None or r.expires_at > now]
+            legacy = sid == 1 and (self.settings.api_tokens or self.settings.ingest_tokens)
+            if not legacy and not any(r.role in ("publisher", "ingest") for r in active):
+                out.append(
+                    Alert(
+                        f"no_publisher:{sid}",
+                        "warning",
+                        f"Aplicação {sid} sem credencial de publicação",
+                        "Gere um token de publicação ou ingestão.",
+                        labels=labels,
+                    )
+                )
+            for r in own:
+                title = f"Aplicação {sid}, token {r.id}"
+                if r.expires_at is not None:
+                    left = r.expires_at - now
+                    if 0 < left <= 7 * day:
+                        out.append(
+                            Alert(
+                                f"token_expiring:{r.id}",
+                                "critical" if left <= day else "warning",
+                                title + " perto do vencimento",
+                                f"Restam {left / 3600000:.1f} h. Valide a troca do token.",
+                                labels=labels,
+                            )
+                        )
+                    elif (
+                        left <= 0 and r.last_used_at is not None and now - r.last_used_at <= 7 * day
+                    ):
+                        out.append(
+                            Alert(
+                                f"token_expired:{r.id}",
+                                "critical",
+                                title + " vencido com uso recente",
+                                "Confira se a integração usa outra credencial.",
+                                labels=labels,
+                            )
+                        )
+                if (
+                    r in active
+                    and r.last_used_at is None
+                    and now - r.created_at >= day
+                    and any(
+                        o.role == r.role
+                        and o.id < r.id
+                        and o.last_used_at is not None
+                        and o.last_used_at >= r.created_at
+                        for o in active
+                    )
+                ):
+                    out.append(
+                        Alert(
+                            f"rotation_pending:{r.id}",
+                            "warning",
+                            title + " ainda sem uso",
+                            "Confira a rotação antes de revogar o token anterior.",
+                            labels=labels,
+                        )
+                    )
+        return out
+
     def spool_alerts(self) -> list[Alert]:
         """Alertas do spool local (não dependem do banco principal)."""
         if self.spool is None:
             return []
         sp = self.spool.stats()
         out: list[Alert] = []
+        for key, code, title, warn, critical in [
+            (
+                "max_file_percent",
+                "spool_capacity",
+                "Ocupação do maior arquivo do spool (%)",
+                70,
+                90,
+            ),
+            ("no_progress_seconds", "spool_stalled", "Spool sem avançar (s)", 120, 300),
+            ("unreadable_seconds", "spool_unreadable", "Spool com leitura incompleta (s)", 0, 60),
+        ]:
+            value = sp.get(key, 0)
+            if value >= warn and (warn or sp.get("unreadable_files")):
+                high = value >= critical
+                out.append(
+                    Alert(
+                        code,
+                        "critical" if high else "warning",
+                        title,
+                        f"{title} = {value}. Verifique o disco, a consolidação e GET /v1/spool.",
+                        value,
+                        critical if high else warn,
+                    )
+                )
         age = sp["oldest_age_seconds"] or 0
         if sp["pending"] and age >= self.settings.alert_spool_age_seconds:
             out.append(
@@ -415,7 +553,8 @@ class Alerts:
                 "critical",
                 "Banco principal indisponível",
                 f"O banco não respondeu ({type(exc).__name__}). Novos pedidos estão sendo "
-                "aceitos pelo spool local; entregas param até o banco voltar.",
+                "aceitos pelo spool local após autenticação. "
+                "Tokens do painel exigem banco disponível. Entregas aguardam a recuperação.",
             ),
             *self.spool_alerts(),
             *self.host_alerts(self.clock.now_ms()),
@@ -463,7 +602,7 @@ class Alerts:
     def _test_counts(self, user_id: str, now: int) -> dict[str, int]:
         """O que o user_id de teste soma ao resumo geral (para descontar nos alertas)."""
         s = self.settings
-        mine = webhooks.c.user_id == user_id
+        mine = (webhooks.c.source_id == 1) & (webhooks.c.user_id == user_id)
         window_start = now - s.alert_failure_window_seconds * 1000
         with self.db.read() as conn:
             expiring = conn.execute(
@@ -500,10 +639,11 @@ class Alerts:
             webhooks.c.user_id.is_not(None),
         ]
         if excluded:
-            conds.append(webhooks.c.user_id != excluded)
+            conds.append(not_user(excluded))
         with self.db.read() as conn:
             rows = conn.execute(
                 select(
+                    webhooks.c.source_id,
                     webhooks.c.user_id,
                     func.count().label("n"),
                     func.min(webhooks.c.revision_created_at).label("oldest"),
@@ -511,27 +651,37 @@ class Alerts:
                     func.max(webhooks.c.url_host).label("host"),
                 )
                 .where(*conds)
-                .group_by(webhooks.c.user_id)
+                .group_by(webhooks.c.source_id, webhooks.c.user_id)
                 .having(func.count() >= s.alert_client_failing_min)
                 .order_by(func.count().desc())
                 .limit(20)
             ).all()
         minutes = s.alert_client_failing_seconds // 60
         out = []
-        for user_id, n, oldest, error, host in rows:
+        for sid, user_id, n, oldest, error, host in rows:
+            alert_id = (
+                f"client_failing:{user_id}"
+                if sid == 1
+                else f"source_client_failing:{sid}:{user_id}"
+            )
+            if len(alert_id) > 255:
+                alert_id = "client_digest:" + hashlib.sha256(alert_id.encode()).hexdigest()
+            suffix = "" if sid == 1 else f" · aplicação {sid}"
             hours = (now - oldest) / 3_600_000
             out.append(
                 Alert(
-                    f"client_failing:{user_id}",
+                    alert_id,
                     "warning",
-                    f"Cliente {user_id} com entregas falhando",
+                    f"Cliente {user_id} com entregas falhando{suffix}",
                     f"Cliente {user_id} com {n} entregas falhando há mais de {minutes} min "
                     f"(a mais antiga há {hours:.1f} h; destino {host}). Último erro: "
                     f"{mask_urls(error or '')[:200] or '—'}. Texto pronto para o cliente: "
-                    f"GET /v1/reports/failures?user_id={user_id}",
+                    f"GET /v1/reports/failures?user_id={user_id}"
+                    + (f" com X-Mensageiro-Source-Id: {sid}" if sid != 1 else ""),
                     value=int(n),
                     threshold=s.alert_client_failing_min,
-                    labels={"user_id": str(user_id)},
+                    labels={"user_id": str(user_id)}
+                    | ({"source_id": str(sid)} if sid != 1 else {}),
                 )
             )
         return out

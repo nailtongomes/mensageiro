@@ -992,3 +992,12 @@ no escritor e no spool para continuar correto mesmo em lotes de várias origens.
 de tokens gerenciados consulta o banco a cada requisição para respeitar revogações.
 O identificador da aplicação participa do HMAC da análise e dos apelidos, mantendo o formato
 anterior para a aplicação 1. Alertas operacionais e limites de entrega por destino são globais.
+
+**D-80. Prevenção por aplicação na 1.10.0.** Mantemos o banco compartilhado e a origem estável
+durante troca de credenciais. O monitor opcional acompanha publicações na transação de escrita,
+uma atualização condicional por origem no lote. A retenção curta do usuário de teste se aplica
+à origem padrão. O diagnóstico usa amostras limitadas, cache e comparação de duas partes da
+janela com uma referência histórica. A rota pública omite dados de infraestrutura e credenciais.
+Os planos de consulta em tabelas temporárias com 20 mil linhas indicaram vantagem do índice
+composto para filtros de uma origem entre dez. Adiamos o índice extra porque a consulta de
+diagnóstico agrupa todas as origens e cada alteração na fila teria mais um índice para manter.
