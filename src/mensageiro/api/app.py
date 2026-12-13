@@ -1713,7 +1713,10 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     async def whoami(
         request: Request, authorization: Annotated[str | None, Header()] = None
     ) -> dict[str, Any]:
-        """Papel do token (``admin`` ou ``read``) e como ele aparece na auditoria."""
+        """Papel, aplicação e capacidades do token, com identidade para auditoria.
+
+        ``can_write`` é administração global; ``can_publish`` inclui publisher.
+        """
         role = await token_role(authorization, request)
         return {
             "role": role,

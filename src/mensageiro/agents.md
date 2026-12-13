@@ -11,6 +11,10 @@ cuja versão mais recente substitui a pendente. Use chaves distintas para evento
 - A credencial define a aplicação. Não envie a origem no corpo ou em cabeçalhos de publicação.
   `publisher` permite publicação e consulta. `reader` permite consulta. Ambos ficam na própria
   aplicação. `GET /v1/reports/efficiency` mede recuperação e tentativas extras em 24 horas.
+- `publisher` recebe 403 em shares (criar, listar e revogar), smoke e leitura de secret.
+  Use token global administrativo nessas operações. O smoke padrão sem URL também aceita
+  token global só de leitura. `can_write` em whoami significa administração global;
+  `can_publish` indica publicação.
 - Para a fila legada use apenas `POST /v1/ingest/{token}` com credencial de ingestão.
   Proteja também os logs do proxy. Se receber 503, repita com a mesma chave e versão.
 - `/v1/*` exige `Authorization: Bearer <token>` por HTTPS. Leia o token do ambiente seguro.

@@ -586,7 +586,9 @@ Antes de mexer em produção, tire uma cópia:
    possível restaurar. Reserve espaço e uma janela para a migração. A 0007 recria tabelas no
    SQLite ao partir da 1.8. A 0008 adiciona três colunas ao cadastro de aplicações.
 2. Preserve os tokens de ambiente, a ordem das chaves e o diretório de spool. Se vier da 1.8,
-   pode definir `MENSAGEIRO_DEFAULT_SOURCE=flaskhub` antes de migrar. Use a aplicação padrão.
+   pode definir `MENSAGEIRO_DEFAULT_SOURCE=flaskhub` antes de executar a migração 0007.
+   A variável só vale nessa criação inicial. Não há renomeação posterior pela API ou painel;
+   alterar a variável depois não muda o identificador nem o nome salvos. Use a aplicação padrão.
 3. Coordene a pausa e os reenvios da origem, drene o spool e atualize todos os processos juntos.
    Confira `/ready`, uma chave conhecida, entregas e links antes de habilitar outros publicadores.
    Para reverter o esquema, restaure o backup e concilie pedidos aceitos após a cópia.
