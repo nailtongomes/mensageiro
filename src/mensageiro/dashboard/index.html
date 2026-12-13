@@ -435,13 +435,21 @@ function showError(e) {
   toast("Erro: " + text, "err");
 }
 // Roda uma ação de clique: erro vira aviso e o botão fica desabilitado até terminar (sem clique duplo).
+const pendingActions = new WeakSet();
 function run(el, fn) {
+  if (el && pendingActions.has(el)) return;
+  const buttons = el?.tagName === "FORM" ? [...el.querySelectorAll("button")] : el?.tagName === "BUTTON" ? [el] : [];
+  const previous = buttons.map(b => b.disabled);
+  if (el) pendingActions.add(el);
+  const release = () => {
+    if (el) pendingActions.delete(el);
+    buttons.forEach((b, i) => { b.disabled = previous[i]; b.removeAttribute("aria-busy"); });
+  };
+  buttons.forEach(b => { b.disabled = true; b.setAttribute("aria-busy", "true"); });
   let r;
-  try { r = fn(); } catch (err) { showError(err); return; }
-  if (!r || typeof r.then !== "function") return;
-  const button = el && el.tagName === "BUTTON" ? el : null;
-  if (button) { button.disabled = true; button.setAttribute("aria-busy", "true"); }
-  r.catch(showError).finally(() => { if (button) { button.disabled = false; button.removeAttribute("aria-busy"); } });
+  try { r = fn(); } catch (err) { release(); showError(err); return; }
+  if (!r || typeof r.then !== "function") { release(); return; }
+  r.catch(showError).finally(release);
 }
 function table(head, items, row) {
   return h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, head.map((t) => h("th", {}, t)))), h("tbody", {}, items.map(row))));
@@ -535,6 +543,12 @@ function sourceDetails(s) {
   const name = h("input", {id:"credential-name", placeholder:"Nome do token", maxlength:100});
   const roles = {publisher:"Publicação e consulta", reader:"Consulta", ingest:"Ingestão pela URL"};
   const role = h("select", {"aria-label":"Permissão"}, Object.entries(roles).map(([v,t]) => h("option", {value:v}, t)));
+  const permissionHelp = h("p", {id:"permission-help",class:"muted","aria-live":"polite"});
+  const explain = () => { permissionHelp.textContent = role.value === "publisher"
+    ? "Publica e consulta somente nesta aplicação. Links de clientes, smoke e leitura de secrets exigem token global. Use um cliente administrativo separado."
+    : role.value === "reader" ? "Consulta somente nesta aplicação. Não publica nem administra links, secrets ou tokens."
+    : "Usado somente na URL de ingestão. Não funciona como Bearer na API."; };
+  role.addEventListener("change", explain); explain();
   const expires = h("input", {type:"datetime-local", "aria-label":"Validade opcional"});
   const back = h("button", {onclick:applications}, "Todas");
   const issue = h("button", {id:"issue",class:"primary", onclick:async () => {
@@ -578,6 +592,7 @@ function sourceDetails(s) {
     manageSources && h("p",{class:"muted"},"Zero desliga o aviso. Última publicação registrada pelo monitor em "+dt(s.last_publication_at)+"."),
     manageSources && h("h3", {}, "Novo token"),
     manageSources && h("div", {class:"row"}, name, role, h("label", {}, "Validade opcional ", expires), issue),
+    manageSources && permissionHelp,
     manageSources && h("p", {class:"muted"}, "Dois tokens podem ficar ativos durante a troca. O último uso é aproximado."),
     ...credentials, h("h3", {}, "Integração"),
     h("p", {}, "A aplicação é determinada pelo token. Para filas legadas use POST /v1/ingest/{token} com um token de ingestão."),
@@ -587,13 +602,38 @@ function sourceDetails(s) {
 }
 $("drawer").addEventListener("close", () => { if ($("issued")) $("drawer-body").replaceChildren(); });
 
-async function raw(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: { authorization: "Bearer " + token, ...(selectedSource === "1" ? {} : {"X-Mensageiro-Source-Id":selectedSource}), ...(opts.headers || {}) } });
-  if (res.status === 401) { showLogin("Token inválido."); throw new Error("401"); }
-  if (!res.ok) { const b = await res.json().catch(() => ({})); throw new Error(b.message || b.detail || ("HTTP " + res.status)); }
-  return res;
+// Um prazo também cobre o corpo JSON. Cancelamento de consulta substituída é silencioso.
+async function request(path, opts, read) {
+  const controller = new AbortController();
+  const parent = opts.signal;
+  let expired = false;
+  const cancel = () => controller.abort();
+  if (parent?.aborted) cancel();
+  else parent?.addEventListener("abort", cancel, {once:true});
+  const changed = !["GET", "HEAD"].includes((opts.method || "GET").toUpperCase());
+  const timer = setTimeout(() => { expired = true; controller.abort(); }, 15000);
+  try {
+    const res = await fetch(path, { ...opts, signal:controller.signal, headers: { authorization: "Bearer " + token, ...(selectedSource === "1" ? {} : {"X-Mensageiro-Source-Id":selectedSource}), ...(opts.headers || {}) } });
+    if (res.status === 401) { showLogin("Token inválido."); throw new Error("401"); }
+    if (!res.ok) {
+      const b = await res.json().catch(() => ({}));
+      const error = new Error([b.message || b.detail || ("HTTP " + res.status), b.next_action].filter(Boolean).join(" "));
+      error.uncertain = changed && res.status >= 500;
+      throw error;
+    }
+    return await read(res);
+  } catch (e) {
+    if (parent?.aborted) throw new DOMException("Consulta substituída", "AbortError");
+    if (changed && (expired || e.name === "TypeError" || e.uncertain)) throw new Error("Resultado incerto. A operação pode ter sido concluída. Confira o estado antes de repetir; um token ou link gerado pode exigir nova emissão.");
+    if (expired) throw new Error("Tempo de consulta excedido. Os dados exibidos podem estar desatualizados. Tente atualizar novamente.");
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    parent?.removeEventListener("abort", cancel);
+  }
 }
-async function api(path, opts = {}) { return (await raw(path, opts)).json(); }
+async function raw(path, opts = {}) { return request(path, opts, res => res); }
+async function api(path, opts = {}) { return request(path, opts, res => res.json()); }
 function post(path, body) {
   return api(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
 }
@@ -1154,7 +1194,7 @@ async function refresh() {
 function tick() {
   const ago = $("ago");
   ago.className = failed ? "critical" : "muted";
-  ago.textContent = failed || (lastOk ? "atualizado há " + age((Date.now() - lastOk) / 1000) : "");
+  ago.textContent = (failed ? failed + (lastOk ? " · " : "") : "") + (lastOk ? "atualizado há " + age((Date.now() - lastOk) / 1000) : "");
 }
 async function start() {
   $("login").hidden = true; $("app").hidden = false;

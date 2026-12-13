@@ -342,3 +342,34 @@ def test_share_link_and_iframe(client, outbox):
     snippet = fh.iframe_html(url)
     assert snippet.startswith("<iframe src=") and 'referrerpolicy="no-referrer"' in snippet
     assert client.get(url.split("testserver", 1)[1]).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("15", 15),
+        ("-1", None),
+        ("NaN", None),
+        ("inf", None),
+        ("ruim", None),
+        ("Tue, 14 Nov 2023 22:14:20 GMT", 60),
+        ("Tue, 14 Nov 2023 22:12:20 GMT", 0),
+    ],
+)
+def test_retry_after_numbers_dates_and_invalid_values(monkeypatch, value, expected):
+    monkeypatch.setattr(fh.time, "time", lambda: 1700000000)
+    response = httpx.Response(429, headers={"Retry-After": value})
+    assert fh._retry_after(response) == expected
+
+
+def test_batch_preserves_retry_after():
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(503, headers={"Retry-After": "30"})
+    )
+    with httpx.Client(transport=transport, base_url="https://mensageiro.test") as http:
+        hub = fh.MensageiroClient(http, lambda *args: None)
+        decisions = hub.send_batch(
+            [("pedido:1", {"source_version": 1}), ("pedido:2", {"source_version": 2})]
+        )
+    assert len(decisions) == 2
+    assert all(d.retry_after == 30 and d.action == fh.Action.OUTBOX for d in decisions)

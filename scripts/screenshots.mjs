@@ -12,7 +12,7 @@ async function page(colorScheme = "light", tok = token) {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, colorScheme });
   await ctx.addInitScript((t) => window.localStorage.setItem("mensageiro.token", t), tok);
   const p = await ctx.newPage();
-  p.on("pageerror", (e) => errors.push(String(e)));
+  p.on("pageerror", (e) => errors.push(e.stack || String(e)));
   p.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
   return p;
 }
@@ -95,7 +95,7 @@ if (created.status !== 201) errors.push("criar link compartilhado: HTTP " + crea
 const link = await created.json();
 const shctx = await browser.newContext({ viewport: { width: 1100, height: 760 }, deviceScaleFactor: 2 });
 const sh = await shctx.newPage();
-sh.on("pageerror", (e) => errors.push(String(e)));
+sh.on("pageerror", (e) => errors.push(e.stack || String(e)));
 sh.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
 await sh.goto(base + link.path);
 await sh.waitForSelector("#kpis .kpi");
@@ -193,7 +193,7 @@ if (theme[0] !== "light" || theme[1] !== "light") errors.push("tema manual não 
 const mctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
 await mctx.addInitScript((t) => window.localStorage.setItem("mensageiro.token", t), token);
 const m = await mctx.newPage();
-m.on("pageerror", (e) => errors.push(String(e)));
+m.on("pageerror", (e) => errors.push(e.stack || String(e)));
 m.on("console", (msg) => { if (msg.type() === "error") errors.push(msg.text()); });
 await ready(m);
 const overflow = await m.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
@@ -247,8 +247,19 @@ await apps.click("#save-monitor");
 await apps.getByRole("button",{name:"Loja",exact:true}).click();
 if (await apps.inputValue("#silence-minutes") !== "60") errors.push("monitor não persistiu");
 await apps.fill("#credential-name", "Integração");
-await apps.click("#issue");
+if (!(await apps.locator("#permission-help").innerText()).includes("Links de clientes")) errors.push("publicador sem orientação de administração");
+let issuedRequests = 0;
+await apps.route("**/v1/sources/2/tokens", async route => {
+  issuedRequests++;
+  await new Promise(resolve => setTimeout(resolve, 150));
+  await route.continue();
+});
+await apps.locator("#issue").evaluate(button => {
+  button.dispatchEvent(new MouseEvent("click", {bubbles:true}));
+  button.dispatchEvent(new MouseEvent("click", {bubbles:true}));
+});
 await apps.waitForSelector("#issued");
+if (issuedRequests !== 1) errors.push("clique duplicado gerou mais de um token");
 await apps.getByText("Todas", {exact:true}).click();
 await apps.getByRole("button",{name:"Loja",exact:true}).click();
 await apps.getByRole("button",{name:"Revogar",exact:true}).click();
@@ -258,6 +269,55 @@ await apps.getByText("Abrir painel", {exact:true}).click();
 await apps.waitForURL(/app=2/);
 await apps.waitForSelector("#kpis .kpi");
 if (await apps.inputValue("#source") !== "2") errors.push("aplicação incorreta");
+// Consultas substituídas continuam silenciosas; prazos e falhas de escrita são distintos.
+const network = await page();
+await ready(network);
+await network.locator("#auto").uncheck();
+await network.clock.install();
+for (const method of ["GET", "POST"]) {
+  let pendingRoute;
+  const requested = new Promise(resolve => { pendingRoute = resolve; });
+  let calls = 0;
+  await network.route("**/v1/quick-test", route => { calls++; pendingRoute(route); });
+  const result = network.evaluate(method => api("/v1/quick-test", {method}).then(() => "sucesso", e => e.message), method);
+  const route = await requested;
+  await network.clock.fastForward(16000);
+  const message = await result;
+  if (!message.includes(method === "GET" ? "Tempo de consulta excedido" : "Resultado incerto")) errors.push("timeout sem orientação: " + message);
+  if (calls !== 1) errors.push("operação repetida automaticamente");
+  await route.abort().catch(() => {});
+  await network.unroute("**/v1/quick-test");
+}
+await network.evaluate(async () => {
+  const controller = new AbortController(); controller.abort();
+  try { await api("/v1/quick-test", {signal:controller.signal}); }
+  catch (e) { if (e.name === "AbortError") return; }
+  throw new Error("cancelamento de consulta não preservou AbortError");
+});
+const lost = await network.evaluate(async () => {
+  const original = window.fetch;
+  window.fetch = async () => new Response("<html>502</html>", {status:502});
+  try { await api("/v1/quick-test", {method:"POST"}); }
+  catch (e) { return e.message; }
+  finally { window.fetch = original; }
+});
+if (!lost?.includes("Resultado incerto")) errors.push("502 administrativo sem resultado incerto");
+// Submissão repetida não atravessa a confirmação de criação de link.
+await network.clock.resume();
+await network.locator("[data-tab=shares]").click();
+await network.fill("#s-user", "cliente-quick-wins");
+let shareReads = 0;
+await network.route("**/v1/shares", async route => {
+  shareReads++; await new Promise(resolve => setTimeout(resolve, 150)); await route.continue();
+});
+await network.locator("#s-form").evaluate(form => {
+  form.dispatchEvent(new Event("submit", {bubbles:true,cancelable:true}));
+  form.dispatchEvent(new Event("submit", {bubbles:true,cancelable:true}));
+});
+await network.waitForSelector("#ask-ok");
+if (shareReads !== 1) errors.push("submissão duplicada iniciou mais de uma criação");
+await network.click("#ask-ok");
+await network.getByText("Link do cliente cliente-quick-wins", {exact:true}).waitFor();
 await browser.close();
 if (errors.length) {
   console.error("erros no navegador:\n" + errors.join("\n"));

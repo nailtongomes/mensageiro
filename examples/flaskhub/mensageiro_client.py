@@ -33,7 +33,9 @@ from __future__ import annotations
 import copy
 import html
 import logging
+import math
 import time
+from email.utils import parsedate_to_datetime
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
@@ -340,7 +342,8 @@ class MensageiroClient:
         if resp.status_code != 200:
             self.breaker.failure()
             return [
-                Decision(k, Action.OUTBOX, resp.status_code, f"lote: HTTP {resp.status_code}")
+                Decision(k, Action.OUTBOX, resp.status_code, f"lote: HTTP {resp.status_code}",
+                         retry_after=_retry_after(resp))
                 for k, _ in items
             ]
         self.breaker.success()
@@ -420,7 +423,16 @@ def _json(resp: httpx.Response) -> Any:
 
 def _retry_after(resp: httpx.Response) -> float | None:
     value = resp.headers.get("retry-after")
-    try:
-        return float(value) if value is not None else None
-    except ValueError:
+    if value is None:
         return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            when = parsedate_to_datetime(value)
+            if when.tzinfo is None:
+                return None
+            seconds = max(0.0, when.timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return seconds if math.isfinite(seconds) and seconds >= 0 else None

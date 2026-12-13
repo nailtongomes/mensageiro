@@ -689,6 +689,12 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             status_code=exc.status_code,
         )
 
+    class PermissionDenied(HTTPException):
+        def __init__(self, message: str, required: str, action: str) -> None:
+            super().__init__(403, message)
+            self.required_permission = required
+            self.next_action = action
+
     @app.exception_handler(StarletteHTTPException)
     async def http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
         # Mesmo formato dos outros erros ({"error", "message"}, api.md); "detail" continua
@@ -701,6 +707,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 "message": message,
                 **recovery(exc.status_code),
                 "detail": message if isinstance(exc.detail, str) else exc.detail,
+                **(
+                    {"required_permission": exc.required_permission, "next_action": exc.next_action}
+                    if isinstance(exc, PermissionDenied)
+                    else {}
+                ),
             },
             status_code=exc.status_code,
             headers=getattr(exc, "headers", None),
@@ -836,8 +847,18 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         if role:
             # Credenciais legadas publicam exclusivamente na aplicação padrão.
             if selected and selected != "1":
-                if endpoint in publishable or endpoint in {"smoke", "test_run"}:
-                    raise HTTPException(403, "use o token da aplicação para publicar")
+                if endpoint in {"smoke", "test_run"}:
+                    raise PermissionDenied(
+                        "use a aplicação padrão para executar testes",
+                        "default_application",
+                        "Execute o teste sem X-Mensageiro-Source-Id, na aplicação padrão.",
+                    )
+                if endpoint in publishable:
+                    raise PermissionDenied(
+                        "use o token da aplicação para publicar",
+                        "application_publisher",
+                        "Use um token publisher da aplicação de destino.",
+                    )
                 if not re.fullmatch(r"[1-9][0-9]{0,8}", selected):
                     raise HTTPException(400, "aplicação inválida")
                 await anyio.to_thread.run_sync(applications.lookup, int(selected))
@@ -850,14 +871,40 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         if selected or (
             endpoint not in readable and not (role == "publisher" and endpoint in publishable)
         ):
-            raise HTTPException(403, "operação fora do escopo da credencial")
+            if selected:
+                raise PermissionDenied(
+                    "operação fora do escopo da credencial",
+                    "application_scope",
+                    "Retire X-Mensageiro-Source-Id; o token já define a aplicação.",
+                )
+            if endpoint in publishable:
+                raise PermissionDenied(
+                    "operação fora do escopo da credencial",
+                    "publisher",
+                    "Use um token publisher da aplicação ou token global administrativo.",
+                )
+            if endpoint == "smoke":
+                raise PermissionDenied(
+                    "operação fora do escopo da credencial",
+                    "global_access",
+                    "Use token global; somente administrador pode fornecer URL no smoke.",
+                )
+            raise PermissionDenied(
+                "operação fora do escopo da credencial",
+                "global_admin",
+                "Use um cliente separado com token global administrativo.",
+            )
         return role
 
     async def require_publisher(
         request: Request, authorization: Annotated[str | None, Header()] = None
     ) -> None:
         if await token_role(authorization, request) not in ("admin", "publisher"):
-            raise HTTPException(403, "credencial sem permissão para publicar")
+            raise PermissionDenied(
+                "credencial sem permissão para publicar",
+                "publisher",
+                "Use um token publisher da aplicação ou token global administrativo.",
+            )
 
     publish = [Depends(require_publisher)]
 
@@ -872,7 +919,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     ) -> None:
         """Escrita, ações, exportação e secrets: só token completo (D-28)."""
         if await token_role(authorization, request) != "admin":
-            raise HTTPException(403, "token só de leitura não pode fazer esta operação")
+            raise PermissionDenied(
+                "token só de leitura não pode fazer esta operação",
+                "global_admin",
+                "Use um cliente separado com token global administrativo.",
+            )
 
     auth = [Depends(require_token)]
     admin = [Depends(require_admin)]
@@ -1725,6 +1776,15 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             "source_id": source_id.get(),
             "source": getattr(request.state, "source", None),
             "can_publish": role in ("admin", "publisher"),
+            "capabilities": {
+                "publish": role == "publisher" or (role == "admin" and source_id.get() == 1),
+                "read": role in ("admin", "read", "publisher", "reader"),
+                "manage_shares": role == "admin",
+                "read_secrets": role == "admin",
+                "run_smoke": role in ("admin", "read") and source_id.get() == 1,
+                "run_smoke_with_url": role == "admin" and source_id.get() == 1,
+                "manage_applications": role == "admin",
+            },
             "global_access": role in ("admin", "read"),
         }
 
@@ -2255,7 +2315,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         body = body or SmokeBody()
         url = body.url or "test://ok"
         if body.url and role != "admin":
-            raise HTTPException(403, "smoke com URL real exige token completo")
+            raise PermissionDenied(
+                "smoke com URL real exige token completo",
+                "global_admin",
+                "Use token global administrativo para smoke com URL explícita.",
+            )
         if is_test_url(url) and not settings.test_destinations:
             raise HTTPException(404, "destinos de teste desligados (MENSAGEIRO_TEST_DESTINATIONS)")
         check_url(url)

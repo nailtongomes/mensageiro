@@ -8,6 +8,8 @@ cuja versão mais recente substitui a pendente. Use chaves distintas para evento
 - `GET /openapi.json` descreve parâmetros e corpos da API.
 - `GET /v1/info` mostra versão, limites e recursos habilitados.
 - `GET /v1/whoami` informa papel, aplicação e permissões. Confira `can_publish`.
+- `whoami.capabilities` explicita publicação, consulta, shares, secrets, smoke e administração.
+  Em recusas 403, leia `required_permission` e `next_action`. A capacidade não garante sucesso.
 - A credencial define a aplicação. Não envie a origem no corpo ou em cabeçalhos de publicação.
   `publisher` permite publicação e consulta. `reader` permite consulta. Ambos ficam na própria
   aplicação. `GET /v1/reports/efficiency` mede recuperação e tentativas extras em 24 horas.

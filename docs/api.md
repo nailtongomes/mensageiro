@@ -499,7 +499,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.10.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.11.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -760,3 +760,19 @@ a infraestrutura use também `/ready` e `/v1/alerts` com acesso apropriado.
   índices ou espaço livre. A variação mede revisões retidas nas últimas 24 h menos as das 24 h
   anteriores. Repetições idempotentes não geram novas revisões. A participação nas tentativas
   cobre as últimas 24 h e a participação na fila usa as pendências atuais.
+
+
+## Capacidades e recusas de permissão (1.11)
+
+`GET /v1/whoami` acrescenta `capabilities`, um objeto de booleanos com `publish`, `read`,
+`manage_shares`, `read_secrets`, `run_smoke`, `run_smoke_with_url` e `manage_applications`.
+`can_write`, `can_publish`, `global_access`, papel e aplicação continuam disponíveis.
+As capacidades descrevem autorização; não garantem disponibilidade, configuração ou sucesso.
+O smoke e a publicação com token global permanecem na aplicação padrão. Ao selecionar outra
+aplicação, as capacidades correspondentes ficam falsas. Shares e secrets podem usar o seletor.
+
+Recusas de autorização acrescentam `required_permission` e uma orientação em `next_action`.
+Valores de permissão são `publisher`, `application_publisher`, `application_scope`,
+`global_access`, `global_admin` e `default_application`. O status 403, `error: forbidden`, `message` e `detail`
+continuam presentes. `application_scope` orienta retirar o seletor de um token de aplicação.
+As capacidades e as recusas não revelam credenciais e não concedem novas permissões.

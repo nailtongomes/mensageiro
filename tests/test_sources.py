@@ -238,3 +238,39 @@ def test_revocation_check_failure(client, monkeypatch):
     response = client.put(KEY, json=BODY, headers=pub)
     assert response.status_code == 503 and response.headers["retry-after"] == "30"
     assert client.put(KEY, json=BODY).status_code == 201
+
+
+def test_capabilities_and_permission_guidance(client):
+    admin = client.get("/v1/whoami").json()["capabilities"]
+    assert all(admin.values())
+    for role in ("publisher", "reader"):
+        token = issue(client, role=role)
+        headers = auth(token)
+        caps = client.get("/v1/whoami", headers=headers).json()["capabilities"]
+        assert caps["read"] is True
+        assert caps["publish"] is (role == "publisher")
+        assert not any(v for k, v in caps.items() if k not in ("publish", "read"))
+        for path in ("/v1/shares", KEY + "/secret"):
+            response = client.get(path, headers=headers)
+            assert response.status_code == 403
+            assert response.json()["error"] == "forbidden"
+            assert response.json()["required_permission"] == "global_admin"
+            assert response.json()["next_action"]
+            assert token["token"] not in response.text
+        denied = client.get(KEY, headers=headers | scope(1)).json()
+        assert denied["required_permission"] == "application_scope"
+    reader = auth(issue(client, role="reader"))
+    assert client.put(KEY, json=BODY, headers=reader).json()["required_permission"] == "publisher"
+    global_read = {"authorization": "Bearer global"}
+    caps = client.get("/v1/whoami", headers=global_read).json()["capabilities"]
+    assert caps["read"] and caps["run_smoke"] and not caps["run_smoke_with_url"]
+    assert (
+        client.post("/v1/smoke", headers=global_read, json={"url": "test://ok"}).json()[
+            "required_permission"
+        ]
+        == "global_admin"
+    )
+    sid = create(client)
+    caps = client.get("/v1/whoami", headers=scope(sid)).json()["capabilities"]
+    assert not caps["publish"] and not caps["run_smoke"]
+    assert caps["manage_shares"]
