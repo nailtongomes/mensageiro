@@ -11,6 +11,40 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.10.0] - 2026-12-13
+
+### Corrigido
+
+- Alertas por cliente agora distinguem a aplicação. A retenção curta e as exclusões de teste
+  deixam de atingir identificadores iguais em outros publicadores.
+- O spool indica leituras incompletas e a origem de rejeições identificáveis.
+
+### Adicionado
+
+- Saúde por aplicação, tendências confirmadas em duas amostras, consumo e diagnóstico anônimo
+  em JSON e Markdown. Cache de agregações e menos consultas no relatório histórico.
+- Avisos de vencimento e rotação de credenciais, capacidade e progresso do spool e silêncio
+  opcional do publicador.
+
+### Atualização
+
+- Migração 0008 aditiva, com monitor de silêncio desligado. CI testa atualização direta da
+  1.8.0 e 1.9.0 nos dois bancos. Veja o [roteiro de atualização](docs/operacao.md).
+
+## [1.9.0] - 2026-12-13
+
+### Adicionado
+
+- Aplicações no painel e na API, tokens de publicação, leitura e ingestão com rotação gradual.
+- Isolamento de chaves, usuários, estatísticas e links por aplicação. O histórico, o spool antigo
+  e as credenciais de ambiente continuam na aplicação padrão.
+- Visão das últimas 24 horas com entregas recuperadas e tentativas extras.
+
+### Atualização
+
+- Faça backup e atualize todos os processos antes de cadastrar outro publicador. A migração 0007
+  recria tabelas no SQLite. Veja a [troca gradual no FlaskHub](docs/integracao-flask.md).
+
 ## [1.8.0] - 2026-12-11
 
 ### Adicionado

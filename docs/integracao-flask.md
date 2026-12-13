@@ -110,7 +110,7 @@ destinos `test://` sob o `user_id` de teste. Ele não depende do código do Flas
 própria imagem:
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.8.0 adequacy \
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.10.0 adequacy \
   --url https://mensageiro.exemplo.com --token "$MENSAGEIRO_TOKEN" \
   --ingest-token "$MENSAGEIRO_INGEST_TOKEN"
 ```
@@ -164,7 +164,7 @@ O worker RPA não envia nada (`DISABLE_SEND_WEBHOOK=true`). Quem publica é semp
 
 ```http
 PUT /v1/webhooks/42:123
-Authorization: Bearer <token de escrita do FlaskHub>
+Authorization: Bearer <token publisher da aplicação ou token global de MENSAGEIRO_API_TOKENS>
 ```
 
 ```json
@@ -332,8 +332,12 @@ Duas formas de fechar:
   de uma instância SQLite.
 - **Disponibilidade**: banco do mensageiro travado ou fora do ar → spool local (`202`), nada
   recusado. Queda da máquina ou do túnel → outbox do FlaskHub.
-- **Tokens**: um token de escrita para o FlaskHub; tokens só de leitura para o painel interno, o
-  n8n e, no futuro, o painel do `/peticionar` (sem ver `verify_code` nem CPF).
+- **Tokens**: um token de aplicação com papel `publisher` permite publicar e consultar na
+  própria aplicação. Criar, listar ou revogar links de clientes, executar smoke e ler secrets
+  exigem token global administrativo de `MENSAGEIRO_API_TOKENS`, usado em cliente separado.
+  O smoke padrão sem URL também aceita token global só de leitura; qualquer URL explícita
+  exige administração. Tokens só de leitura atendem o painel interno, o n8n e, no futuro, o painel do `/peticionar`
+  (sem ver `verify_code` nem CPF).
 
 ## Compatibilidade com os receptores atuais
 
@@ -353,10 +357,17 @@ Duas formas de fechar:
 ## Painel do cliente no FlaskHub
 
 Cada cliente pode acompanhar as próprias entregas num link só leitura ([D-44](decisoes.md)).
-Gere **uma vez** por cliente e guarde a URL (gerar de novo substitui o link anterior):
+Use uma instância separada de `MensageiroClient`, chamada `admin_client` abaixo, com
+`Authorization: Bearer <token global de MENSAGEIRO_API_TOKENS>`. O token de aplicação
+`publisher` recebe 403 ao criar, listar ou revogar links. Para uma aplicação diferente da
+padrão, configure `X-Mensageiro-Source-Id: <id>` no cliente administrativo.
+Gere **uma vez** por cliente e guarde a URL (gerar de novo substitui o link anterior).
+Mantenha a credencial administrativa no backend do FlaskHub; o navegador recebe só a URL.
+
+Exemplo usando esse cliente administrativo:
 
 ```python
-url = client.share_link(order["user_id"])           # POST /v1/shares/{user_id}
+url = admin_client.share_link(order["user_id"])           # POST /v1/shares/{user_id}
 user.client_prefs["mensageiro_share_url"] = url      # guarde no FlaskHub
 snippet = iframe_html(url)                           # <iframe src="...?tema=claro" ...>
 ```
@@ -375,3 +386,34 @@ deduplicar por `webhook-id` e ignorar `source_version` menor que a já aplicada.
 Para conferir o caminho inteiro em produção (FlaskHub → mensageiro → n8n), com uma rota de
 administrador no FlaskHub e um fluxo do n8n que confere a assinatura e a ordem, veja o
 [teste de ponta a ponta](teste-ponta-a-ponta.md).
+
+## Troca gradual do token do FlaskHub na versão 1.9
+
+1. Faça backup do banco e das chaves de criptografia. Reserve espaço para a cópia de tabelas
+   no SQLite. Para dar o nome `flaskhub` à aplicação padrão, defina
+   `MENSAGEIRO_DEFAULT_SOURCE=flaskhub` antes da primeira migração para 1.9.
+   Essa variável só é lida ao criar a aplicação padrão na migração 0007. Sem ela, o
+   identificador será `default`. Depois da migração não há operação de renomeação de
+   identificador ou nome pela API ou painel; alterar a variável não renomeia o cadastro.
+   Atualize API e workers juntos.
+2. Mantenha os tokens atuais. Em **Aplicações**, abra a linha **padrão** (ID 1).
+   Ela já tem o histórico do FlaskHub. Gere um token de publicação e guarde-o imediatamente.
+3. Antes de trocar o Bearer, mantenha um cliente administrativo separado com token global
+   de `MENSAGEIRO_API_TOKENS` para `share_link`, `POST /v1/smoke` e leitura de
+   `/v1/webhooks/{key}/secret`. Essas chamadas recebem 403 com `publisher`; criar, listar
+   e revogar links continuam administrativos. Troque o Bearer apenas no cliente de
+   publicação e consulta. Confirme em `GET /v1/whoami` que `role` é `publisher`,
+   `can_publish` é `true` e `can_write` é `false` (este último significa administração).
+   Consulte uma chave conhecida, confira o último uso no painel e monitore as entregas.
+   Verifique também os links, smoke e secrets pelo cliente administrativo. O smoke padrão
+   sem URL também aceita token global só de leitura; qualquer URL explícita exige administração.
+   Enquanto o token anterior estiver ativo, basta restaurá-lo para desfazer a troca.
+4. A fila de contingência usa outra credencial. Mantenha a de ambiente ou gere uma de ingestão
+   na mesma aplicação. Deixe URLs antigas funcionarem até esvaziar a fila que as contém.
+5. Remova tokens antigos de ambiente na configuração após confirmar a transição, preservando
+   um token administrativo separado. Use **Revogar** para tokens emitidos no painel.
+
+Se o banco estiver inacessível para validar revogação, tokens do painel recebem 503 com
+`Retry-After`. Mantenha o reenvio da fila de contingência. Uma falha de escrita após
+autenticação ainda pode ir para o spool. Operações administrativas como criar links,
+ler secrets e executar smoke continuam exigindo credenciais globais com as permissões adequadas.

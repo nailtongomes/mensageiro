@@ -22,7 +22,7 @@ a { color: light-dark(#1459ad, #91baff); }
 </form>
 <p id="status" role="status">Carregando análise…</p>
 <nav><a id="json">JSON completo</a><a id="markdown">Markdown</a><a id="schema">Dicionário dos dados</a></nav>
-<h2>Situação atual</h2><p id="agora"></p>
+<h2>Situação atual</h2><p id="agora"></p><p><a id="diagnosis">Diagnóstico de 15 min</a> · <a id="diagnosis-json">JSON para agentes</a></p>
 <h2>Comparação com o período anterior</h2>
 <div class="scroll"><table><thead><tr><th>Métrica</th><th>Atual</th><th>Anterior</th><th>Variação</th></tr></thead><tbody id="totais"></tbody></table></div>
 <h2>Destinos</h2>
@@ -35,6 +35,8 @@ a { color: light-dark(#1459ad, #91baff); }
 <textarea id="compacto" readonly aria-label="Resumo compacto para compartilhar"></textarea>
 <script>
 const base = location.pathname.replace(/\/painel\/?$/, "");
+document.querySelector("#diagnosis").href=base+"/diagnostico.md";
+document.querySelector("#diagnosis-json").href=base+"/diagnostico.json";
 const status = document.querySelector("#status");
 const period = document.querySelector("#dias");
 const labels = {revisoes: "Revisões", tentativas: "Tentativas", falhas: "Falhas por tentativa", entregues: "Entregas", expiradas: "Chaves expiradas"};
@@ -64,7 +66,9 @@ async function load() {
     const data = await response.json();
     const text = await compact.text();
     if (signal.aborted) return;
-    document.querySelector("#agora").textContent = `${data.agora.pendentes.total} pendentes e ${data.agora.alertas.length} alertas no cálculo do resumo.`;
+    document.querySelector("#agora").textContent = `${data.agora.pendentes.total} pendentes. ` +
+      (data.agora.inclui_saude_global ? `${data.agora.alertas.length} alertas no cálculo do resumo.` : "Alertas globais omitidos nesta visão por aplicação.") +
+      ` Na janela, ${data.eficiencia.entregas_recuperadas} entregas recuperadas e ${data.eficiencia.tentativas_extras} tentativas extras.`;
     const totals = document.querySelector("#totais");
     totals.replaceChildren();
     for (const [name, metric] of Object.entries(data.totais)) {

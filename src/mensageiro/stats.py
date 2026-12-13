@@ -23,6 +23,7 @@ from .repository import (
     situation_expr,
 )
 from .schema import attempts, ignored, labels, webhooks, workers
+from .scope import source_id
 
 REPORT_KINDS = ("expired", "aborted", "exported", "ignored")
 # Quantos itens o texto pronto lista antes de resumir com "e mais N".
@@ -169,13 +170,16 @@ class Stats:
                 conn.execute(text("SELECT pg_database_size(current_database())")).scalar_one()
             )
 
-    def summary(self, window_seconds: int = 3600) -> dict[str, Any]:
+    def summary(self, window_seconds: int = 3600, scoped: bool = False) -> dict[str, Any]:
         now = self.clock.now_ms()
+        wh = webhooks.c.source_id == source_id.get() if scoped else true()
+        att = attempts.c.webhook_id.in_(select(webhooks.c.id).where(wh)) if scoped else true()
+        ig = ignored.c.source_id == source_id.get() if scoped else true()
         window_start = now - window_seconds * 1000
         with self.db.read() as conn:
             by_status = {s: 0 for s in (PENDING, DELIVERED, EXPIRED, CANCELLED)}
             for status, count in conn.execute(
-                select(webhooks.c.status, func.count()).group_by(webhooks.c.status)
+                select(webhooks.c.status, func.count()).where(wh).group_by(webhooks.c.status)
             ):
                 by_status[status] = count
 
@@ -202,7 +206,7 @@ class Stats:
                             )
                         ).label("expiring_soon"),
                         func.max(webhooks.c.attempts).label("max_attempts"),
-                    ).where(webhooks.c.status == PENDING)
+                    ).where(wh, webhooks.c.status == PENDING)
                 )
                 .mappings()
                 .one()
@@ -215,7 +219,7 @@ class Stats:
                         func.sum(case((attempts.c.outcome == "superseded", 1), else_=0)).label(
                             "superseded"
                         ),
-                    ).where(attempts.c.started_at >= window_start)
+                    ).where(att, attempts.c.started_at >= window_start)
                 )
                 .mappings()
                 .one()
@@ -224,7 +228,7 @@ class Stats:
                 float(d)
                 for (d,) in conn.execute(
                     select(attempts.c.duration_ms)
-                    .where(attempts.c.started_at >= window_start)
+                    .where(att, attempts.c.started_at >= window_start)
                     # started_at (e não id): o banco usa ix_attempts_started para o filtro e a
                     # ordem; por id, varria a tabela inteira de trás para frente.
                     .order_by(attempts.c.started_at.desc())
@@ -235,7 +239,9 @@ class Stats:
                 (f - c) / 1000
                 for f, c in conn.execute(
                     select(webhooks.c.finished_at, webhooks.c.revision_created_at)
-                    .where(webhooks.c.status == DELIVERED, webhooks.c.finished_at >= window_start)
+                    .where(
+                        wh, webhooks.c.status == DELIVERED, webhooks.c.finished_at >= window_start
+                    )
                     .order_by(webhooks.c.finished_at.desc())
                     .limit(20_000)
                 )
@@ -244,6 +250,7 @@ class Stats:
                 conn.execute(
                     select(webhooks.c.status, func.count())
                     .where(
+                        wh,
                         webhooks.c.finished_at >= window_start,
                         webhooks.c.status.in_([DELIVERED, EXPIRED, CANCELLED]),
                     )
@@ -251,12 +258,16 @@ class Stats:
                 ).all()
             )
             created_window = conn.execute(
-                select(func.count()).where(webhooks.c.revision_created_at >= window_start)
+                select(func.count()).where(wh, webhooks.c.revision_created_at >= window_start)
             ).scalar_one()
             day_ago = now - 86_400_000
             # O roteiro de adequação manda itens inválidos de propósito sob o user_id de teste.
             invalid_scope = (
-                or_(ignored.c.user_id.is_(None), ignored.c.user_id != self.settings.test_user_id)
+                or_(
+                    ignored.c.source_id != 1,
+                    ignored.c.user_id.is_(None),
+                    ignored.c.user_id != self.settings.test_user_id,
+                )
                 if self.settings.alerts_ignore_test_user
                 else true()
             )
@@ -292,7 +303,7 @@ class Stats:
                                 else_=0,
                             )
                         ).label("invalid_last_24h"),
-                    )
+                    ).where(ig)
                 )
                 .mappings()
                 .one()
@@ -300,7 +311,7 @@ class Stats:
             ignored_by_reason: dict[str, int] = dict(
                 conn.execute(
                     select(ignored.c.reason, func.count())
-                    .where(ignored.c.status == "ignored")
+                    .where(ig, ignored.c.status == "ignored")
                     .group_by(ignored.c.reason)
                 ).all()
             )
@@ -391,12 +402,13 @@ class Stats:
         limit: int = 50,
         sort: str = "pending",
         only_problems: bool = False,
+        scoped: bool = True,
     ) -> dict[str, Any]:
         """Agrupa por ``host``, ``event``, ``status``, ``situation``, ``user_id``,
         ``status_code`` (último HTTP), ``finish_reason``, ``error_class`` (classe do último
         erro, D-74) ou ``label:<nome>``."""
         now = self.clock.now_ms()
-        conds = self.repo.filter_conditions(f)
+        conds = self.repo.filter_conditions(f, scoped=scoped)
         source: Any = webhooks
         if by == "host":
             dim = webhooks.c.url_host
@@ -490,7 +502,15 @@ class Stats:
                             case((attempts.c.success == 1, attempts.c.started_at), else_=None)
                         ),
                     )
-                    .where(attempts.c.url_host.in_(hosts), attempts.c.started_at >= window_start)
+                    .where(
+                        attempts.c.webhook_id.in_(
+                            select(webhooks.c.id).where(webhooks.c.source_id == source_id.get())
+                        )
+                        if scoped
+                        else true(),
+                        attempts.c.url_host.in_(hosts),
+                        attempts.c.started_at >= window_start,
+                    )
                     .group_by(attempts.c.url_host)
                 ):
                     host_attempts[host] = {
@@ -562,6 +582,7 @@ class Stats:
                         (webhooks.c.status == CANCELLED) & webhooks.c.finish_reason.in_(reasons)
                     )
                 conds = [
+                    webhooks.c.source_id == source_id.get(),
                     or_(*kind_conds),
                     webhooks.c.finished_at >= since,
                     webhooks.c.finished_at < until,
@@ -613,6 +634,7 @@ class Stats:
                     items.append(item)
             if "ignored" in kinds:
                 conds = [
+                    ignored.c.source_id == source_id.get(),
                     ignored.c.status != "released",
                     ignored.c.last_seen_at >= since,
                     ignored.c.last_seen_at < until,

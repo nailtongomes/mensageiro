@@ -27,7 +27,8 @@ from sqlalchemy import func, select
 from . import __version__
 from .errorclass import error_class, error_class_expr
 from .policy import resolve
-from .schema import attempts, audit_log, ignored, revisions, webhooks
+from .schema import attempts, audit_log, ignored, revisions, sources, webhooks
+from .scope import source_id
 from .stats import TtlCache, _percentile
 
 if TYPE_CHECKING:
@@ -109,6 +110,10 @@ class Analysis:
         start = now - now % DAY_MS
         return _day(now), start, start + DAY_MS
 
+    @staticmethod
+    def prefix() -> str:
+        return "" if source_id.get() == 1 else f"{source_id.get()}_"
+
     def rotations(self, now: int | None = None) -> int:
         _, start, end = self._day_bounds(now)
         with self.db.read() as conn:
@@ -117,6 +122,7 @@ class Analysis:
                 .select_from(audit_log)
                 .where(
                     audit_log.c.action == ROTATE_ACTION,
+                    audit_log.c.target == self.prefix() + _day(start),
                     audit_log.c.at >= start,
                     audit_log.c.at < end,
                 )
@@ -125,25 +131,31 @@ class Analysis:
 
     def token(self, now: int | None = None) -> str:
         day, _, _ = self._day_bounds(now)
-        msg = f"link:{day}:{self.rotations(now)}".encode()
+        msg = f"link:{self.prefix()}{day}:{self.rotations(now)}".encode()
         mac = hmac.new(self._key, msg, hashlib.sha256).digest()
-        return "anl_" + base64.urlsafe_b64encode(mac).decode().rstrip("=")[:32]
+        return "anl_" + self.prefix() + base64.urlsafe_b64encode(mac).decode().rstrip("=")[:32]
 
     def valid(self, token: str) -> bool:
-        if not self.enabled or len(token) != 36 or not token.startswith("anl_"):
+        if (
+            not self.enabled
+            or not token.isascii()
+            or len(token) != 36 + len(self.prefix())
+            or not token.startswith("anl_")
+        ):
             return False
         return hmac.compare_digest(token, self.token())
 
     def rotate(self, actor: str) -> None:
         """Invalida o link de hoje; o novo vale até a meia-noite UTC."""
         day, _, _ = self._day_bounds()
-        self.repo.audit(actor, ROTATE_ACTION, day, 0, None)
+        self.repo.audit(actor, ROTATE_ACTION, self.prefix() + day, 0, None)
         self._cache = TtlCache(self.settings.analysis_cache_seconds)
 
     # ------------------------------------------------------------ registro de uso
     def record_view(self, ip: str, user_agent: str | None, route: str) -> None:
         """Todo acesso vai para o log; o primeiro de cada IP no dia, também para a auditoria."""
         day, start, _ = self._day_bounds()
+        day = self.prefix() + day
         log.info("link de análise: %s %s (%s)", ip, route, (user_agent or "-")[:120])
         if (day, ip) in self._seen:
             return
@@ -154,6 +166,7 @@ class Analysis:
                 select(audit_log.c.id)
                 .where(
                     audit_log.c.action == VIEW_ACTION,
+                    audit_log.c.actor == self.prefix() + ACTOR,
                     audit_log.c.target == ip,
                     audit_log.c.at >= start,
                 )
@@ -161,7 +174,7 @@ class Analysis:
             ).first()
         if seen is None:
             note = f"{route} · {(user_agent or '-')[:200]}"
-            self.repo.audit(ACTOR, VIEW_ACTION, ip, 1, note)
+            self.repo.audit(self.prefix() + ACTOR, VIEW_ACTION, ip, 1, note)
             log.warning("link de análise aberto hoje por um IP novo: %s (%s)", ip, note)
         self._seen.add((day, ip))
 
@@ -170,7 +183,11 @@ class Analysis:
         with self.db.read() as conn:
             rows = conn.execute(
                 select(audit_log.c.at, audit_log.c.target, audit_log.c.note)
-                .where(audit_log.c.action == VIEW_ACTION, audit_log.c.at >= start)
+                .where(
+                    audit_log.c.action == VIEW_ACTION,
+                    audit_log.c.actor == self.prefix() + ACTOR,
+                    audit_log.c.at >= start,
+                )
                 .order_by(audit_log.c.at)
             ).all()
         return [{"ip": r.target, "first_at": r.at, "detail": r.note} for r in rows]
@@ -198,23 +215,29 @@ class Analysis:
     def alias(self, kind: str, value: str | None) -> str | None:
         if value is None:
             return None
-        mac = hmac.new(self._key, f"alias:{kind}:{value}".encode(), hashlib.sha256).hexdigest()
+        mac = hmac.new(
+            self._key, f"alias:{self.prefix()}{kind}:{value}".encode(), hashlib.sha256
+        ).hexdigest()
         return f"{kind}-{mac[: _ALIAS_SIZE[kind]]}"
 
     def _is_test(self, user_id: str | None) -> bool:
-        return user_id is not None and user_id == self.settings.test_user_id
+        return (
+            source_id.get() == 1 and user_id is not None and user_id == self.settings.test_user_id
+        )
 
     # ------------------------------------------------------------ resumo
     def summary(self, days: int) -> dict[str, Any]:
         self._cache.seconds = self.settings.analysis_cache_seconds
-        data: dict[str, Any] = self._cache.get(("resumo", days), lambda: self.report(days))
+        data: dict[str, Any] = self._cache.get(
+            ("resumo", source_id.get(), days), lambda: self.report(days)
+        )
         return data
 
     def report(self, days: int) -> dict[str, Any]:
         """Enriquece a janela atual com evidências e uma comparação de mesma duração."""
         end = self.clock.now_ms() + 1
         current = self._summary(days, end)
-        previous = self._summary(days, end - days * DAY_MS)
+        previous = self._summary(days, end - days * DAY_MS, historical=True)
         totals = {}
         for name in ("revisoes", "tentativas", "falhas", "entregues", "expiradas"):
             a = sum(d[name] for d in current["por_dia"])
@@ -256,8 +279,16 @@ class Analysis:
             "Ausência de registros não comprova ausência de tráfego.",
         }
         with self.db.read() as conn:
-            first = conn.execute(select(func.min(attempts.c.started_at))).scalar_one()
-            first_revision = conn.execute(select(func.min(revisions.c.created_at))).scalar_one()
+            first = conn.execute(
+                select(func.min(attempts.c.started_at))
+                .select_from(attempts.join(webhooks))
+                .where(webhooks.c.source_id == source_id.get())
+            ).scalar_one()
+            first_revision = conn.execute(
+                select(func.min(revisions.c.created_at))
+                .select_from(revisions.join(webhooks))
+                .where(webhooks.c.source_id == source_id.get())
+            ).scalar_one()
         current["cobertura"] = {
             "primeira_tentativa_disponivel": _iso(first),
             "primeira_revisao_disponivel": _iso(first_revision),
@@ -327,7 +358,11 @@ class Analysis:
         lines += [f"- {name}: {value['atual']}" for name, value in s["totais"].items()]
         lines += [
             f"- Pendentes agora: {s['agora']['pendentes']['total']}",
-            f"- Alertas agora: {len(s['agora']['alertas'])}",
+            f"- Alertas agora: {len(s['agora']['alertas'])}"
+            if s["agora"]["inclui_saude_global"]
+            else "- Alertas globais omitidos nesta visão por aplicação.",
+            f"- Entregas recuperadas: {s['eficiencia']['entregas_recuperadas']}",
+            f"- Tentativas extras: {s['eficiencia']['tentativas_extras']}",
             "",
         ]
         for finding in s["achados"]:
@@ -372,7 +407,9 @@ class Analysis:
             "attempt_retention_seconds": s.attempt_retention_seconds,
         }
 
-    def _summary(self, days: int, end: int | None = None) -> dict[str, Any]:
+    def _summary(
+        self, days: int, end: int | None = None, *, historical: bool = False
+    ) -> dict[str, Any]:
         now = self.clock.now_ms() + 1 if end is None else end
         since = now - days * DAY_MS
         with self.db.read() as conn:
@@ -391,7 +428,11 @@ class Analysis:
                     webhooks.c.user_id,
                 )
                 .select_from(attempts.join(webhooks, webhooks.c.id == attempts.c.webhook_id))
-                .where(attempts.c.started_at >= since, attempts.c.started_at < now)
+                .where(
+                    webhooks.c.source_id == source_id.get(),
+                    attempts.c.started_at >= since,
+                    attempts.c.started_at < now,
+                )
                 .order_by(attempts.c.started_at)
             ).all()
             revs = conn.execute(
@@ -404,7 +445,11 @@ class Analysis:
                     webhooks.c.user_id,
                 )
                 .select_from(revisions.join(webhooks, webhooks.c.id == revisions.c.webhook_id))
-                .where(revisions.c.created_at >= since, revisions.c.created_at < now)
+                .where(
+                    webhooks.c.source_id == source_id.get(),
+                    revisions.c.created_at >= since,
+                    revisions.c.created_at < now,
+                )
             ).all()
             finished = conn.execute(
                 select(
@@ -413,13 +458,19 @@ class Analysis:
                     webhooks.c.finish_reason,
                     webhooks.c.user_id,
                     webhooks.c.url_host,
-                ).where(webhooks.c.finished_at >= since, webhooks.c.finished_at < now)
+                ).where(
+                    webhooks.c.source_id == source_id.get(),
+                    webhooks.c.finished_at >= since,
+                    webhooks.c.finished_at < now,
+                )
             ).all()
             sizes = [
                 int(n)
                 for (n,) in conn.execute(
                     select(func.length(webhooks.c.payload)).where(
-                        webhooks.c.updated_at >= since, webhooks.c.payload.is_not(None)
+                        webhooks.c.source_id == source_id.get(),
+                        webhooks.c.updated_at >= since,
+                        webhooks.c.payload.is_not(None),
                     )
                 )
                 if n is not None
@@ -427,7 +478,11 @@ class Analysis:
             ignored_by: dict[str, int] = dict(
                 conn.execute(
                     select(ignored.c.reason, func.count())
-                    .where(ignored.c.last_seen_at >= since)
+                    .where(
+                        ignored.c.source_id == source_id.get(),
+                        ignored.c.last_seen_at >= since,
+                        ignored.c.last_seen_at < now,
+                    )
                     .group_by(ignored.c.reason)
                 ).all()
             )
@@ -485,9 +540,13 @@ class Analysis:
                 hours[_hour(r.created_at)]["revisoes"] += 1
             clients[self.alias("cliente", r.user_id) or "(sem user_id)"]["revisoes"] += 1
 
+        extra = recovered = 0
         for a in att:
             if a.webhook_id in test_ids:
                 continue
+            if a.attempt > 1:
+                extra += 1
+                recovered += int(a.outcome == "delivered")
             host = self.alias("destino", a.url_host) or "?"
             client = self.alias("cliente", a.user_id) or "(sem user_id)"
             d = day_rows[_day(a.started_at)]
@@ -598,9 +657,17 @@ class Analysis:
         minute_counts = [float(n) for n in per_minute.values()]
         rev_per_key = Counter((r.webhook_id) for r in revs if r.webhook_id not in test_ids)
 
-        current = self.alerts.summary_snapshot()
+        if historical:
+            return {
+                "janela": {"dias": days, "desde": _iso(since), "ate": _iso(now)},
+                "por_dia": [close_day(day_rows[k]) for k in sorted(day_rows)],
+                "destinos": dests,
+            }
+        with self.db.read() as conn:
+            single = conn.execute(select(func.count()).select_from(sources)).scalar_one() == 1
+        current = self.alerts.summary_snapshot() if single else self.stats.summary(scoped=True)
         pending = current["pending"]
-        degraded = self.degraded_hosts()
+        degraded = self.degraded_hosts() if single else None
         return {
             "versao": __version__,
             "backend": self.db.dialect,
@@ -621,7 +688,8 @@ class Analysis:
                         "max_attempts",
                     )
                 },
-                "alertas": [self._alert(a) for a in self.alerts.snapshot()],
+                "alertas": [self._alert(a) for a in self.alerts.snapshot()] if single else [],
+                "inclui_saude_global": single,
                 "workers": [
                     {
                         "modo": w["mode"],
@@ -630,7 +698,7 @@ class Analysis:
                         "em_transito": w["in_flight"],
                         "heartbeat_s": w.get("heartbeat_age_seconds"),
                     }
-                    for w in current["workers"]
+                    for w in (current["workers"] if single else [])
                 ],
                 "destinos_degradados": None
                 if degraded is None
@@ -644,14 +712,15 @@ class Analysis:
                     for d in degraded
                 ],
                 "spool": None
-                if self.spool is None
+                if not single or self.spool is None
                 else {
                     k: v
                     for k, v in self.spool.stats().items()
                     if k in ("pending", "oldest_age_seconds", "rejected_last_24h", "size_bytes")
                 },
-                "banco_bytes": self.stats.db_size_bytes(),
+                "banco_bytes": self.stats.db_size_bytes() if single else None,
             },
+            "eficiencia": {"entregas_recuperadas": recovered, "tentativas_extras": extra},
             "por_dia": [close_day(day_rows[k]) | {"dia": k} for k in sorted(day_rows)],
             "por_hora_ultimas_48h": [
                 {"hora": k, **{n: hours[k][n] for n in ("revisoes", "tentativas", "falhas")}}
@@ -707,7 +776,7 @@ class Analysis:
         since = now - days * DAY_MS
         rows: Sequence[Any]
         with self.db.read() as conn:
-            filters = []
+            filters = [webhooks.c.source_id == source_id.get()]
             for name, column, alias in (
                 (
                     "destino",
@@ -718,9 +787,12 @@ class Analysis:
                 ("chave", webhooks.c.key, key),
             ):
                 if alias is not None:
+                    candidates = select(column).where(webhooks.c.source_id == source_id.get())
+                    if column is attempts.c.url_host:
+                        candidates = candidates.select_from(attempts.join(webhooks))
                     matches = [
                         value
-                        for (value,) in conn.execute(select(column).distinct())
+                        for (value,) in conn.execute(candidates.distinct())
                         if self.alias(name, value) == alias
                     ]
                     filters.append(column.in_(matches))
@@ -902,6 +974,7 @@ class Analysis:
             "",
             "## Dados",
             "",
+            f"- Diagnóstico de 15 min em {base}/diagnostico.md e {base}/diagnostico.json",
             f"- Resumo completo (JSON): {base}/resumo.json?dias={days}",
             f"- Visão humana: {base}/painel?dias={days}",
             f"- Resumo compacto: {base}/compacto.md?dias={days}",
@@ -936,12 +1009,14 @@ class Analysis:
                     + f" ({a['severidade']})"
                     for a in now["alertas"]
                 )
-                or "nenhum"
+                or (
+                    "nenhum" if now["inclui_saude_global"] else "omitidos nesta visão por aplicação"
+                )
             )
             + ".",
             "- Destinos degradados: "
             + (
-                "não informado (worker em outro processo)"
+                "não informado nesta visão"
                 if now["destinos_degradados"] is None
                 else (", ".join(d["destino"] for d in now["destinos_degradados"]) or "nenhum")
             )

@@ -1,14 +1,18 @@
 # API
 
-Todas as rotas `/v1/*` e `/metrics` exigem `Authorization: Bearer <token>`, com um token de
-`MENSAGEIRO_API_TOKENS` (lista separada por vírgula, para trocar o token sem derrubar o serviço).
+As rotas `/v1/*` e `/metrics` usam `Authorization: Bearer <token>`, exceto a ingestão
+por token na URL. Tokens globais administrativos vêm de `MENSAGEIRO_API_TOKENS`
+(lista separada por vírgula, para trocar sem derrubar o serviço). Tokens de aplicação
+`publisher` e `reader` têm o escopo descrito na seção de aplicações e credenciais abaixo.
 `/health`, `/ready` e a casca HTML de `/dashboard` são abertos; os dados do painel usam o token.
 
 **Tokens só de leitura** (`MENSAGEIRO_API_READONLY_TOKENS`, D-28): servem para o painel de
 consulta, monitoramento e automações que só leem (ex.: o relatório do n8n). Acessam todos os
 `GET` (inclusive payloads, CSV e `/metrics`), menos exportação e secrets; recebem `403` em `PUT`,
-`POST` e `DELETE`. `GET /v1/whoami` responde `{"role": "admin" | "read", "actor": "token:…",
-"can_write": true | false}`.
+`POST` e `DELETE`, exceto o smoke padrão sem URL descrito abaixo.
+`GET /v1/whoami` responde `{"role": "admin" | "read", "actor": "token:…",
+"can_write": true | false}` para tokens globais. Para credenciais de aplicação, veja
+`can_publish` e o significado administrativo de `can_write` na seção de aplicações abaixo.
 
 **CSV** (D-32): `format=csv` em `/v1/webhooks`, `/v1/ignored`, `/v1/audit` e
 `/v1/reports/failures` devolve planilha (UTF-8 com BOM; instantes `*_at` em ISO 8601 UTC;
@@ -475,8 +479,10 @@ na chave `{user_id de teste}:canario`; o alerta crítico `canary` acende se ele 
 ### Smoke de ponta a ponta: `POST /v1/smoke`
 
 Grava um `test://ok` sob o `user_id` de teste e espera a entrega ([D-52](decisoes.md)). Aceita
-token só de leitura. Corpo opcional: `{"timeout_seconds": 15}` (1 a 60) e `{"url": "https://..."}`
-para uma entrega real (exige token completo).
+token global só de leitura de `MENSAGEIRO_API_READONLY_TOKENS`. Tokens de aplicação
+`publisher` ou `reader` recebem 403. Corpo opcional: `{"timeout_seconds": 15}` (1 a 60) e `{"url": "https://..."}`
+para uma entrega real (exige token global administrativo de `MENSAGEIRO_API_TOKENS`).
+Qualquer `url` explícita no corpo exige administração, inclusive `test://ok`.
 
 ```json
 200 {"ok": true, "status": "delivered", "attempts": 1, "accepted_ms": 1.3, "total_ms": 109.6,
@@ -493,7 +499,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.8.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.10.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -668,8 +674,89 @@ consulta atual. Retenção e atualizações concorrentes podem alterar dados ent
 `GET /agents.md` oferece um guia público sem dados de produção. `/v1/info` anuncia esse guia,
 OpenAPI, versão do contrato de análise e caminho da validação.
 
-`POST /v1/webhooks/{key}/validate` exige token completo e recebe o mesmo corpo do PUT. Usa as
+`POST /v1/webhooks/{key}/validate` aceita publisher da aplicação ou token global administrativo e recebe o mesmo corpo do PUT. Usa as
 mesmas validações de formato e configuração e retorna `valid`, `key`, `delivery` e `warnings`.
 Não confirma DNS, disponibilidade do receptor ou conflitos com o estado atual da chave.
 Erros tratados por ServiceError, HTTP e validação ganham `retryable` e `next_action`.
 `retryable` orienta a repetição da chamada à API, independentemente da política de entrega.
+
+## Aplicações e tokens
+
+O servidor obtém a aplicação pela credencial. A identidade do pedido combina aplicação e
+`key`. A identidade do cliente combina aplicação e `user_id`. IP, domínio e User-Agent não
+definem a aplicação. O corpo de PUT, lote e ingestão permanece igual, assim como as assinaturas
+e os cabeçalhos enviados aos destinos.
+
+| Operação | Acesso |
+|---|---|
+| `GET /v1/sources` | Administrador e leitor global. Só o administrador vê metadados dos tokens |
+| `POST /v1/sources` com `{"slug":"loja","name":"Loja"}` | Administrador |
+| `PATCH /v1/sources/{id}?enabled=false` ou `true` | Administrador. A aplicação 1 permanece ativa |
+| `POST /v1/sources/{id}/tokens` com `{"name":"produção","role":"publisher"}` | Administrador. `expires_at` opcional em ms desde a época Unix |
+| `DELETE /v1/sources/{id}/tokens/{token_id}` | Administrador. Revogação definitiva |
+| `GET /v1/reports/efficiency` | Consulta da aplicação nas últimas 24 h. Pendentes são a posição atual |
+
+Apenas a criação retorna o token. O banco guarda o hash SHA-256 de um valor aleatório de
+256 bits, nome, papel, validade, revogação e amostra de uso com horário, IP e User-Agent.
+Pode haver vários tokens ativos. Desativar uma aplicação bloqueia suas credenciais e mantém
+as entregas aceitas e os links compartilhados. Revogue os links separadamente se necessário.
+
+- `publisher` aceita PUT, lote, validação e as consultas do leitor da aplicação.
+  Não cria, lista ou revoga links (`POST /v1/shares/{user_id}`, `GET /v1/shares`,
+  `DELETE /v1/shares/{user_id}`), não executa `POST /v1/smoke` e não lê
+  `GET /v1/webhooks/{key}/secret`. Essas operações retornam 403 e exigem token global
+  administrativo de `MENSAGEIRO_API_TOKENS`. Também não administra aplicações ou tokens.
+  O smoke padrão sem URL aceita também token global só de leitura, conforme a seção de smoke.
+
+- `reader` consulta pedidos, ignorados, grupos, resumo, falhas, eficiência, info e whoami.
+  As duas credenciais são para a API. O painel administrativo exige acesso global.
+- `ingest` só funciona em `POST /v1/ingest/{token}`. Oculte a URL nos logs.
+- Tokens globais continuam nas variáveis de ambiente. O painel usa `X-Mensageiro-Source-Id`
+  para selecionar a aplicação em consultas e ações administrativas. A publicação com token
+  global permanece na aplicação 1. Tokens de aplicação não aceitam esse seletor na API Bearer.
+
+Em `GET /v1/whoami`, `can_write` significa permissão administrativa global, preservada
+para compatibilidade com o painel. Um `publisher` retorna `can_write: false` e
+`can_publish: true`, podendo publicar normalmente. Confira `role`, `source_id` e
+`source` para identificar o escopo. `global_access` indica acesso global.
+
+O painel mostra novas chaves retidas, tentativas, falhas, entregas, entregas recuperadas
+(sucesso após a primeira tentativa) e tentativas extras (número da tentativa maior que um).
+As contagens dependem da retenção. A análise anônima usa a janela selecionada, exclui o usuário
+de testes e omite a saúde global quando existe mais de uma aplicação. O campo
+`agora.inclui_saude_global` indica se os alertas globais estão disponíveis.
+
+## Prevenção e diagnóstico de entregas
+
+| Rota | Acesso e finalidade |
+|---|---|
+| `GET /v1/reports/diagnosis` | Leitor ou publicador da aplicação, ou token global na aplicação selecionada |
+| `GET /v1/reports/health` | Leitor global ou administrador. Mapa de diagnósticos por ID de aplicação |
+| `GET /v1/reports/usage` | Administrador. Consumo de todas as aplicações |
+| `PUT /v1/sources/{id}/monitor?max_silence_minutes=60` | Administrador. Ativa o aviso de silêncio. Use 0 para desligar |
+| `GET /analysis/{token}/diagnostico.json` e `diagnostico.md` | Mesmo acesso temporário, rotação e limite por IP do resumo anônimo |
+
+A versão 1 do diagnóstico informa o instante em milissegundos UTC, a tendência, as amostras
+e os achados. Cada achado apresenta código estável, gravidade, medida, unidade, valor anterior
+quando aplicável, hipótese e ação recomendada. Não contém identificadores de cliente, URL,
+credencial, payload ou mensagens do receptor. Mede a entrega da aplicação. Para verificar
+a infraestrutura use também `/ready` e `/v1/alerts` com acesso apropriado.
+
+- A janela atual de 15 min é comparada à hora imediatamente anterior. Cada metade de 7,5 min
+  precisa de 10 tentativas e a hora anterior de 20. Ambas as metades devem confirmar a mudança.
+  Sem amostra suficiente o campo `trend` fica `unknown`, salvo crescimento observado da fila.
+- Aumento de p95 da duração da tentativa HTTP em pelo menos 3 vezes e 250 ms, falhas em pelo
+  menos 1,5 vez e 5 pontos percentuais ou tentativas por entrega em 1,5 vez e 0,5 adicional.
+  Queda de vazão exige pelo menos 20 entregas anteriores, redução de 50% e fila vencida.
+- Até 20 mil tentativas mais recentes por aplicação em cada uma das três faixas. Se atingir o
+  limite, `sample_limit_reached` indica contagens potencialmente parciais e desliga o sinal
+  de queda de vazão. As taxas usam frações de 0 a 1. A retenção pode reduzir o histórico.
+- Com menos de 20 tentativas recentes o estado é `insufficient_data`, salvo evidência de problema.
+  Os demais estados são `healthy`, `warning` e `critical`. Os limites configurados de fila,
+  atraso e falhas continuam valendo. O crescimento exige três leituras crescentes com pelo menos
+  um minuto entre elas e dez pedidos vencidos. A série é local ao processo e reinicia após
+  cinco minutos sem amostra. Cache do diagnóstico de até 30 s quando o cache está ativo.
+- Consumo estima bytes UTF-8 da coluna de payload retida, sem dados cifrados em coluna separada,
+  índices ou espaço livre. A variação mede revisões retidas nas últimas 24 h menos as das 24 h
+  anteriores. Repetições idempotentes não geram novas revisões. A participação nas tentativas
+  cobre as últimas 24 h e a participação na fila usa as pendências atuais.

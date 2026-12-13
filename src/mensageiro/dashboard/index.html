@@ -177,6 +177,8 @@
   <span id="version" class="muted"></span>
   <span id="demo" class="pill warning" hidden title="mensageiro demo: dados fictícios, destinos test://, nada sai para a rede">DEMO</span>
   <span id="overall" class="pill muted">carregando</span>
+  <select id="source" hidden aria-label="Aplicação" style="max-width:180px"></select>
+  <button id="applications" hidden>Aplicações</button>
   <span id="role" class="pill warning" hidden title="Token de MENSAGEIRO_API_READONLY_TOKENS: consulta e CSV, sem ações">somente leitura</span>
   <span id="meta" class="muted"></span>
   <span class="grow"></span>
@@ -469,8 +471,124 @@ function fill(tbody, items, row, cols, empty) {
 // Uma consulta por assunto: a nova cancela a anterior, que não sobrescreve mais o resultado novo.
 const controllers = {};
 function fresh(name) { controllers[name]?.abort(); return (controllers[name] = new AbortController()).signal; }
+let selectedSource = "1", manageSources = false;
+function switchSource(id) {
+  const url = new URL(location.href);
+  url.hash = "";
+  url.searchParams.set("app", id);
+  location.assign(url);
+}
+function sourceLabel(s) {
+  return s.name + (s.id === 1 ? " · padrão" : "") + (s.enabled ? "" : " · desativada");
+}
+async function loadSources() {
+  const {items} = await api("/v1/sources");
+  $("source").replaceChildren(...items.map(s => h("option", {value:s.id}, sourceLabel(s))));
+  const requested = new URLSearchParams(location.search).get("app") || "1";
+  if (!items.some(s => String(s.id) === requested)) throw new Error("Aplicação inexistente.");
+  selectedSource = $("source").value = requested;
+  $("source").hidden = $("applications").hidden = false;
+  return items;
+}
+on("source", () => switchSource($("source").value), "change");
+on("applications", applications);
+const healthNames = {healthy:"Saudável",warning:"Atenção",critical:"Degradado",insufficient_data:"Amostra insuficiente"};
+async function usageReport() {
+  const report = await api("/v1/reports/usage");
+  openDrawer("Consumo por aplicação", [h("button",{onclick:applications},"Voltar")],
+    h("p", {}, "Posição em " + dt(report.generated_at) + ". O volume é a estimativa dos payloads retidos em UTF-8, sem índices e arquivos auxiliares."),
+    table(["Aplicação","Chaves","Payloads","Pendentes","% da fila"],report.items,r =>
+      h("tr",{},[r.slug,r.keys,bytes(r.payload_bytes),r.pending,pct(r.pending_share)].map(x=>h("td",{},x)))),
+    h("h3",{},"Últimas 24 horas"),
+    h("p",{class:"muted"},"Variação das revisões em relação às 24 horas anteriores. As contagens dependem da retenção."),
+    table(["Aplicação","Revisões","Variação","Tentativas","% do total"],report.items,r =>
+      h("tr",{},[r.slug,r.revisions,r.revision_delta,r.attempts,pct(r.attempts_share)].map(x=>h("td",{},x)))));
+}
+async function applications() {
+  const [items,health] = await Promise.all([loadSources(),api("/v1/reports/health")]);
+  for (const s of items) s.health=health[s.id];
+  const name = h("input", {id:"source-name", placeholder:"Nome da aplicação", maxlength:100});
+  const slug = h("input", {id:"source-slug", placeholder:"Identificador (ex. loja)", maxlength:48});
+  const create = h("button", {class:"primary", onclick:async () => {
+    const result = await post("/v1/sources", {name:name.value.trim(), slug:slug.value.trim()});
+    sourceDetails((await loadSources()).find(s => s.id === result.id));
+  }}, "Criar aplicação");
+  openDrawer("Aplicações", manageSources ? [h("button",{id:"usage-report",onclick:usageReport},"Consumo")] : [],
+    h("p", {}, "Para trocar a credencial de quem já publica aqui, abra a aplicação padrão. Ela mantém os pedidos e os links existentes."),
+    h("h3", {}, "Saúde das entregas · 15 min"),
+    h("p", {class:"muted"}, "Abra a aplicação para ver os sinais e configurar o aviso de silêncio. O p95 mede a duração da tentativa."),
+    table(["Aplicação","Estado","Vencidos","Falhas","p95"],items,s => h("tr",{},
+      h("td",{},sourceLabel(s)),h("td",{},h("button",{onclick:()=>sourceDetails(s)},healthNames[s.health?.status] || "Atualizar")),
+      h("td",{},s.health?.current.due),h("td",{},pct(s.health?.current.failure_rate)),
+      h("td",{},s.health?.current.attempt_p95_ms == null ? "—" : s.health.current.attempt_p95_ms+" ms"))),
+    h("h3", {}, "Últimas 24 horas"),
+    h("p", {class:"muted"}, "Pendentes mostram a fila atual. Recuperadas são entregas após a primeira tentativa."),
+    table(["Aplicação", "Novas chaves", "Pendentes", "Tentativas", "Falhas", "Entregues", "Recuperadas", "Tentativas extras"],
+      items, s => h("tr", {}, h("td", {}, h("button", {onclick:() => sourceDetails(s)}, sourceLabel(s))),
+        [s.requests,s.pending,s.attempts,s.failures,s.delivered,s.recovered,s.extra_attempts].map(n => h("td", {}, n)))),
+    manageSources && h("h3", {}, "Outro publicador"),
+    manageSources && h("div", {class:"row"}, name, slug, create),
+    h("p", {class:"muted"}, "O seletor filtra pedidos, ignorados, grupos e links. Saúde da infraestrutura, alertas, bloqueios e auditoria abrangem o servidor."));
+}
+function sourceDetails(s) {
+  const path = "/v1/sources/" + s.id;
+  const name = h("input", {id:"credential-name", placeholder:"Nome do token", maxlength:100});
+  const roles = {publisher:"Publicação e consulta", reader:"Consulta", ingest:"Ingestão pela URL"};
+  const role = h("select", {"aria-label":"Permissão"}, Object.entries(roles).map(([v,t]) => h("option", {value:v}, t)));
+  const expires = h("input", {type:"datetime-local", "aria-label":"Validade opcional"});
+  const back = h("button", {onclick:applications}, "Todas");
+  const issue = h("button", {id:"issue",class:"primary", onclick:async () => {
+    const result = await post(path+"/tokens", {name:name.value.trim(), role:role.value,
+      expires_at:expires.value ? new Date(expires.value).getTime() : null});
+    openDrawer("Token de " + sourceLabel(s), [back],
+      h("p", {}, "Copie agora e guarde em um gerenciador de segredos. O valor só aparece nesta tela."),
+      h("pre", {id:"issued"}, result.token), copyButton(result.token, "Copiar token"),
+      h("p", {}, "Atualize o publicador e confira o último uso antes de revogar a credencial antiga. Os tokens de ambiente são retirados pela configuração do servidor."));
+  }}, "Gerar token");
+  const toggle = h("button", {onclick:async () => {
+    if (s.enabled && !await ask({title:"Desativar "+s.name+"?", text:"Todos os tokens da aplicação perderão acesso. Entregas já aceitas continuam.",danger:true})) return;
+    await api(path+"?enabled="+!s.enabled, {method:"PATCH"});
+    await applications();
+  }}, s.enabled ? "Desativar" : "Ativar");
+  const credentials = s.tokens.map(t => {
+    const status = t.revoked_at ? "Revogado" : t.expires_at && t.expires_at <= Date.now() ? "Expirado" : "";
+    const revoke = h("button", {class:"danger", onclick:async () => {
+      if (!await ask({title:"Revogar "+t.name+"?", text:"O acesso termina imediatamente. Verifique se o publicador já usa outro token.",danger:true})) return;
+      await raw(path+"/tokens/"+t.id, {method:"DELETE"});
+      sourceDetails((await loadSources()).find(item => item.id === s.id));
+    }}, "Revogar");
+    return h("section", {class:"card"}, h("div", {class:"row"}, h("b", {}, t.name), roles[t.role], status ? h("span", {class:"pill muted"}, status) : revoke),
+      h("p", {}, "Criado em "+dt(t.created_at)+" · "+(t.expires_at ? "Expira em "+dt(t.expires_at) : "Sem vencimento")),
+      h("p", {class:"muted"}, t.last_used_at ? [dt(t.last_used_at),t.last_ip,t.user_agent].join(" · ") : "Sem uso registrado"));
+  });
+  const url = location.origin + "/v1/webhooks/pedido:42";
+  const payload = JSON.stringify({url:"https://example.com/hook",user_id:"42",payload:{id:42}});
+  const minutes = h("input",{id:"silence-minutes",type:"number",min:0,max:525600,value:s.max_silence_minutes});
+  const save = h("button",{id:"save-monitor",onclick:async () => {
+    if (!minutes.value || !minutes.checkValidity()) throw new Error("Informe minutos inteiros entre 0 e 525600.");
+    await api(path+"/monitor?max_silence_minutes="+minutes.value,{method:"PUT"});
+    await applications();
+  }},"Salvar");
+  openDrawer(sourceLabel(s), [back],
+    h("div", {class:"row"}, h("code", {}, s.slug), h("button", {onclick:() => switchSource(s.id)}, "Abrir painel"), manageSources && s.id !== 1 && toggle),
+    s.health && h("h3",{},healthNames[s.health.status]+" · últimos 15 minutos"),
+    s.health?.findings.map(f=>h("p",{},f.current+" "+f.unit+(f.previous==null ? "" : " (antes "+f.previous+")")+". "+f.recommended_action)),
+    manageSources && h("h3",{},"Aviso de silêncio"),
+    manageSources && h("div",{class:"row"},h("label",{},"Minutos sem publicação ",minutes),save),
+    manageSources && h("p",{class:"muted"},"Zero desliga o aviso. Última publicação registrada pelo monitor em "+dt(s.last_publication_at)+"."),
+    manageSources && h("h3", {}, "Novo token"),
+    manageSources && h("div", {class:"row"}, name, role, h("label", {}, "Validade opcional ", expires), issue),
+    manageSources && h("p", {class:"muted"}, "Dois tokens podem ficar ativos durante a troca. O último uso é aproximado."),
+    ...credentials, h("h3", {}, "Integração"),
+    h("p", {}, "A aplicação é determinada pelo token. Para filas legadas use POST /v1/ingest/{token} com um token de ingestão."),
+    h("pre", {}, `curl -X PUT '${url}' -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '${payload}'`),
+    h("pre", {}, `await fetch("${url}", {method:"PUT", headers:{Authorization:"Bearer "+token, "Content-Type":"application/json"}, body:JSON.stringify(${payload})})`),
+    h("pre", {}, `requests.put("${url}", headers={"Authorization":"Bearer "+token}, json=${payload}, timeout=10)`));
+}
+$("drawer").addEventListener("close", () => { if ($("issued")) $("drawer-body").replaceChildren(); });
+
 async function raw(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: { authorization: "Bearer " + token, ...(opts.headers || {}) } });
+  const res = await fetch(path, { ...opts, headers: { authorization: "Bearer " + token, ...(selectedSource === "1" ? {} : {"X-Mensageiro-Source-Id":selectedSource}), ...(opts.headers || {}) } });
   if (res.status === 401) { showLogin("Token inválido."); throw new Error("401"); }
   if (!res.ok) { const b = await res.json().catch(() => ({})); throw new Error(b.message || b.detail || ("HTTP " + res.status)); }
   return res;
@@ -553,6 +671,7 @@ class Pager {
   }
 }
 function showLogin(msg) {
+  $("source").hidden = $("applications").hidden = true; selectedSource = "1";
   $("app").hidden = true; $("login").hidden = false; $("loginerr").textContent = msg || "";
   for (const d of document.querySelectorAll("dialog[open]")) d.close();
   if (timer) clearInterval(timer);
@@ -950,6 +1069,7 @@ async function showAnalysis(info) {
     h("p", { class: "muted" }, `Vale até ${dt(info.expires_at)} no seu horário, ${UTC_HM.format(info.expires_at)} UTC (${when(info.expires_at)}). Troca automática à meia-noite UTC.`,
       info.rotations_today ? ` Trocado ${info.rotations_today} vez(es) hoje.` : ""),
     h("div", { class: "row" }, h("a", { href: info.url + "/painel", target: "_blank", rel: "noreferrer" }, "Abrir análise visual"),
+      h("a",{href:info.url+"/diagnostico.md",target:"_blank",rel:"noreferrer"},"Diagnóstico"),
       h("button", { onclick: async () => { const response = await fetch(info.url + "/compacto.md"); if (!response.ok) { toast("Falha ao consultar o resumo.", true); return; } const text = await response.text(); openDrawer("Resumo para análise", [], h("pre", {}, text), copyButton(text)); } }, "Preparar resumo para copiar")),
     h("h3", {}, `Acessos hoje (${accesses.length} IP(s); alerta acima de ${info.max_ips})`),
     accesses.length
@@ -1041,10 +1161,13 @@ async function start() {
   const state = loadState();
   try {
     const me = await api("/v1/whoami");
+    if (!me.global_access) return showLogin("Token de aplicação válido para a API. Entre com um token global para acessar o painel.");
+    manageSources = me.can_write;
+    await loadSources();
     document.body.classList.toggle("readonly", !me.can_write); $("role").hidden = me.can_write;
     api("/v1/info").then((i) => { $("demo").hidden = !i.demo; $("version").textContent = "v" + i.version; $("version").title = "horários em " + TZ; }).catch(() => {});
     loadBans().catch(() => {});
-  } catch (e) { if (e.message === "401") return; }
+  } catch (e) { return showLogin(e.message === "401" ? "Token inválido." : e.message); }
   await refresh(); await loadList(true).catch(showError);
   showTab(TABS.includes(state.tab) ? state.tab : "webhooks");
   if (state.open) openDetail(state.open).catch(showError);

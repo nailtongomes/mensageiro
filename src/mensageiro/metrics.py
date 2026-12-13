@@ -215,6 +215,21 @@ class _SpoolCollector(Collector):
         sp = self.spool.stats()
         return [
             GaugeMetricFamily(
+                "mensageiro_spool_max_file_ratio",
+                "Maior fração do limite por arquivo",
+                value=sp["max_file_percent"] / 100,
+            ),
+            GaugeMetricFamily(
+                "mensageiro_spool_unreadable_files",
+                "Arquivos com leitura incompleta",
+                value=sp["unreadable_files"],
+            ),
+            GaugeMetricFamily(
+                "mensageiro_spool_no_progress_seconds",
+                "Tempo sem avanço do primeiro item",
+                value=sp["no_progress_seconds"],
+            ),
+            GaugeMetricFamily(
                 "mensageiro_spool_pending", "Pedidos no spool local", value=sp["pending"]
             ),
             GaugeMetricFamily(

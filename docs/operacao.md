@@ -383,7 +383,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.8.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.10.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -579,3 +579,35 @@ Antes de mexer em produção, tire uma cópia:
    aparecer, há CVE com correção na imagem publicada.
 7. Uma vez por mês, confira se a sincronização de `/data/backup` para fora do servidor está em
    dia.
+
+## Atualização direta da 1.8 ou 1.9 para 1.10
+
+1. Faça backup do banco, das chaves de criptografia e dos volumes persistentes. Confira que é
+   possível restaurar. Reserve espaço e uma janela para a migração. A 0007 recria tabelas no
+   SQLite ao partir da 1.8. A 0008 adiciona três colunas ao cadastro de aplicações.
+2. Preserve os tokens de ambiente, a ordem das chaves e o diretório de spool. Se vier da 1.8,
+   pode definir `MENSAGEIRO_DEFAULT_SOURCE=flaskhub` antes de executar a migração 0007.
+   A variável só vale nessa criação inicial. Não há renomeação posterior pela API ou painel;
+   alterar a variável depois não muda o identificador nem o nome salvos. Use a aplicação padrão.
+3. Coordene a pausa e os reenvios da origem, drene o spool e atualize todos os processos juntos.
+   Confira `/ready`, uma chave conhecida, entregas e links antes de habilitar outros publicadores.
+   Para reverter o esquema, restaure o backup e concilie pedidos aceitos após a cópia.
+4. Só depois, se desejar, faça a [troca gradual do token](integracao-flask.md). A atualização
+   dispensa troca de credenciais. Tokens do painel precisam do banco para validar revogação.
+   Mantenha o reenvio de 503 com a mesma chave e versão.
+
+Em **Aplicações**, configure o aviso de silêncio apenas para origens com tráfego previsível.
+Zero é o padrão. O relógio começa na ativação ou ao alterar o limite. A confirmação no banco
+de um pedido válido, inclusive repetido, atualiza a atividade. Leitura, validação e sondas
+internas não contam. Um pedido em spool só aparece ao consolidar, com o horário original.
+Verifique a consolidação antes de concluir que o publicador parou.
+
+Em `/v1/alerts`, tokens ativos avisam a sete dias do vencimento e ficam críticos a 24 horas.
+Tokens vencidos usados nos últimos sete dias, ausência de credencial de publicação e uma
+rotação sem uso após 24 h merecem revisão. O aviso de rotação exige evidência de uso do
+token anterior do mesmo papel durante a sobreposição.
+
+Em `/v1/spool`, observe `max_file_percent` (70/90%, maior arquivo incluindo WAL),
+`no_progress_seconds` (120/300 s com o mesmo primeiro item) e `unreadable_files` (aviso
+imediato, crítico após 60 s). A observação começa por processo. Com arquivo ilegível,
+totais podem estar incompletos. Preserve os arquivos e investigue permissões, disco e banco.

@@ -250,15 +250,35 @@ def migrate(db: Database, revision: str = "head") -> None:
 
     _backup_before_migration(db, revision)
     cfg = alembic_config(db.settings)
+    rebuild = db.is_sqlite and current_revision(db) in (
+        None,
+        "0001",
+        "0002",
+        "0003",
+        "0004",
+        "0005",
+        "0006",
+    )
     with db.engine.connect() as conn:
         if not db.is_sqlite:
             conn.execute(text("SELECT pg_advisory_lock(:id)"), {"id": MIGRATIONS_LOCK_ID})
             conn.commit()
+        driver = conn.connection.driver_connection
         try:
+            # SQLite recria webhooks na 0007. Evita CASCADE ao substituir a tabela
+            # pai e confere os vínculos antes de confirmar a transação.
+            if rebuild:
+                assert driver is not None
+                driver.execute("PRAGMA foreign_keys=OFF")
             cfg.attributes["connection"] = conn
             command.upgrade(cfg, revision)
+            if rebuild and conn.exec_driver_sql("PRAGMA foreign_key_check").first():
+                raise RuntimeError("vínculos inválidos após migração")
             conn.commit()
         finally:
+            if rebuild and driver is not None:
+                conn.rollback()
+                driver.execute("PRAGMA foreign_keys=ON")
             if not db.is_sqlite:
                 conn.execute(text("SELECT pg_advisory_unlock(:id)"), {"id": MIGRATIONS_LOCK_ID})
                 conn.commit()

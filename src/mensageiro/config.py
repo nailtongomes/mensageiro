@@ -54,6 +54,7 @@ class Settings(BaseSettings):
     db_retry_max_seconds: float = 30.0
 
     # --- Segurança -------------------------------------------------------
+    default_source: str = Field(default="default", pattern=r"^[a-z][a-z0-9_-]{0,47}$")
     api_tokens: Annotated[list[str], NoDecode] = Field(default_factory=list)
     # Tokens só de leitura (painel de consulta, monitoramento, n8n): GETs e /metrics, sem ações,
     # sem exportação e sem secrets (D-28).
