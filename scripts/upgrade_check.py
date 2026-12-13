@@ -37,6 +37,8 @@ def start(project: str) -> subprocess.Popen[bytes]:
     env = {
         **os.environ,
         "MENSAGEIRO_API_TOKENS": TOKEN,
+        "MENSAGEIRO_INGEST_TOKENS": "upgrade-ingest-contract",
+        "MENSAGEIRO_ANALYSIS_LINK": "true",
         "MENSAGEIRO_PORT": str(PORT),
         "MENSAGEIRO_HOST": "127.0.0.1",
     }
@@ -62,7 +64,28 @@ def main() -> None:
     args = parser.parse_args()
     proc = start(args.project)
     try:
+        batch = {
+            "items": [
+                {
+                    "key": "upgrade:batch",
+                    "url": "https://example.com/cb",
+                    "payload": {"i": 1},
+                    "source_version": 1,
+                }
+            ]
+        }
+        ingest = {"items": [dict(batch["items"][0], key="upgrade:ingest")]}
         if args.phase == "seed":
+            assert call("POST", "/v1/webhooks:batch", batch)[1]["results"][0]["status_code"] == 201
+            assert (
+                call("POST", "/v1/ingest/upgrade-ingest-contract", ingest)[1]["results"][0][
+                    "outcome"
+                ]
+                == "applied"
+            )
+            managed = None
+            if call("GET", "/v1/sources")[0] == 200:
+                managed = call("POST", "/v1/sources/1/tokens", {"name": "anterior"})[1]["token"]
             for i, key in enumerate(KEYS):
                 status, _ = call(
                     "PUT",
@@ -74,7 +97,7 @@ def main() -> None:
             share = call("POST", "/v1/shares/42")[1]["path"]
             message = call("GET", f"/v1/webhooks/{KEYS[3]}")[1]["message_id"]
             with open(os.path.join(os.environ["MENSAGEIRO_DATA_DIR"], "links.json"), "w") as f:
-                json.dump([share, message], f)
+                json.dump([share, message, managed], f)
             secret = call("GET", f"/v1/webhooks/{KEYS[1]}/secret")[1]["secret"]
             with open(os.path.join(os.environ["MENSAGEIRO_DATA_DIR"], "secret.txt"), "w") as fh:
                 fh.write(secret)
@@ -99,7 +122,20 @@ def main() -> None:
             assert status == 200
             assert call("GET", "/v1/stats/summary")[0] == 200
             with open(os.path.join(os.environ["MENSAGEIRO_DATA_DIR"], "links.json")) as f:
-                share, message = json.load(f)
+                share, message, managed = json.load(f)
+            if managed:
+                assert (
+                    call("GET", f"/v1/webhooks/{KEYS[3]}", token=managed)[1]["message_id"]
+                    == message
+                )
+            assert call("POST", "/v1/webhooks:batch", batch)[1]["results"][0]["status_code"] == 200
+            assert (
+                call("POST", "/v1/ingest/upgrade-ingest-contract", ingest)[1]["results"][0][
+                    "outcome"
+                ]
+                == "unchanged"
+            )
+            assert call("GET", "/v1/sources")[1]["items"][0]["max_silence_minutes"] == 0
             assert call("GET", share + "/data")[0] == 200
             token = call("POST", "/v1/sources/1/tokens", {"name": "FlaskHub"})[1]["token"]
             status, data = call(

@@ -493,7 +493,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.9.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.10.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -708,3 +708,38 @@ O painel mostra novas chaves retidas, tentativas, falhas, entregas, entregas rec
 As contagens dependem da retenção. A análise anônima usa a janela selecionada, exclui o usuário
 de testes e omite a saúde global quando existe mais de uma aplicação. O campo
 `agora.inclui_saude_global` indica se os alertas globais estão disponíveis.
+
+## Prevenção e diagnóstico de entregas
+
+| Rota | Acesso e finalidade |
+|---|---|
+| `GET /v1/reports/diagnosis` | Leitor ou publicador da aplicação, ou token global na aplicação selecionada |
+| `GET /v1/reports/health` | Leitor global ou administrador. Mapa de diagnósticos por ID de aplicação |
+| `GET /v1/reports/usage` | Administrador. Consumo de todas as aplicações |
+| `PUT /v1/sources/{id}/monitor?max_silence_minutes=60` | Administrador. Ativa o aviso de silêncio. Use 0 para desligar |
+| `GET /analysis/{token}/diagnostico.json` e `diagnostico.md` | Mesmo acesso temporário, rotação e limite por IP do resumo anônimo |
+
+A versão 1 do diagnóstico informa o instante em milissegundos UTC, a tendência, as amostras
+e os achados. Cada achado apresenta código estável, gravidade, medida, unidade, valor anterior
+quando aplicável, hipótese e ação recomendada. Não contém identificadores de cliente, URL,
+credencial, payload ou mensagens do receptor. Mede a entrega da aplicação. Para verificar
+a infraestrutura use também `/ready` e `/v1/alerts` com acesso apropriado.
+
+- A janela atual de 15 min é comparada à hora imediatamente anterior. Cada metade de 7,5 min
+  precisa de 10 tentativas e a hora anterior de 20. Ambas as metades devem confirmar a mudança.
+  Sem amostra suficiente o campo `trend` fica `unknown`, salvo crescimento observado da fila.
+- Aumento de p95 da duração da tentativa HTTP em pelo menos 3 vezes e 250 ms, falhas em pelo
+  menos 1,5 vez e 5 pontos percentuais ou tentativas por entrega em 1,5 vez e 0,5 adicional.
+  Queda de vazão exige pelo menos 20 entregas anteriores, redução de 50% e fila vencida.
+- Até 20 mil tentativas mais recentes por aplicação em cada uma das três faixas. Se atingir o
+  limite, `sample_limit_reached` indica contagens potencialmente parciais e desliga o sinal
+  de queda de vazão. As taxas usam frações de 0 a 1. A retenção pode reduzir o histórico.
+- Com menos de 20 tentativas recentes o estado é `insufficient_data`, salvo evidência de problema.
+  Os demais estados são `healthy`, `warning` e `critical`. Os limites configurados de fila,
+  atraso e falhas continuam valendo. O crescimento exige três leituras crescentes com pelo menos
+  um minuto entre elas e dez pedidos vencidos. A série é local ao processo e reinicia após
+  cinco minutos sem amostra. Cache do diagnóstico de até 30 s quando o cache está ativo.
+- Consumo estima bytes UTF-8 da coluna de payload retida, sem dados cifrados em coluna separada,
+  índices ou espaço livre. A variação mede revisões retidas nas últimas 24 h menos as das 24 h
+  anteriores. Repetições idempotentes não geram novas revisões. A participação nas tentativas
+  cobre as últimas 24 h e a participação na fila usa as pendências atuais.

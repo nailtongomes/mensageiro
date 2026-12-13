@@ -51,12 +51,19 @@ jobs:
       MENSAGEIRO_TEST_PG_URL: postgresql+psycopg://mensageiro:mensageiro@localhost:5432/mensageiro_test
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
       - run: uv sync --frozen
       # Inclui concorrência, sobrescrita, corrida de confirmação, recuperação de reservas e prune.
       - run: uv run pytest -q
+      - name: Atualização direta das versões em uso (SQLite e PostgreSQL)
+        if: matrix.db == 'postgres'
+        run: |
+          bash scripts/upgrade_test.sh HEAD v1.8.0
+          bash scripts/upgrade_test.sh HEAD v1.9.0
 
   security:
     name: dependências e segredos

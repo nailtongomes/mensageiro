@@ -57,3 +57,11 @@ Em lotes, verifique o resultado de cada item mesmo quando a resposta HTTP for 20
 Antes de operações em lote, use filtros explícitos e `dry_run=true` nas rotas que oferecem essa
 opção. Retry e replay podem gerar envios reais. Faça ações administrativas somente dentro da
 autorização do operador. O serviço registra essas ações na auditoria.
+
+## Diagnóstico preventivo
+
+Consulte `GET /v1/reports/diagnosis` ou, com um link de análise, acrescente
+`/diagnostico.json` ou `/diagnostico.md`. Verifique `generated_at`, `data_quality` e
+`findings` antes de resumir os últimos 15 minutos. Cite as amostras e unidades.
+Uma hipótese em `possible_cause` precisa de confirmação. Não interprete dados insuficientes
+como serviço saudável. O link cobre uma aplicação e omite a saúde global.

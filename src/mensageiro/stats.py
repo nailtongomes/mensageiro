@@ -263,7 +263,11 @@ class Stats:
             day_ago = now - 86_400_000
             # O roteiro de adequação manda itens inválidos de propósito sob o user_id de teste.
             invalid_scope = (
-                or_(ignored.c.user_id.is_(None), ignored.c.user_id != self.settings.test_user_id)
+                or_(
+                    ignored.c.source_id != 1,
+                    ignored.c.user_id.is_(None),
+                    ignored.c.user_id != self.settings.test_user_id,
+                )
                 if self.settings.alerts_ignore_test_user
                 else true()
             )

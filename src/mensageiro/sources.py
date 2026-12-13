@@ -7,13 +7,14 @@ from typing import Any, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import case, func, insert, select, update
+from sqlalchemy import LargeBinary, case, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from .repository import Repository
-from .schema import attempts, source_tokens, sources, webhooks
+from .schema import attempts, revisions, source_tokens, sources, webhooks
 from .scope import source_id
 from .spool import DB_ERRORS
+from .stats import TtlCache
 
 
 class Application(BaseModel):
@@ -38,6 +39,7 @@ class Applications:
         self.repo = repo
         self.db = repo.db
         self.clock = repo.clock
+        self.cache = TtlCache(repo.settings.stats_cache_seconds)
 
     def create(self, body: Application, actor: str) -> dict[str, Any]:
         try:
@@ -64,7 +66,20 @@ class Applications:
             raise HTTPException(409, "a aplicação de compatibilidade deve permanecer ativa")
         with self.db.write() as conn:
             if not conn.execute(
-                update(sources).where(sources.c.id == ident).values(enabled=int(enabled))
+                update(sources)
+                .where(sources.c.id == ident)
+                .values(
+                    enabled=int(enabled),
+                    monitor_since=case(
+                        (
+                            (sources.c.enabled == 0)
+                            & (sources.c.max_silence_minutes > 0)
+                            & (int(enabled) == 1),
+                            self.clock.now_ms(),
+                        ),
+                        else_=sources.c.monitor_since,
+                    ),
+                )
             ).rowcount:
                 raise HTTPException(404, "aplicação inexistente")
             self.repo._audit(
@@ -76,6 +91,24 @@ class Applications:
                 None,
                 self.clock.now_ms(),
             )
+        return self.lookup(ident)
+
+    def monitor(self, ident: int, minutes: int, actor: str) -> dict[str, Any]:
+        now = self.clock.now_ms()
+        with self.db.write() as conn:
+            if not conn.execute(
+                update(sources)
+                .where(sources.c.id == ident)
+                .values(
+                    max_silence_minutes=minutes,
+                    monitor_since=case(
+                        (sources.c.max_silence_minutes == minutes, sources.c.monitor_since),
+                        else_=now if minutes else None,
+                    ),
+                )
+            ).rowcount:
+                raise HTTPException(404, "aplicação inexistente")
+            self.repo._audit(conn, actor, "source_monitor", str(ident), minutes, None, now)
         return self.lookup(ident)
 
     def issue(self, ident: int, body: Credential, actor: str) -> dict[str, Any]:
@@ -165,13 +198,35 @@ class Applications:
         }
 
     def overview(self, admin: bool, only: int | None = None) -> list[dict[str, Any]]:
+        with self.db.read() as conn:
+            items = {
+                r.id: dict(r._mapping, tokens=[])
+                for r in conn.execute(
+                    select(sources).where(*([] if only is None else [sources.c.id == only]))
+                )
+            }
+            if admin:
+                for token in conn.execute(
+                    select(*(c for c in source_tokens.c if c.name != "token_hash")).order_by(
+                        source_tokens.c.id
+                    )
+                ).mappings():
+                    if token["source_id"] in items:
+                        items[token["source_id"]]["tokens"].append(dict(token))
+        # Somente números em cache. Validade, revogação, configuração e uso vêm do banco.
+        numbers = self.cache.get(
+            ("overview", only, tuple(sorted(items))), lambda: self._counts(only)
+        )
+        for sid, row in items.items():
+            row.update(numbers.get(sid, {}))
+        return sorted(items.values(), key=lambda r: (-r["failures"], -r["pending"], r["id"]))
+
+    def _counts(self, only: int | None) -> dict[int, dict[str, Any]]:
         start = self.clock.now_ms() - 86400000
         scope = [] if only is None else [webhooks.c.source_id == only]
         with self.db.read() as conn:
             items = {
                 r.id: dict(
-                    r._mapping,
-                    tokens=[],
                     pending=0,
                     attempts=0,
                     failures=0,
@@ -181,7 +236,7 @@ class Applications:
                     requests=0,
                 )
                 for r in conn.execute(
-                    select(sources).where(*([] if only is None else [sources.c.id == only]))
+                    select(sources.c.id).where(*([] if only is None else [sources.c.id == only]))
                 )
             }
             for sid, pending, created in conn.execute(
@@ -193,6 +248,8 @@ class Applications:
                 .where(*scope)
                 .group_by(webhooks.c.source_id)
             ):
+                if sid not in items:
+                    continue
                 items[sid].update(pending=pending, requests=created)
             ok = attempts.c.outcome == "delivered"
             retry = attempts.c.attempt > 1
@@ -209,6 +266,8 @@ class Applications:
                 .where(attempts.c.started_at >= start, *scope)
                 .group_by(webhooks.c.source_id)
             ):
+                if sid not in items:
+                    continue
                 items[sid].update(
                     attempts=total,
                     failures=failed,
@@ -216,11 +275,69 @@ class Applications:
                     recovered=recovered,
                     extra_attempts=extra,
                 )
-            if admin:
-                for row in conn.execute(
-                    select(*(c for c in source_tokens.c if c.name != "token_hash")).order_by(
-                        source_tokens.c.id
-                    )
-                ).mappings():
-                    items[row["source_id"]]["tokens"].append(dict(row))
-        return sorted(items.values(), key=lambda r: (-r["failures"], -r["pending"], r["id"]))
+        return items
+
+    def usage(self) -> dict[str, Any]:
+        report: dict[str, Any] = self.cache.get("usage", self._usage)
+        return report
+
+    def _usage(self) -> dict[str, Any]:
+        now = self.clock.now_ms()
+        day = 86400000
+        w = webhooks.c
+        length = (
+            func.octet_length(w.payload)
+            if not self.db.is_sqlite
+            else func.length(w.payload.cast(LargeBinary))
+        )
+        with self.db.read() as conn:
+            items = {
+                r.id: dict(
+                    source_id=r.id,
+                    slug=r.slug,
+                    keys=0,
+                    payload_bytes=0,
+                    pending=0,
+                    attempts=0,
+                    revisions=0,
+                    previous_revisions=0,
+                )
+                for r in conn.execute(select(sources))
+            }
+            for sid, n, size, pending in conn.execute(
+                select(
+                    w.source_id,
+                    func.count(),
+                    func.sum(length),
+                    func.sum(case((w.status == "pending", 1), else_=0)),
+                ).group_by(w.source_id)
+            ):
+                if sid in items:
+                    items[sid].update(keys=n, payload_bytes=int(size or 0), pending=pending)
+            for sid, n in conn.execute(
+                select(w.source_id, func.count())
+                .select_from(attempts.join(webhooks))
+                .where(attempts.c.started_at >= now - day)
+                .group_by(w.source_id)
+            ):
+                if sid in items:
+                    items[sid]["attempts"] = n
+            for sid, total, current in conn.execute(
+                select(
+                    w.source_id,
+                    func.count(),
+                    func.sum(case((revisions.c.created_at >= now - day, 1), else_=0)),
+                )
+                .select_from(revisions.join(webhooks))
+                .where(revisions.c.created_at >= now - 2 * day)
+                .group_by(w.source_id)
+            ):
+                if sid in items:
+                    items[sid].update(revisions=current, previous_revisions=total - current)
+        for metric in ("attempts", "pending"):
+            total = sum(row[metric] for row in items.values())
+            for row in items.values():
+                row[metric + "_share"] = round(row[metric] / total, 5) if total else 0
+        for row in items.values():
+            row["revision_delta"] = row["revisions"] - row["previous_revisions"]
+        return {"generated_at": now, "window_seconds": 86400, "items": list(items.values())}

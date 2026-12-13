@@ -224,3 +224,9 @@ sum(mensageiro_ignored_awaiting_review) > 0`), ou quando alguém abortou ou tran
   `ingest_db_failure_at` (última vez que um PUT foi ao spool). Com o worker do `serve` fora (caiu
   e espera para subir de novo), responde `503` com `reason: worker_down` ([D-67](decisoes.md)).
   SQLite travado com spool ativo continua `ready`: os pedidos são aceitos.
+
+## Capacidade do spool
+
+Monitore também `mensageiro_spool_max_file_ratio` (fração por arquivo),
+`mensageiro_spool_unreadable_files` e `mensageiro_spool_no_progress_seconds`.
+Com leitura incompleta, um total de zero pendências não confirma fila vazia.

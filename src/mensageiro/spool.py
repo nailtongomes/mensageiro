@@ -35,6 +35,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
@@ -116,6 +117,7 @@ def encode_request(req: PutRequest, box: SecretBox) -> str:
             "event": req.event,
             "labels": req.labels,
             "source_id": req.source_id,
+            "publication": req.publication,
             "user_id": req.user_id,
             "terminal": req.terminal,
             "on_version_tie": req.on_version_tie,
@@ -146,6 +148,7 @@ def decode_request(key: str, body: str, received_at: int, box: SecretBox) -> Put
         else None,
         secret=box.decrypt(data["secret_enc"]) if data.get("secret_enc") else None,
         source_id=data.get("source_id", 1),
+        publication=data.get("publication", False),
         user_id=data.get("user_id"),
         terminal=bool(data.get("terminal")),
         on_version_tie=data.get("on_version_tie"),
@@ -208,6 +211,8 @@ class Spool:
         self._lock = threading.Lock()  # protege o arquivo próprio e o contador
         self._consolidate_lock = threading.Lock()  # uma consolidação por vez no processo
         self._pending = 0
+        self._observations: dict[Path, tuple[int | None, int]] = {}
+        self._observe_lock = threading.Lock()
         self.on_spooled: Callable[[], None] | None = None
 
     # ------------------------------------------------------------ escrita (PUT)
@@ -269,7 +274,7 @@ class Spool:
         total = 0
         for suffix in ("", "-wal"):
             p = Path(f"{path}{suffix}")
-            if p.exists():
+            with suppress(FileNotFoundError):
                 total += p.stat().st_size
         return total
 
@@ -414,6 +419,13 @@ class Spool:
     # ------------------------------------------------------------ observação
     def stats(self) -> dict[str, Any]:
         """Visão de todos os arquivos do diretório (todos os processos do container)."""
+        with self._observe_lock:
+            return self._observe()
+
+    def _observe(self) -> dict[str, Any]:
+        now = self.clock.now_ms()
+        observed: dict[Path, tuple[int | None, int]] = {}
+        unreadable = unreadable_ms = stalled_ms = largest = 0
         pending = 0
         oldest: int | None = None
         rejected_recent = 0
@@ -423,26 +435,43 @@ class Spool:
         if self.dir.exists():
             for path in self.dir.glob("spool-*.db"):
                 files += 1
-                size += self._size(path)
                 try:
+                    file_size = self._size(path)
+                    size += file_size
+                    largest = max(largest, file_size)
                     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
                     try:
-                        n, first = conn.execute(
-                            "SELECT count(*), min(received_at) FROM entries"
+                        n, first, head = conn.execute(
+                            "SELECT count(*), min(received_at), min(id) FROM entries"
                         ).fetchone()
                         r = conn.execute(
                             "SELECT count(*) FROM rejected WHERE rejected_at >= ?", (since,)
                         ).fetchone()[0]
                     finally:
                         conn.close()
-                except sqlite3.Error:
+                except (sqlite3.Error, OSError):
+                    if path.exists():
+                        unreadable += 1
+                        prev = self._observations.get(path)
+                        start = prev[1] if prev and prev[0] is None else now
+                        observed[path] = (None, start)
+                        unreadable_ms = max(unreadable_ms, now - start)
                     continue
+                if n:
+                    prev = self._observations.get(path)
+                    start = prev[1] if prev and prev[0] == head else now
+                    observed[path] = (head, start)
+                    stalled_ms = max(stalled_ms, now - start)
                 pending += n
                 rejected_recent += r
                 if first is not None and (oldest is None or first < oldest):
                     oldest = first
-        now = self.clock.now_ms()
+        self._observations = observed
         return {
+            "unreadable_files": unreadable,
+            "unreadable_seconds": unreadable_ms // 1000,
+            "no_progress_seconds": stalled_ms // 1000,
+            "max_file_percent": round(100 * largest / max(1, self.max_bytes), 2),
             "pending": pending,
             "oldest_age_seconds": round((now - oldest) / 1000, 1) if oldest else None,
             "rejected_last_24h": rejected_recent,
@@ -459,7 +488,8 @@ class Spool:
                 conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
                 try:
                     rows = conn.execute(
-                        "SELECT key, received_at, rejected_at, reason FROM rejected "
+                        "SELECT key, received_at, rejected_at, reason, CASE WHEN json_valid(body) "
+                        "THEN COALESCE(json_extract(body, '$.source_id'),1) END FROM rejected "
                         "ORDER BY rejected_at DESC LIMIT ?",
                         (limit,),
                     ).fetchall()
@@ -468,8 +498,14 @@ class Spool:
             except sqlite3.Error:
                 continue
             out += [
-                {"key": k, "received_at": ra, "rejected_at": rj, "reason": reason}
-                for k, ra, rj, reason in rows
+                {
+                    "key": k,
+                    "received_at": ra,
+                    "rejected_at": rj,
+                    "reason": reason,
+                    "source_id": sid if isinstance(sid, int) else None,
+                }
+                for k, ra, rj, reason, sid in rows
             ]
         out.sort(key=lambda r: r["rejected_at"], reverse=True)
         return out[:limit]

@@ -221,7 +221,9 @@ class Analysis:
         return f"{kind}-{mac[: _ALIAS_SIZE[kind]]}"
 
     def _is_test(self, user_id: str | None) -> bool:
-        return user_id is not None and user_id == self.settings.test_user_id
+        return (
+            source_id.get() == 1 and user_id is not None and user_id == self.settings.test_user_id
+        )
 
     # ------------------------------------------------------------ resumo
     def summary(self, days: int) -> dict[str, Any]:
@@ -235,7 +237,7 @@ class Analysis:
         """Enriquece a janela atual com evidências e uma comparação de mesma duração."""
         end = self.clock.now_ms() + 1
         current = self._summary(days, end)
-        previous = self._summary(days, end - days * DAY_MS)
+        previous = self._summary(days, end - days * DAY_MS, historical=True)
         totals = {}
         for name in ("revisoes", "tentativas", "falhas", "entregues", "expiradas"):
             a = sum(d[name] for d in current["por_dia"])
@@ -405,7 +407,9 @@ class Analysis:
             "attempt_retention_seconds": s.attempt_retention_seconds,
         }
 
-    def _summary(self, days: int, end: int | None = None) -> dict[str, Any]:
+    def _summary(
+        self, days: int, end: int | None = None, *, historical: bool = False
+    ) -> dict[str, Any]:
         now = self.clock.now_ms() + 1 if end is None else end
         since = now - days * DAY_MS
         with self.db.read() as conn:
@@ -653,6 +657,12 @@ class Analysis:
         minute_counts = [float(n) for n in per_minute.values()]
         rev_per_key = Counter((r.webhook_id) for r in revs if r.webhook_id not in test_ids)
 
+        if historical:
+            return {
+                "janela": {"dias": days, "desde": _iso(since), "ate": _iso(now)},
+                "por_dia": [close_day(day_rows[k]) for k in sorted(day_rows)],
+                "destinos": dests,
+            }
         with self.db.read() as conn:
             single = conn.execute(select(func.count()).select_from(sources)).scalar_one() == 1
         current = self.alerts.summary_snapshot() if single else self.stats.summary(scoped=True)
@@ -777,9 +787,12 @@ class Analysis:
                 ("chave", webhooks.c.key, key),
             ):
                 if alias is not None:
+                    candidates = select(column).where(webhooks.c.source_id == source_id.get())
+                    if column is attempts.c.url_host:
+                        candidates = candidates.select_from(attempts.join(webhooks))
                     matches = [
                         value
-                        for (value,) in conn.execute(select(column).distinct())
+                        for (value,) in conn.execute(candidates.distinct())
                         if self.alias(name, value) == alias
                     ]
                     filters.append(column.in_(matches))
@@ -961,6 +974,7 @@ class Analysis:
             "",
             "## Dados",
             "",
+            f"- Diagnóstico de 15 min em {base}/diagnostico.md e {base}/diagnostico.json",
             f"- Resumo completo (JSON): {base}/resumo.json?dias={days}",
             f"- Visão humana: {base}/painel?dias={days}",
             f"- Resumo compacto: {base}/compacto.md?dias={days}",
