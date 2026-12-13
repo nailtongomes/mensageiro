@@ -230,6 +230,27 @@ await analysisPage.setViewportSize({width: 390, height: 844});
 if (await analysisPage.evaluate(() => document.documentElement.scrollWidth > innerWidth)) errors.push("análise estoura no celular");
 await analysisPage.screenshot({path: `${out}/analise-celular.png`, fullPage: true});
 
+const apps = await page();
+await ready(apps);
+await apps.click("#applications");
+await apps.waitForSelector("#source-name");
+await apps.waitForTimeout(250);
+await apps.screenshot({path:out+"/aplicacoes.png"});
+await apps.fill("#source-name", "Loja");
+await apps.fill("#source-slug", "loja");
+await apps.getByText("Criar aplicação", {exact:true}).click();
+await apps.fill("#credential-name", "Integração");
+await apps.click("#issue");
+await apps.waitForSelector("#issued");
+await apps.getByText("Todas", {exact:true}).click();
+await apps.getByRole("button",{name:"Loja",exact:true}).click();
+await apps.getByRole("button",{name:"Revogar",exact:true}).click();
+await apps.click("#ask-ok");
+await apps.getByText("Revogado", {exact:true}).waitFor();
+await apps.getByText("Abrir painel", {exact:true}).click();
+await apps.waitForURL(/app=2/);
+await apps.waitForSelector("#kpis .kpi");
+if (await apps.inputValue("#source") !== "2") errors.push("aplicação incorreta");
 await browser.close();
 if (errors.length) {
   console.error("erros no navegador:\n" + errors.join("\n"));

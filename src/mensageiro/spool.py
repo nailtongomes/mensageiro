@@ -115,6 +115,7 @@ def encode_request(req: PutRequest, box: SecretBox) -> str:
             "source_version": req.source_version,
             "event": req.event,
             "labels": req.labels,
+            "source_id": req.source_id,
             "user_id": req.user_id,
             "terminal": req.terminal,
             "on_version_tie": req.on_version_tie,
@@ -144,6 +145,7 @@ def decode_request(key: str, body: str, received_at: int, box: SecretBox) -> Put
         if data.get("delivery")
         else None,
         secret=box.decrypt(data["secret_enc"]) if data.get("secret_enc") else None,
+        source_id=data.get("source_id", 1),
         user_id=data.get("user_id"),
         terminal=bool(data.get("terminal")),
         on_version_tie=data.get("on_version_tie"),

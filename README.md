@@ -15,8 +15,11 @@ estava pendente quando chegou `entregue`, só `entregue` é entregue.
 - Painel em `/dashboard`, estatísticas com filtros e agrupamentos, alertas em `/v1/alerts`,
   métricas Prometheus em `/metrics`.
 - Limpeza automática e incremental, com janela de deduplicação documentada.
-- **Sempre aceita o pedido:** com o banco travado ou fora do ar, o `PUT` vai para um spool
-  local durável (`202`) e é consolidado sozinho quando o banco volta.
+- **[Aplicações](docs/api.md#aplicações-e-tokens)** separam pedidos e clientes pelo token.
+  O publicador mantém o mesmo formato de requisição.
+- **Spool local durável** aceita o pedido autenticado com `202` se a gravação falhar e
+  consolida quando o banco volta. Os tokens de ambiente funcionam mesmo sem o banco.
+  Se não conseguir verificar um token do painel, a API responde `503` para a origem repetir.
 - **Estado terminal:** marque o estado final com `"terminal": true`; reenvios atrasados da
   origem são ignorados com motivo e podem ser liberados se forem falso positivo.
 - **Prestação de contas:** detalhe retido por 7 dias (entregues) e 15 dias (falhas e ignorados),
@@ -57,7 +60,7 @@ Demo com dados fictícios, sem rede e sem configurar nada (painel em
 `http://localhost:8080/dashboard`, token `demo`):
 
 ```bash
-docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.8.0 demo
+docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.9.0 demo
 ```
 
 Com o [`compose.yaml`](compose.yaml) de exemplo (mensageiro + receptor de demonstração):
@@ -74,7 +77,7 @@ TOKEN=$(openssl rand -hex 32)
 docker run -d --name mensageiro -p 127.0.0.1:8080:8080 \
   -e MENSAGEIRO_API_TOKENS="$TOKEN" \
   -v mensageiro-data:/data \
-  ghcr.io/nailtongomes/mensageiro:1.8.0 serve
+  ghcr.io/nailtongomes/mensageiro:1.9.0 serve
 ```
 
 A porta fica só em `127.0.0.1`. Em produção, ponha o proxy reverso na frente (os compose de

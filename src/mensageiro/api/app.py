@@ -58,9 +58,11 @@ from ..repository import (
     PutResult,
     ServiceError,
 )
+from ..scope import source_id
 from ..sensitive import split as split_sensitive
 from ..services import Services
 from ..shares import RateLimiter, Shares, install_access_log_filter
+from ..sources import Application, Applications, Credential
 from ..spool import DB_ERRORS, DatabaseUnavailable
 from ..stats import REPORT_KINDS, TtlCache
 from ..testrun import check_test_url, is_test_url, run_id, scenario_requests
@@ -405,11 +407,13 @@ class _GuardAndMeasure:
                     message["headers"] = [*message.get("headers", ()), (b"connection", b"close")]
             await send(message)
 
+        scope_token = source_id.set(1)
         try:
             await self.app(scope, receive_wrapper, send_wrapper)
         except (_BodyTooLarge, _BodyTimeout):
             await reply_cut()
         finally:
+            source_id.reset(scope_token)
             route = self._route(scope)
             self.metrics.http_requests.labels(
                 method=scope["method"], route=route, status=str(status)
@@ -785,15 +789,75 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             return "read"
         return ""
 
-    async def token_role(authorization: str | None, request: Request | None = None) -> str:
-        """``admin`` ou ``read``; 401 se nenhum (token errado conta para o banimento)."""
+    applications = Applications(repo)
+    readable = {
+        "get_webhook",
+        "list_webhooks",
+        "list_ignored",
+        "get_ignored",
+        "stats_groups",
+        "stats_summary",
+        "failures_report",
+        "whoami",
+        "info",
+        "efficiency",
+    }
+    publishable = {"put_webhook", "put_webhooks_batch", "validate_webhook"}
+
+    async def managed(raw: str, request: Request, ingest: bool = False) -> str | None:
+        if not raw.startswith("app_"):
+            return None
+        try:
+            identity = await anyio.to_thread.run_sync(
+                applications.authenticate,
+                raw,
+                bans.ip_of(request.scope),
+                request.headers.get("user-agent", ""),
+                ingest,
+            )
+        except DB_ERRORS as exc:
+            raise HTTPException(
+                503, "não foi possível verificar a credencial", headers={"Retry-After": "30"}
+            ) from exc
+        if not identity:
+            return None
+        source_id.set(identity["source_id"])
+        request.state.source = identity["slug"]
+        return str(identity["role"])
+
+    async def token_role(authorization: str | None, request: Request) -> str:
         role = match_role(authorization)
         if role is None:
             raise HTTPException(401, "token ausente", headers={"WWW-Authenticate": "Bearer"})
+        selected = request.headers.get("x-mensageiro-source-id")
+        endpoint = request.scope["endpoint"].__name__
+        if role:
+            # Credenciais legadas publicam exclusivamente na aplicação padrão.
+            if selected and selected != "1":
+                if endpoint in publishable or endpoint in {"smoke", "test_run"}:
+                    raise HTTPException(403, "use o token da aplicação para publicar")
+                if not re.fullmatch(r"[1-9][0-9]{0,8}", selected):
+                    raise HTTPException(400, "aplicação inválida")
+                await anyio.to_thread.run_sync(applications.lookup, int(selected))
+                source_id.set(int(selected))
+            return role
+        role = await managed((authorization or "")[7:].strip(), request) or ""
         if not role:
             await auth_failure(request)
             raise HTTPException(401, "token inválido", headers={"WWW-Authenticate": "Bearer"})
+        if selected or (
+            endpoint not in readable and not (role == "publisher" and endpoint in publishable)
+        ):
+            raise HTTPException(403, "operação fora do escopo da credencial")
         return role
+
+    async def require_publisher(
+        request: Request, authorization: Annotated[str | None, Header()] = None
+    ) -> None:
+        if await token_role(authorization, request) not in ("admin", "publisher"):
+            raise HTTPException(403, "credencial sem permissão para publicar")
+
+    publish = [Depends(require_publisher)]
 
     async def require_token(
         request: Request, authorization: Annotated[str | None, Header()] = None
@@ -878,7 +942,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             if errors:
                 raise ServiceError("; ".join(errors))
 
-    @app.post("/v1/webhooks/{key}/validate", dependencies=admin, tags=["webhooks"])
+    @app.post("/v1/webhooks/{key}/validate", dependencies=publish, tags=["webhooks"])
     def validate_webhook(key: KeyParam, body: PutBody) -> dict[str, Any]:
         check_put(body)
         return {
@@ -895,6 +959,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     def to_request(key: str, body: PutBody) -> PutRequest:
         return PutRequest(
+            source_id=source_id.get(),
             key=key,
             url=body.url,
             payload=body.payload,
@@ -961,7 +1026,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return outcomes
 
     @app.put(
-        "/v1/webhooks/{key}", dependencies=admin, response_model=PutResponse, tags=["webhooks"]
+        "/v1/webhooks/{key}", dependencies=publish, response_model=PutResponse, tags=["webhooks"]
     )
     async def put_webhook(key: KeyParam, body: PutBody, response: Response) -> PutResponse:
         check_put(body)
@@ -972,7 +1037,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         response.status_code, data = put_response(outcome)
         return data
 
-    @app.post("/v1/webhooks:batch", dependencies=admin, tags=["webhooks"])
+    @app.post("/v1/webhooks:batch", dependencies=publish, tags=["webhooks"])
     async def put_webhooks_batch(body: BatchBody) -> dict[str, Any]:
         """Vários PUTs numa chamada, com resultado por item (D-37).
 
@@ -1093,7 +1158,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         temporária (banco fora sem spool, spool cheio): a fila repete, e repetir é seguro.
         """
         given = token.encode()
-        if not any([hmac.compare_digest(given, t) for t in ingest_tokens]):
+        if not any([hmac.compare_digest(given, t) for t in ingest_tokens]) and not await managed(
+            token, request, True
+        ):
             await auth_failure(request, "/v1/ingest/{token}")
             raise HTTPException(401, "token de ingestão inválido")
         actor_id = "ingest:" + hashlib.sha256(given).hexdigest()[:10]
@@ -1588,13 +1655,54 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             return csv_response(data["items"], "auditoria.csv", sep, data["next_cursor"])
         return data
 
+    @app.get("/v1/sources", tags=["aplicações"])
+    def list_sources(
+        response: Response, role: Annotated[str, Depends(require_token)]
+    ) -> dict[str, Any]:
+        response.headers["cache-control"] = "no-store"
+        return {"items": applications.overview(role == "admin")}
+
+    @app.post("/v1/sources", dependencies=admin, status_code=201, tags=["aplicações"])
+    def create_source(body: Application, who: Actor) -> dict[str, Any]:
+        return applications.create(body, who)
+
+    @app.patch("/v1/sources/{ident}", dependencies=admin, tags=["aplicações"])
+    def enable_source(ident: int, enabled: bool, who: Actor) -> dict[str, Any]:
+        return applications.enable(ident, enabled, who)
+
+    @app.post(
+        "/v1/sources/{ident}/tokens", dependencies=admin, status_code=201, tags=["aplicações"]
+    )
+    def issue_token(ident: int, body: Credential, who: Actor, response: Response) -> dict[str, Any]:
+        response.headers["cache-control"] = "no-store"
+        return applications.issue(ident, body, who)
+
+    @app.delete(
+        "/v1/sources/{ident}/tokens/{tid}", dependencies=admin, status_code=204, tags=["aplicações"]
+    )
+    def revoke_token(ident: int, tid: int, who: Actor) -> Response:
+        applications.revoke(ident, tid, who)
+        return Response(status_code=204)
+
+    @app.get("/v1/reports/efficiency", dependencies=auth, tags=["relatórios"])
+    def efficiency() -> dict[str, Any]:
+        return applications.efficiency()
+
     @app.get("/v1/whoami", tags=["relatórios"])
     async def whoami(
         request: Request, authorization: Annotated[str | None, Header()] = None
     ) -> dict[str, Any]:
         """Papel do token (``admin`` ou ``read``) e como ele aparece na auditoria."""
         role = await token_role(authorization, request)
-        return {"role": role, "actor": actor_of(authorization), "can_write": role == "admin"}
+        return {
+            "role": role,
+            "actor": actor_of(authorization),
+            "can_write": role == "admin",
+            "source_id": source_id.get(),
+            "source": getattr(request.state, "source", None),
+            "can_publish": role in ("admin", "publisher"),
+            "global_access": role in ("admin", "read"),
+        }
 
     @app.get("/v1/webhooks/{key}/secret", dependencies=admin, tags=["secrets"])
     def get_secret(key: KeyParam, response: Response) -> dict[str, Any]:
@@ -1620,10 +1728,15 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     stats_cache = TtlCache(settings.stats_cache_seconds)
 
     @app.get("/v1/stats/summary", dependencies=auth, tags=["observabilidade"])
-    def stats_summary(window: Annotated[int, Query(ge=60, le=7 * 86_400)] = 3600) -> dict[str, Any]:
+    def stats_summary(
+        request: Request, window: Annotated[int, Query(ge=60, le=7 * 86_400)] = 3600
+    ) -> dict[str, Any]:
         cached = stats_cache.get(
-            ("summary", window), lambda: services.stats.summary(window_seconds=window)
+            ("summary", source_id.get(), window),
+            lambda: services.stats.summary(window_seconds=window, scoped=True),
         )
+        if hasattr(request.state, "source"):
+            return {k: v for k, v in cached.items() if k not in ("workers", "db_size_bytes")}
         summary = dict(cached)  # o spool é do processo e barato: sempre atual
         if services.spool is not None:
             summary["spool"] = services.spool.stats()
@@ -1854,7 +1967,12 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         route = request.url.path.replace(token, "…")
         analysis.record_view(ip, request.headers.get("user-agent"), route)
 
-    analysis_guarded = [Depends(analysis_guard)]
+    async def analysis_scope(token: str) -> None:
+        match = re.fullmatch(r"anl_([1-9][0-9]{0,8})_[A-Za-z0-9_-]{32}", token)
+        if match:
+            source_id.set(int(match[1]))
+
+    analysis_guarded = [Depends(analysis_scope), Depends(analysis_guard)]
 
     def analysis_base(request: Request, token: str) -> str:
         root = settings.public_url or str(request.base_url).rstrip("/")
@@ -2012,6 +2130,12 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return {
             "version": __version__,
             "agent_guide": "/agents.md",
+            "applications": {
+                "identity": "token",
+                "roles": ["publisher", "reader", "ingest"],
+                "self": "/v1/whoami",
+                "efficiency": "/v1/reports/efficiency",
+            },
             "openapi": "/openapi.json",
             "validation_path": "/v1/webhooks/{key}/validate",
             "analysis_schema_version": 1,

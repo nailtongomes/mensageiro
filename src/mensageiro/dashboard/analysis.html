@@ -64,7 +64,9 @@ async function load() {
     const data = await response.json();
     const text = await compact.text();
     if (signal.aborted) return;
-    document.querySelector("#agora").textContent = `${data.agora.pendentes.total} pendentes e ${data.agora.alertas.length} alertas no cálculo do resumo.`;
+    document.querySelector("#agora").textContent = `${data.agora.pendentes.total} pendentes. ` +
+      (data.agora.inclui_saude_global ? `${data.agora.alertas.length} alertas no cálculo do resumo.` : "Alertas globais omitidos nesta visão por aplicação.") +
+      ` Na janela, ${data.eficiencia.entregas_recuperadas} entregas recuperadas e ${data.eficiencia.tentativas_extras} tentativas extras.`;
     const totals = document.querySelector("#totais");
     totals.replaceChildren();
     for (const [name, metric] of Object.entries(data.totais)) {

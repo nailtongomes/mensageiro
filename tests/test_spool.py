@@ -200,8 +200,14 @@ def test_database_down_ready_is_degraded_and_alerts_explain(client, services, mo
     assert r.status_code == 503 and r.json()["error"] == "database_unavailable"
 
 
-def test_real_lock_on_database_sends_put_to_spool(client, services, backend, tmp_path):
+@pytest.mark.parametrize("managed", [False, True])
+def test_real_lock_on_database_sends_put_to_spool(client, services, backend, tmp_path, managed):
     """Lock de verdade no banco principal (outra conexão): o PUT não espera para sempre."""
+    headers = {}
+    if managed:
+        sid = client.post("/v1/sources", json={"name": "Loja", "slug": "loja"}).json()["id"]
+        token = client.post(f"/v1/sources/{sid}/tokens", json={"name": "Fila"}).json()["token"]
+        headers = {"authorization": "Bearer " + token}
     held = threading.Event()
     release = threading.Event()
 
@@ -227,7 +233,7 @@ def test_real_lock_on_database_sends_put_to_spool(client, services, backend, tmp
     try:
         assert held.wait(5)
         started = time.monotonic()
-        r = client.put("/v1/webhooks/order:1", json=body("pendente"))
+        r = client.put("/v1/webhooks/order:1", json=body("pendente"), headers=headers)
         elapsed = time.monotonic() - started
     finally:
         release.set()
@@ -236,7 +242,9 @@ def test_real_lock_on_database_sends_put_to_spool(client, services, backend, tmp
     assert elapsed < 3
     report = consolidate(services)
     assert report.applied == 1
-    assert services.repo.get("order:1")["status"] == "pending"
+    assert client.get("/v1/webhooks/order:1", headers=headers).json()["status"] == "pending"
+    if managed:
+        assert client.get("/v1/webhooks/order:1").status_code == 404
 
 
 def test_background_consolidator_applies_with_backoff(services, monkeypatch):

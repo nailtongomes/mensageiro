@@ -1,13 +1,18 @@
 # Mensageiro para agentes e integrações
 
-O Mensageiro recebe pedidos persistentes de entrega de webhooks. A chave identifica um pedido,
+O Mensageiro recebe pedidos persistentes de entrega de webhooks. A chave identifica um pedido dentro da aplicação,
 cuja versão mais recente substitui a pendente. Use chaves distintas para eventos independentes.
 
 ## Descoberta e acesso
 
 - `GET /openapi.json` descreve parâmetros e corpos da API.
 - `GET /v1/info` mostra versão, limites e recursos habilitados.
-- `GET /v1/whoami` informa o papel da credencial.
+- `GET /v1/whoami` informa papel, aplicação e permissões. Confira `can_publish`.
+- A credencial define a aplicação. Não envie a origem no corpo ou em cabeçalhos de publicação.
+  `publisher` permite publicação e consulta. `reader` permite consulta. Ambos ficam na própria
+  aplicação. `GET /v1/reports/efficiency` mede recuperação e tentativas extras em 24 horas.
+- Para a fila legada use apenas `POST /v1/ingest/{token}` com credencial de ingestão.
+  Proteja também os logs do proxy. Se receber 503, repita com a mesma chave e versão.
 - `/v1/*` exige `Authorization: Bearer <token>` por HTTPS. Leia o token do ambiente seguro.
 - Tokens de leitura consultam dados. Tokens completos também alteram pedidos.
 - Links `/analysis/{token}` concedem leitura de dados anonimizados e vencem à meia-noite UTC.
@@ -16,7 +21,7 @@ cuja versão mais recente substitui a pendente. Use chaves distintas para evento
 ## Preparar e entregar
 
 Valide primeiro com `POST /v1/webhooks/{key}/validate`, usando o corpo do PUT. Essa operação
-verifica formato e configuração, retorna a política efetiva e exige token completo. A validação
+verifica formato e configuração, retorna a política efetiva e exige token de publicação ou administrador. A validação
 não consulta o receptor nem antecipa conflitos com o estado atual da chave.
 
 ```sh

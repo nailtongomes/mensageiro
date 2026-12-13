@@ -110,7 +110,7 @@ destinos `test://` sob o `user_id` de teste. Ele não depende do código do Flas
 própria imagem:
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.8.0 adequacy \
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.9.0 adequacy \
   --url https://mensageiro.exemplo.com --token "$MENSAGEIRO_TOKEN" \
   --ingest-token "$MENSAGEIRO_INGEST_TOKEN"
 ```
@@ -375,3 +375,24 @@ deduplicar por `webhook-id` e ignorar `source_version` menor que a já aplicada.
 Para conferir o caminho inteiro em produção (FlaskHub → mensageiro → n8n), com uma rota de
 administrador no FlaskHub e um fluxo do n8n que confere a assinatura e a ordem, veja o
 [teste de ponta a ponta](teste-ponta-a-ponta.md).
+
+## Troca gradual do token do FlaskHub na versão 1.9
+
+1. Faça backup do banco e das chaves de criptografia. Reserve espaço para a cópia de tabelas
+   no SQLite. Para dar o nome `flaskhub` à aplicação padrão, defina
+   `MENSAGEIRO_DEFAULT_SOURCE=flaskhub` antes da primeira migração para 1.9.
+   Sem a variável, o identificador será `default`. Atualize API e workers juntos.
+2. Mantenha os tokens atuais. Em **Aplicações**, abra a linha **padrão** (ID 1).
+   Ela já tem o histórico do FlaskHub. Gere um token de publicação e guarde-o imediatamente.
+3. Troque apenas o valor do Bearer do publicador. Confirme a aplicação em `GET /v1/whoami`,
+   consulte uma chave conhecida, confira o último uso no painel e monitore as entregas.
+   Enquanto o token anterior estiver ativo, basta restaurá-lo para desfazer a troca.
+4. A fila de contingência usa outra credencial. Mantenha a de ambiente ou gere uma de ingestão
+   na mesma aplicação. Deixe URLs antigas funcionarem até esvaziar a fila que as contém.
+5. Remova tokens antigos de ambiente na configuração após confirmar a transição, preservando
+   um token administrativo separado. Use **Revogar** para tokens emitidos no painel.
+
+Se o banco estiver inacessível para validar revogação, tokens do painel recebem 503 com
+`Retry-After`. Mantenha o reenvio da fila de contingência. Uma falha de escrita após
+autenticação ainda pode ir para o spool. Operações administrativas como criar links,
+ler secrets e executar smoke continuam exigindo credenciais globais com as permissões adequadas.

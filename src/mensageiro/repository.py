@@ -45,6 +45,7 @@ from .hashing import content_hash, encode_payload, normalize_url, url_host
 from .headers import delivery_headers
 from .policy import DeliveryOverrides, Policy, backoff_seconds, resolve
 from .schema import attempts, audit_log, ignored, labels, revisions, webhooks
+from .scope import source_id
 from .sensitive import dumps_values, merge, split
 
 log = logging.getLogger(__name__)
@@ -138,6 +139,7 @@ class PutRequest:
     # Mesma source_version com conteúdo diferente (D-46): "reject" (409) ou "replace" (vence o
     # último a chegar). None: usa VERSION_TIE.
     on_version_tie: str | None = None
+    source_id: int = 1
 
 
 @dataclass
@@ -289,7 +291,11 @@ def _situation_condition(name: str) -> Any:
 
 # Statements pré-montados para os caminhos quentes: o SQLAlchemy calcula a chave de cache
 # uma vez por objeto, então reutilizá-los corta boa parte do custo por requisição.
-_SELECT_BY_KEY = select(webhooks).where(webhooks.c.key == bindparam("p_key")).with_for_update()
+_SELECT_BY_KEY = (
+    select(webhooks)
+    .where(webhooks.c.source_id == bindparam("p_source"), webhooks.c.key == bindparam("p_key"))
+    .with_for_update()
+)
 _INSERT_WEBHOOK = insert(webhooks).returning(webhooks.c.id)
 _INSERT_REVISION = insert(revisions)
 _INSERT_LABEL = insert(labels)
@@ -450,7 +456,11 @@ class Repository:
         policy_json = req.delivery.to_json() if req.delivery else None
         terminal = 1 if req.terminal else 0
 
-        row = conn.execute(_SELECT_BY_KEY, {"p_key": req.key}).mappings().first()
+        row = (
+            conn.execute(_SELECT_BY_KEY, {"p_key": req.key, "p_source": req.source_id})
+            .mappings()
+            .first()
+        )
 
         if row is None:
             policy = resolve(policy_json, self.settings)
@@ -460,6 +470,7 @@ class Repository:
             webhook_id = conn.execute(
                 _INSERT_WEBHOOK,
                 {
+                    "source_id": req.source_id,
                     "key": req.key,
                     "user_id": req.user_id,
                     "status": PENDING,
@@ -713,6 +724,7 @@ class Repository:
         stored, sensitive_enc, sensitive_paths = self._protect(req.payload, self._paths(req, row))
         existing = conn.execute(
             select(ignored.c.id).where(
+                ignored.c.source_id == req.source_id,
                 ignored.c.key == req.key,
                 ignored.c.status == "ignored",
                 ignored.c.content_hash == digest,
@@ -735,6 +747,7 @@ class Repository:
             conn.execute(
                 insert(ignored).returning(ignored.c.id),
                 {
+                    "source_id": req.source_id,
                     "key": req.key,
                     "user_id": req.user_id if req.user_id is not None else row["user_id"],
                     "reason": reason,
@@ -772,6 +785,7 @@ class Repository:
                 digest = hashlib.sha256(item.material.encode()).hexdigest()
                 existing = conn.execute(
                     select(ignored.c.id).where(
+                        ignored.c.source_id == source_id.get(),
                         ignored.c.key == item.key,
                         ignored.c.status == "ignored",
                         ignored.c.content_hash == digest,
@@ -791,6 +805,7 @@ class Repository:
                         conn.execute(
                             insert(ignored).returning(ignored.c.id),
                             {
+                                "source_id": source_id.get(),
                                 "key": item.key,
                                 "user_id": item.user_id,
                                 "reason": IGNORED_INVALID,
@@ -1222,7 +1237,11 @@ class Repository:
     # ------------------------------------------------------------ Operações
     def _load_for_update(self, conn: Connection, key: str) -> Any:
         row = (
-            conn.execute(select(webhooks).where(webhooks.c.key == key).with_for_update())
+            conn.execute(
+                select(webhooks)
+                .where(webhooks.c.source_id == source_id.get(), webhooks.c.key == key)
+                .with_for_update()
+            )
             .mappings()
             .first()
         )
@@ -1365,7 +1384,7 @@ class Repository:
                         webhooks.c.secret_enc,
                         webhooks.c.secret_prev_enc,
                         webhooks.c.secret_prev_until,
-                    ).where(webhooks.c.key == key)
+                    ).where(webhooks.c.source_id == source_id.get(), webhooks.c.key == key)
                 )
                 .mappings()
                 .first()
@@ -1400,7 +1419,15 @@ class Repository:
     # ---------------------------------------------------------------- Leitura
     def get(self, key: str, attempt_limit: int = 20) -> dict[str, Any]:
         with self.db.read() as conn:
-            row = conn.execute(select(webhooks).where(webhooks.c.key == key)).mappings().first()
+            row = (
+                conn.execute(
+                    select(webhooks).where(
+                        webhooks.c.source_id == source_id.get(), webhooks.c.key == key
+                    )
+                )
+                .mappings()
+                .first()
+            )
             if row is None:
                 raise NotFound("chave não encontrada", key=key)
             label_rows = conn.execute(
@@ -1492,9 +1519,9 @@ class Repository:
             "sensitive_paths": json.loads(row["sensitive_paths"]) if row["sensitive_paths"] else [],
         }
 
-    def filter_conditions(self, f: Filters) -> list[Any]:
+    def filter_conditions(self, f: Filters, *, scoped: bool = True) -> list[Any]:
         now = self.clock.now_ms()
-        conds: list[Any] = []
+        conds: list[Any] = [webhooks.c.source_id == source_id.get()] if scoped else []
         if f.status:
             conds.append(webhooks.c.status.in_(f.status))
         if f.event is not None:
@@ -1865,7 +1892,7 @@ class Repository:
         since: int | None = None,
         until: int | None = None,
     ) -> builtins.list[Any]:
-        conds: builtins.list[Any] = []
+        conds: builtins.list[Any] = [ignored.c.source_id == source_id.get()]
         if status:
             conds.append(ignored.c.status.in_(status))
         if reason:
@@ -1913,14 +1940,26 @@ class Repository:
 
     def get_ignored(self, ignored_id: int) -> dict[str, Any]:
         with self.db.read() as conn:
-            row = conn.execute(select(ignored).where(ignored.c.id == ignored_id)).mappings().first()
+            row = (
+                conn.execute(
+                    select(ignored).where(
+                        ignored.c.source_id == source_id.get(), ignored.c.id == ignored_id
+                    )
+                )
+                .mappings()
+                .first()
+            )
         if row is None:
             raise NotFound("pedido ignorado não encontrado", id=ignored_id)
         return self._ignored_public(row, with_payload=True)
 
     def _load_ignored(self, conn: Connection, ignored_id: int) -> Any:
         row = (
-            conn.execute(select(ignored).where(ignored.c.id == ignored_id).with_for_update())
+            conn.execute(
+                select(ignored)
+                .where(ignored.c.source_id == source_id.get(), ignored.c.id == ignored_id)
+                .with_for_update()
+            )
             .mappings()
             .first()
         )
@@ -1938,6 +1977,7 @@ class Repository:
                 id=row["id"],
             )
         req = PutRequest(
+            source_id=row["source_id"],
             key=row["key"],
             url=row["url"],
             payload=json.loads(self._reveal(row["payload"], row["sensitive_enc"])),
@@ -2059,7 +2099,7 @@ class Repository:
             row = self._load_ignored(conn, ignored_id)
             conn.execute(
                 update(ignored)
-                .where(ignored.c.id == ignored_id)
+                .where(ignored.c.source_id == source_id.get(), ignored.c.id == ignored_id)
                 .values(status="dismissed", resolved_at=now, resolved_by=actor)
             )
             self._audit(conn, actor, "dismiss_ignored", f"{ignored_id}:{row['key']}", 1, note, now)

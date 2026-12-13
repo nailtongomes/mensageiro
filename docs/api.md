@@ -493,7 +493,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.8.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.9.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -673,3 +673,38 @@ mesmas validações de formato e configuração e retorna `valid`, `key`, `deliv
 Não confirma DNS, disponibilidade do receptor ou conflitos com o estado atual da chave.
 Erros tratados por ServiceError, HTTP e validação ganham `retryable` e `next_action`.
 `retryable` orienta a repetição da chamada à API, independentemente da política de entrega.
+
+## Aplicações e tokens
+
+O servidor obtém a aplicação pela credencial. A identidade do pedido combina aplicação e
+`key`. A identidade do cliente combina aplicação e `user_id`. IP, domínio e User-Agent não
+definem a aplicação. O corpo de PUT, lote e ingestão permanece igual, assim como as assinaturas
+e os cabeçalhos enviados aos destinos.
+
+| Operação | Acesso |
+|---|---|
+| `GET /v1/sources` | Administrador e leitor global. Só o administrador vê metadados dos tokens |
+| `POST /v1/sources` com `{"slug":"loja","name":"Loja"}` | Administrador |
+| `PATCH /v1/sources/{id}?enabled=false` ou `true` | Administrador. A aplicação 1 permanece ativa |
+| `POST /v1/sources/{id}/tokens` com `{"name":"produção","role":"publisher"}` | Administrador. `expires_at` opcional em ms desde a época Unix |
+| `DELETE /v1/sources/{id}/tokens/{token_id}` | Administrador. Revogação definitiva |
+| `GET /v1/reports/efficiency` | Consulta da aplicação nas últimas 24 h. Pendentes são a posição atual |
+
+Apenas a criação retorna o token. O banco guarda o hash SHA-256 de um valor aleatório de
+256 bits, nome, papel, validade, revogação e amostra de uso com horário, IP e User-Agent.
+Pode haver vários tokens ativos. Desativar uma aplicação bloqueia suas credenciais e mantém
+as entregas aceitas e os links compartilhados. Revogue os links separadamente se necessário.
+
+- `publisher` aceita PUT, lote, validação e as consultas do leitor da aplicação.
+- `reader` consulta pedidos, ignorados, grupos, resumo, falhas, eficiência, info e whoami.
+  As duas credenciais são para a API. O painel administrativo exige acesso global.
+- `ingest` só funciona em `POST /v1/ingest/{token}`. Oculte a URL nos logs.
+- Tokens globais continuam nas variáveis de ambiente. O painel usa `X-Mensageiro-Source-Id`
+  para selecionar a aplicação em consultas e ações administrativas. A publicação com token
+  global permanece na aplicação 1. Tokens de aplicação não aceitam esse seletor na API Bearer.
+
+O painel mostra novas chaves retidas, tentativas, falhas, entregas, entregas recuperadas
+(sucesso após a primeira tentativa) e tentativas extras (número da tentativa maior que um).
+As contagens dependem da retenção. A análise anônima usa a janela selecionada, exclui o usuário
+de testes e omite a saúde global quando existe mais de uma aplicação. O campo
+`agora.inclui_saude_global` indica se os alertas globais estão disponíveis.

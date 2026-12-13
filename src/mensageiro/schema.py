@@ -23,12 +23,39 @@ PK = BigInteger().with_variant(Integer(), "sqlite")
 
 metadata = MetaData()
 
+sources = Table(
+    "sources",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("slug", String(48), nullable=False, unique=True),
+    Column("name", String(100), nullable=False),
+    Column("enabled", Integer, nullable=False, server_default="1"),
+)
+source_tokens = Table(
+    "source_tokens",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_id", Integer, ForeignKey("sources.id"), nullable=False),
+    Column("token_hash", String(64), unique=True, nullable=False),
+    Column("name", String(100), nullable=False),
+    Column("role", String(16), nullable=False),
+    Column("created_at", BigInteger, nullable=False),
+    Column("expires_at", BigInteger),
+    Column("revoked_at", BigInteger),
+    Column("last_used_at", BigInteger),
+    Column("last_ip", String(64)),
+    Column("user_agent", String(200)),
+)
+
+
 # Uma linha por chave: estado atual da solicitação.
 webhooks = Table(
     "webhooks",
     metadata,
     Column("id", PK, primary_key=True, autoincrement=True),
-    Column("key", String(255), nullable=False, unique=True),
+    Column("source_id", Integer, nullable=False, server_default="1"),
+    Column("key", String(255), nullable=False),
+    UniqueConstraint("source_id", "key", name="uq_source_key"),
     # Dono do pedido no sistema de origem (ex.: o cliente que recebe o webhook).
     Column("user_id", String(255), nullable=True),
     Column("status", String(16), nullable=False),  # pending|delivered|expired|cancelled
@@ -129,6 +156,7 @@ ignored = Table(
     "ignored_requests",
     metadata,
     Column("id", PK, primary_key=True, autoincrement=True),
+    Column("source_id", Integer, nullable=False, server_default="1"),
     Column("key", String(255), nullable=False),
     Column("user_id", String(255), nullable=True),
     Column("reason", String(32), nullable=False),  # terminal | spool_conflict | spool_stale
@@ -176,6 +204,7 @@ Index("ix_audit_at", audit_log.c.at)
 share_links = Table(
     "share_links",
     metadata,
+    Column("source_id", Integer, primary_key=True, server_default="1"),
     Column("user_id", String(255), primary_key=True),
     Column("token_hash", String(64), nullable=False, unique=True),
     Column("created_at", BigInteger, nullable=False),

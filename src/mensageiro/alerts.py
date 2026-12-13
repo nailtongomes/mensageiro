@@ -235,6 +235,7 @@ class Alerts:
             limit=20,
             sort="failing",
             only_problems=True,
+            scoped=False,
         )
         for g in groups["items"]:
             if g["max_attempts"] < s.alert_destination_min_attempts:
@@ -547,7 +548,7 @@ class Alerts:
                         webhooks.c.status,
                         webhooks.c.revision_created_at,
                         webhooks.c.finished_at,
-                    ).where(webhooks.c.key == canary_key(s.test_user_id))
+                    ).where(webhooks.c.source_id == 1, webhooks.c.key == canary_key(s.test_user_id))
                 )
                 .mappings()
                 .first()
