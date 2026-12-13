@@ -297,6 +297,18 @@ _SELECT_BY_KEY = (
     .where(webhooks.c.source_id == bindparam("p_source"), webhooks.c.key == bindparam("p_key"))
     .with_for_update()
 )
+_MARK_ACTIVITY = (
+    update(sources)
+    .where(
+        sources.c.id == bindparam("p_source"),
+        sources.c.max_silence_minutes > 0,
+        or_(
+            sources.c.last_publication_at.is_(None),
+            sources.c.last_publication_at < bindparam("p_at"),
+        ),
+    )
+    .values(last_publication_at=bindparam("p_at"))
+)
 _INSERT_WEBHOOK = insert(webhooks).returning(webhooks.c.id)
 _INSERT_REVISION = insert(revisions)
 _INSERT_LABEL = insert(labels)
@@ -418,34 +430,26 @@ class Repository:
             try:
                 with self.db.write(bounded=True) as conn:
                     result = self._put(conn, req)
-                    self._activity(conn, [req])
+                    self._activity(conn, [req], [result])
                     return result
             except IntegrityError as exc:  # corrida de inserção da mesma chave nova
                 last_error = exc
         assert last_error is not None
         raise last_error
 
-    def _activity(self, conn: Connection, reqs: list[PutRequest]) -> None:
-        # Uma atualização condicional por origem no lote. Repetições contam, sondas não.
+    def _activity(
+        self, conn: Connection, reqs: list[PutRequest], outcomes: list[PutResult | ServiceError]
+    ) -> None:
+        # Uma instrução pré-compilada por origem no lote. Repetições contam, sondas não.
         latest: dict[int, int] = {}
-        for req in reqs:
-            if req.publication:
-                latest[req.source_id] = max(
-                    latest.get(req.source_id, 0),
-                    req.received_at if req.received_at is not None else self.clock.now_ms(),
-                )
+        now = self.clock.now_ms()
+        for req, result in zip(reqs, outcomes, strict=True):
+            if req.publication and isinstance(result, PutResult):
+                at = now if req.received_at is None else req.received_at
+                if at > latest.get(req.source_id, -1):
+                    latest[req.source_id] = at
         for sid, at in sorted(latest.items()):
-            conn.execute(
-                update(sources)
-                .where(
-                    sources.c.id == sid,
-                    sources.c.max_silence_minutes > 0,
-                    or_(
-                        sources.c.last_publication_at.is_(None), sources.c.last_publication_at < at
-                    ),
-                )
-                .values(last_publication_at=at)
-            )
+            conn.execute(_MARK_ACTIVITY, {"p_source": sid, "p_at": at})
 
     def put_many(self, reqs: list[PutRequest]) -> list[PutResult | ServiceError]:
         """Aplica vários PUTs numa transação (consolidação do spool), em ordem.
@@ -464,9 +468,7 @@ class Repository:
                         out.append(self._put(conn, req))
                     except ServiceError as exc:
                         out.append(exc)
-                self._activity(
-                    conn, [r for r, o in zip(reqs, out, strict=True) if isinstance(o, PutResult)]
-                )
+                self._activity(conn, reqs, out)
                 return out
         except IntegrityError:
             results: list[PutResult | ServiceError] = []

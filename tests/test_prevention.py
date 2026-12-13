@@ -194,3 +194,27 @@ def test_growing_queue(client, clock, repo):
         data = client.get("/v1/reports/diagnosis").json()
         assert ("queue_growing" in [r["code"] for r in data["findings"]]) == (i == 2)
         clock.advance(61)
+
+
+def test_monitor_same_batch_and_delayed_spool(client, services, clock):
+    sid = create(client)
+    for ident in (sid, 1):
+        assert client.put(f"/v1/sources/{ident}/monitor?max_silence_minutes=2").status_code == 200
+    old = clock.now_ms()
+    services.spool.append(PutRequest(key="delayed", publication=True, source_id=sid, **BODY), old)
+    clock.advance(130)
+    services.spool.consolidate(services.repo.put_many)
+    assert f"publisher_silent:{sid}" in alerts(services)
+    rows = client.get("/v1/sources").json()["items"]
+    assert next(r for r in rows if r["id"] == sid)["last_publication_at"] == old
+    # A chegada tardia de um item não retrocede o relógio de um publicador ativo.
+    services.repo.put_many(
+        [
+            PutRequest(key="a", publication=True, source_id=sid, **BODY),
+            PutRequest(key="b", publication=True, source_id=1, received_at=old, **BODY),
+            PutRequest(key="c", publication=True, source_id=sid, received_at=old, **BODY),
+        ]
+    )
+    found = alerts(services)
+    assert f"publisher_silent:{sid}" not in found
+    assert "publisher_silent:1" in found
