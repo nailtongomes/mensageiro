@@ -72,6 +72,7 @@ from ..supervision import (
     SupervisorSpec,
     application_report,
     failure_report,
+    flow_metrics,
     safe_report,
 )
 from ..testrun import check_test_url, is_test_url, run_id, scenario_requests
@@ -1833,6 +1834,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             "schema_version": 1,
             "source_id": sid,
             **application_report(report, repo.clock.now_ms()),
+            "flow": flow_metrics(repo, sid, report),
         }
 
     @app.get("/v1/operations/applications/{sid}/failures", dependencies=auth)

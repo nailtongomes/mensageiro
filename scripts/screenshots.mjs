@@ -237,10 +237,39 @@ await apps.fill("#sup-name","Plantão");
 await apps.selectOption("#sup-scope","1");
 await apps.click("#sup-create");
 await apps.waitForSelector("#issued");
+async function verifySupervisor(credential, global) {
+  const view = await page("light","");
+  const routes = [];
+  view.on("request", req => {
+    const path = new URL(req.url()).pathname;
+    if (path.startsWith("/v1/")) routes.push(path);
+  });
+  await view.goto(base+"/dashboard");
+  await view.fill("#token",credential);
+  await view.click("#enter");
+  await view.waitForSelector("#op-detail .kpi");
+  if (global) await view.getByText("Incidentes encerrados · 30 dias").waitFor();
+  if (await view.isVisible("#app") || await view.isVisible("#refresh") ||
+      await view.evaluate(()=>!!localStorage.getItem("mensageiro.token"))) errors.push("isolamento da supervisão");
+  if (routes.some(r=>r!=="/v1/whoami" && (!r.startsWith("/v1/operations/") || (!global && r.includes("infrastructure"))))) errors.push("consulta fora do escopo");
+  if (/null|undefined|\[object /.test(await view.innerText("#operations"))) errors.push("conteúdo incorreto na supervisão");
+  if (global) await view.screenshot({path:out+"/supervisao.png",fullPage:true});
+  await view.setViewportSize({width:390,height:844});
+  if (await view.evaluate(()=>document.documentElement.scrollWidth>innerWidth)) errors.push("supervisão estoura no celular");
+  await view.click("#logout");
+  await view.waitForSelector("#login");
+  if (await view.locator("#operations .kpi").count()) errors.push("dados após encerrar supervisão");
+  await view.close();
+}
+await verifySupervisor(await apps.textContent("#issued"),false);
 await apps.locator("#drawer-tools button").first().click();
 await apps.getByRole("button",{name:"Revogar",exact:true}).click();
 await apps.click("#ask-ok");
 await apps.getByText("Revogada",{exact:true}).waitFor();
+const globalKey = await apps.request.post(base+"/v1/supervisors",{headers:{Authorization:"Bearer "+token},data:{name:"Global",source_id:null}});
+const globalData = await globalKey.json();
+await verifySupervisor(globalData.token,true);
+await apps.request.delete(base+"/v1/supervisors/"+globalData.id,{headers:{Authorization:"Bearer "+token}});
 await apps.keyboard.press("Escape");
 await apps.click("#applications");
 await apps.waitForSelector("#source-name");

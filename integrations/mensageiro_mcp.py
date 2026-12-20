@@ -91,16 +91,16 @@ async def get_application_health(source_id: int) -> dict[str, Any]:
 
 @server.tool()
 async def get_queue_status(source_id: int) -> dict[str, Any]:
-    """Pedidos prontos para tentativa e atraso máximo em segundos no instante da coleta."""
-    data = await _application(source_id, "current")
+    """Fila vencida, atraso e drenagem em segundos. Estimativa nula sem previsão."""
+    data = await _application(source_id, "current", "flow")
     current = data.pop("current")
     return {**data, "due": current["due"], "lag_seconds": current["lag"]}
 
 
 @server.tool()
 async def get_delivery_statistics(source_id: int) -> dict[str, Any]:
-    """Tentativas e entregas recentes. Throughput em entregas por minuto."""
-    return await _application(source_id, "current")
+    """Tentativas e entregas recentes. Vazão e entrada por minuto, sucesso inicial em fração."""
+    return await _application(source_id, "current", "flow")
 
 
 @server.tool()

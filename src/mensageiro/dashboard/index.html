@@ -169,6 +169,11 @@
   #degraded h3 { margin: 14px 0 6px; font-size: 13px; }
   pre.excerpt { max-height: 160px; margin: 6px 0 0; white-space: pre-wrap; word-break: break-all; }
   details summary { cursor: pointer; }
+  body.supervising header > :not(h1,.grow,#theme,#logout), body:has(#login:not([hidden])) header > :not(h1,.grow,#theme) { display:none }
+  #operations .kpis { grid-template-columns:repeat(auto-fit,minmax(125px,1fr)) }
+  #operations .scroll { overflow-x:auto }
+  #operations .kpi { border-top:3px solid var(--line) }
+  #operations h2:not(:first-child) { margin-top:24px }
 </style>
 </head>
 <body>
@@ -194,7 +199,7 @@
   <section class="card">
     <h2>Acesso</h2>
     <p class="muted">Informe um token de <code>MENSAGEIRO_API_TOKENS</code> (ou de <code>MENSAGEIRO_API_READONLY_TOKENS</code>,
-      só consulta). Ele fica só neste navegador.</p>
+      só consulta) ou uma credencial de supervisão.</p>
     <form id="login-form"><input id="token" type="password" placeholder="token" autocomplete="current-password" required>
       <button class="primary" id="enter">Entrar</button></form>
     <p id="loginerr" class="critical"></p>
@@ -203,6 +208,7 @@
   </section>
 </div>
 
+<main id="operations" hidden></main>
 <main id="app" hidden>
   <section class="card">
     <h2>Saúde <span id="window" class="muted"></span><span class="grow"></span><span id="alert-count"></span></h2>
@@ -741,6 +747,10 @@ class Pager {
   }
 }
 function showLogin(msg) {
+  controllers.operations?.abort(); controllers["op-detail"]?.abort();
+  document.body.classList.remove("supervising");
+  $("operations").hidden = true; $("operations").replaceChildren();
+  $("token").value = "";
   $("supervisors").hidden = true;
   $("source").hidden = $("applications").hidden = true; selectedSource = "1";
   $("app").hidden = true; $("login").hidden = false; $("loginerr").textContent = msg || "";
@@ -1227,13 +1237,78 @@ function tick() {
   ago.className = failed ? "critical" : "muted";
   ago.textContent = (failed ? failed + (lastOk ? " · " : "") : "") + (lastOk ? "atualizado há " + age((Date.now() - lastOk) / 1000) : "");
 }
+function metric(label, value) {
+  return h("div",{class:"kpi"},h("div",{class:"label"},label),h("div",{class:"value"},value));
+}
+async function supervisorView(global) {
+  const root = $("operations");
+  document.body.classList.add("supervising");
+  root.hidden = false;
+  const signal = fresh("operations");
+  const get = path => api("/v1/operations/" + path, {signal});
+  const select = h("select",{id:"op-source","aria-label":"Aplicação supervisionada"});
+  const detail = h("section",{class:"card",id:"op-detail","aria-live":"polite"});
+  const shared = h("section",{class:"card",id:"op-shared"});
+  const previous = $("op-source")?.value;
+  root.replaceChildren(h("section",{class:"card"},
+    h("h2",{},"Supervisão operacional",h("span",{class:"pill muted"},"Somente leitura")),
+    h("div",{class:"filters"},select,h("button",{class:"primary",id:"op-refresh",onclick:()=>supervisorView(global)},"Atualizar"),
+      h("span",{class:"muted"},"Últimos 15 min · atualização manual"))),detail);
+  const error = (node,e) => {
+    if (e.name !== "AbortError" && e.message !== "401") node.replaceChildren(h("p",{class:"critical"},"Consulta indisponível. " + e.message));
+  };
+  async function application() {
+    const sid = select.value;
+    detail.textContent = "Consultando entregas…";
+    try {
+      const r = await api("/v1/operations/applications/"+sid,{signal:fresh("op-detail")});
+      const c = r.current, f = r.flow;
+      const state = {healthy:"Saudável",warning:"Atenção",critical:"Crítico",insufficient_data:"Dados insuficientes"};
+      detail.replaceChildren(h("h2",{},"Entregas",h("span",{class:"pill "+(r.status==="healthy"?"ok":r.status)},state[r.status]),
+        h("span",{class:"grow"}), "Coleta · "+dt(r.generated_at)),
+        h("div",{class:"kpis"},
+          metric("Entregues",c.delivered),metric("Tentativas",c.attempts),metric("Falhas",pct(c.failure_rate)),
+          metric("Sucesso na 1ª",pct(f.first_attempt_success_rate)),metric("Fila vencida",c.due),
+          metric("Maior atraso",age(c.lag)),metric("Entrada/min",f.arrivals_per_minute),
+          metric("Entregas/min",c.throughput),metric("Drenagem",age(f.estimated_drain_seconds))),
+        h("p",{class:"muted"},f.first_attempts+" primeiras tentativas avaliadas. ",
+          f.estimated_drain_seconds===null?"Sem previsão de drenagem. Verifique se há ao menos 20 entregas, amostra completa e vazão superior à entrada.":c.due?"Estimativa com o ritmo atual de entradas e entregas.":"Nenhum pedido vencido disponível."),
+        ...(r.sample_limit_reached?[h("p",{class:"warning"},"Amostra limitada. Os totais podem estar incompletos.")]:[]),
+        ...r.findings.map(item=>h("p",{class:item.severity},item.recommended_action)));
+    } catch(e) { error(detail,e); }
+  }
+  try {
+    const summary = await get("summary");
+    if (signal.aborted) return;
+    for (const app of summary.applications) select.add(new Option("Aplicação #"+app.source_id,app.source_id));
+    if (summary.applications.some(a=>String(a.source_id)===previous)) select.value = previous;
+    select.onchange = application;
+    if (select.value) await application();
+    else detail.textContent = "Nenhuma aplicação disponível.";
+  } catch(e) { error(detail,e); return; }
+  if (!global || signal.aborted) return;
+  root.append(shared);
+  shared.textContent = "Consultando incidentes…";
+  try {
+    const [alerts,events] = await Promise.all([get("infrastructure/alerts"),get("infrastructure/events")]);
+    const severity = s => ({critical:"Crítico",warning:"Atenção",info:"Informativo"})[s] || s;
+    shared.replaceChildren(h("h2",{},"Alertas ativos"),
+      ...(alerts.items.length ? alerts.items.map(a=>h("p",{},h("span",{class:"pill "+a.severity},severity(a.severity))," ",a.code+" · "+a.count)) : [h("p",{class:"muted"},"Nenhum alerta ativo.")]),
+      h("h2",{},"Incidentes encerrados · 30 dias"),
+      events.resolved.length ? table(["Alerta","Gravidade","Início","Última ocorrência","Encerramento"],events.resolved,
+        e=>h("tr",{},[e.code,severity(e.severity),dt(e.since),dt(e.last_seen),dt(e.resolved_at)].map(v=>h("td",{},v)))) :
+        h("p",{class:"muted"},"Nenhum encerramento registrado no período."),
+      ...(events.truncated?[h("p",{class:"muted"},"Exibindo os 100 encerramentos mais recentes.")]:[]));
+  } catch(e) { error(shared,e); }
+}
 async function start() {
-  $("login").hidden = true; $("app").hidden = false;
+  $("login").hidden = true; $("app").hidden = true;
   const state = loadState();
   try {
     const me = await api("/v1/whoami");
-    if (me.role === "supervisor") return showLogin("Use esta credencial na API operacional ou no MCP.");
+    if (me.role === "supervisor") return supervisorView(me.capabilities.operations_infrastructure);
     if (!me.global_access) return showLogin("Token de aplicação válido para a API. Entre com um token global para acessar o painel.");
+    $("app").hidden = false;
     manageSources = me.can_write; $("supervisors").hidden = !manageSources;
     await loadSources();
     document.body.classList.toggle("readonly", !me.can_write); $("role").hidden = me.can_write;
@@ -1251,7 +1326,10 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && timer && $("auto").checked) refresh();
 });
 $("login-form").addEventListener("submit", (e) => {
-  e.preventDefault(); token = $("token").value.trim(); store.setItem("mensageiro.token", token); start();
+  e.preventDefault(); token = $("token").value.trim(); $("token").value = "";
+  if (token.startsWith("sup_")) store.removeItem("mensageiro.token");
+  else store.setItem("mensageiro.token", token);
+  start();
 });
 $("logout").onclick = () => { store.removeItem("mensageiro.token"); token = ""; showLogin(); };
 on("refresh", () => Promise.all([refresh(), loadList(true)]));
