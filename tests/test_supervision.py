@@ -1,0 +1,81 @@
+from .test_sources import BODY, KEY, auth, create, issue, scope
+
+PATH = "/v1/supervisors"
+SUMMARY = "/v1/operations/summary"
+
+
+def supervisor(client, sid):
+    r = client.post(PATH, json={"name": "plantão", "source_id": sid, "days": 1})
+    assert r.status_code == 201 and r.headers["cache-control"] == "no-store"
+    return r.json()
+
+
+def test_isolation(client, clock):
+    sid = create(client)
+    pub = auth(issue(client, sid))
+    client.put(KEY, json=dict(BODY, payload={"private": "secret-data"}), headers=pub)
+    for origin, expected in [(1, [1]), (sid, [sid]), (None, [1, sid])]:
+        credential = supervisor(client, origin)
+        headers = auth(credential)
+        me = client.get("/v1/whoami", headers=headers).json()
+        assert me["source_id"] == origin and me["role"] == "supervisor"
+        assert me["capabilities"]["operations_summary"] and not me["can_publish"]
+        r = client.get(SUMMARY, headers=headers)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        rows = r.json()["applications"]
+        assert sorted(x["source_id"] for x in rows) == expected
+        assert sum(x["current"]["due"] for x in rows) == int(sid in expected)
+        for value in ("example.com", "secret-data", "pedido:1", "loja", credential["token"]):
+            assert value not in r.text
+        assert client.get(SUMMARY, headers=headers | scope(1)).status_code == 403
+        assert credential["token"] not in client.get(PATH).text + client.get("/v1/audit").text
+        assert client.get(PATH).json()["items"][0]["last_used_at"]
+    assert "supervisor_query" in client.get("/v1/audit").text
+    clock.advance(86401)
+    assert client.get(SUMMARY, headers=headers).status_code == 401
+
+
+def test_denials(client):
+    assert client.post(PATH, json={"name": "a"}).status_code == 422
+    key = supervisor(client, None)
+    h = auth(key)
+    for path in [
+        PATH,
+        KEY,
+        KEY + "/secret",
+        "/v1/alerts",
+        "/v1/ignored",
+        "/v1/shares",
+        "/v1/audit",
+        "/v1/spool",
+        "/v1/analysis-link",
+        "/v1/export",
+        "/v1/sources",
+        "/v1/reports/usage",
+    ]:
+        assert client.get(path, headers=h).status_code == 403, path
+    for path in ["/v1/smoke", "/v1/test-run", KEY + "/retry", KEY + "/replay", PATH]:
+        assert client.post(path, headers=h, json={}).status_code == 403, path
+    assert client.put(KEY, json=BODY, headers=h).status_code == 403
+    assert client.delete(KEY, headers=h).status_code == 403
+    assert client.get(SUMMARY, headers=auth(issue(client))).status_code == 403
+    assert client.delete(PATH + "/" + str(key["id"])).status_code == 204
+    assert client.get(SUMMARY, headers=h).status_code == 401
+
+
+def test_disable_and_limit(client):
+    sid = create(client)
+    h = auth(supervisor(client, sid))
+    client.patch(f"/v1/sources/{sid}?enabled=false")
+    assert client.get(SUMMARY, headers=h).status_code == 401
+
+
+def test_limit(client, monkeypatch):
+    h = auth(supervisor(client, 1))
+    from mensageiro.shares import RateLimiter
+
+    original = RateLimiter.allow
+    monkeypatch.setattr(RateLimiter, "allow", lambda self, ip, now=None: original(self, ip, 60))
+    for _ in range(30):
+        assert client.get(SUMMARY, headers=h).status_code == 200
+    assert client.get(SUMMARY, headers=h).status_code == 429

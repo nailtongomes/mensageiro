@@ -251,3 +251,16 @@ alert_state = Table(
     Column("notified_severity", String(16), nullable=True),
     Column("summary", Text, nullable=False),
 )
+
+supervisors = Table(
+    "supervisors",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_id", Integer, ForeignKey("sources.id")),
+    Column("name", String(100), nullable=False),
+    Column("token_hash", String(64), nullable=False, unique=True),
+    Column("created_at", BigInteger, nullable=False),
+    Column("expires_at", BigInteger, nullable=False),
+    Column("last_used_at", BigInteger),
+    Column("revoked_at", BigInteger),
+)

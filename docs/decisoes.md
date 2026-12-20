@@ -1001,3 +1001,8 @@ janela com uma referência histórica. A rota pública omite dados de infraestru
 Os planos de consulta em tabelas temporárias com 20 mil linhas indicaram vantagem do índice
 composto para filtros de uma origem entre dez. Adiamos o índice extra porque a consulta de
 diagnóstico agrupa todas as origens e cada alteração na fila teria mais um índice para manter.
+
+**D-81. Supervisão com acesso mínimo.** A credencial de supervisor tem ciclo de vida
+independente dos publicadores. Apenas rotas explicitamente permitidas recebem seu escopo.
+O primeiro cliente MCP é um processo STDIO opcional com SDK isolado e destino fixo.
+O [plano de supervisão](supervisao.md) registra entregas, limites e próximas etapas.
