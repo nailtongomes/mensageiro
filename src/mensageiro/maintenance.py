@@ -20,7 +20,7 @@ from .backup import AutoBackup
 from .db import MAINTENANCE_LOCK_ID
 from .hashing import canary_key
 from .repository import CANCELLED, DELIVERED, EXPIRED, PENDING, PutRequest, Repository
-from .schema import attempts, audit_log, ignored, labels, revisions, webhooks, workers
+from .schema import attempts, audit_log, ignored, incidents, labels, revisions, webhooks, workers
 from .texts import plural
 
 log = logging.getLogger(__name__)
@@ -278,6 +278,10 @@ class Maintenance:
         )
         counts["audit_deleted"] = self._delete_older(
             audit_log, audit_log.c.id, audit_log.c.at, now - s.audit_retention_seconds * 1000
+        )
+
+        self._delete_older(
+            incidents, incidents.c.id, incidents.c.resolved_at, now - 30 * 86_400_000
         )
 
         # 5) user_id de teste (D-45): retenção curta, apaga de vez o que já terminou.

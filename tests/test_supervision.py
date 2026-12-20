@@ -159,3 +159,99 @@ def test_infrastructure(client, monkeypatch):
         else:
             assert data["items"] == [dict(code="client_failing", severity="warning", count=2)]
     assert client.get(path + "raw", headers=h).status_code == 422
+
+
+def test_failure_report(client, services, clock):
+    from sqlalchemy import select
+
+    from mensageiro.schema import attempts, webhooks
+
+    sid = create(client)
+    pub = auth(issue(client, sid))
+    client.put(KEY, json=BODY, headers=pub)
+    with services.db.write() as conn:
+        wid = conn.scalar(select(webhooks.c.id).where(webhooks.c.source_id == sid))
+        for status, error, age, outcome in [
+            (429, "private", 0, "failed"),
+            (None, "timeout private", 0, "failed"),
+            (500, "private", 901, "failed"),
+            (500, "private", 0, "superseded"),
+        ]:
+            conn.execute(
+                attempts.insert().values(
+                    webhook_id=wid,
+                    revision=1,
+                    message_id="private",
+                    attempt=1,
+                    url_host="private",
+                    started_at=clock.now_ms() - age * 1000,
+                    duration_ms=100,
+                    status_code=status,
+                    success=0,
+                    outcome=outcome,
+                    error=error,
+                )
+            )
+    path = f"/v1/operations/applications/{sid}/failures"
+    for h in ({}, pub, auth(supervisor(client, 1))):
+        assert client.get(path, headers=h).status_code == 403
+    for origin in (None, sid):
+        r = client.get(path, headers=auth(supervisor(client, origin)))
+        assert r.headers["cache-control"] == "no-store"
+        assert r.json()["by_class"] == {"http_429": 1, "timeout": 1}
+        assert "private" not in r.text
+
+
+def test_resolved_history(client, services, clock, monkeypatch):
+    from mensageiro.alerts import Alert
+    from mensageiro.schema import incidents
+
+    path = "/v1/operations/infrastructure/events"
+    assert client.get(path, headers=auth(supervisor(client, 1))).status_code == 403
+    h = auth(supervisor(client, None))
+    alerts = services.alerts
+    active = [Alert("client_failing:private", "warning", "private", "private")]
+    monkeypatch.setattr(alerts, "snapshot", lambda: active)
+    start = clock.now_ms()
+    alerts.sync_and_notify()
+    active.clear()
+    alerts.sync_and_notify()
+    assert client.get(path, headers=h).json()["resolved"] == []
+    clock.advance(services.settings.alert_resolve_seconds + 1)
+    alerts.sync_and_notify()
+    alerts.sync_and_notify()
+    result = client.get(path, headers=h).json()
+    assert result["resolved"] == [
+        dict(
+            code="client_failing",
+            severity="warning",
+            since=start,
+            last_seen=start,
+            resolved_at=clock.now_ms(),
+        )
+    ]
+    clock.advance(31 * 86400)
+    services.maintenance.prune()
+    with services.db.read() as conn:
+        assert conn.execute(incidents.select()).first() is None
+
+
+def test_incident_retry(client, services, clock, monkeypatch):
+    from mensageiro.alerts import Alert
+
+    path = "/v1/operations/infrastructure/events"
+    h = auth(supervisor(client, None))
+    alerts = services.alerts
+    services.settings.alert_webhook_url = "https://example.com/alerts"
+    active = [Alert("worker_down", "critical", "private", "private")]
+    results = iter(["ok", "error", "ok"])
+    monkeypatch.setattr(alerts, "snapshot", lambda: active)
+    monkeypatch.setattr(alerts, "_deliver", lambda *args: next(results))
+    alerts.sync_and_notify()
+    active.clear()
+    clock.advance(services.settings.alert_resolve_seconds + 1)
+    alerts.sync_and_notify()
+    assert client.get(path, headers=h).json()["resolved"] == []
+    alerts.sync_and_notify()
+    alerts.sync_and_notify()
+    assert len(client.get(path, headers=h).json()["resolved"]) == 1

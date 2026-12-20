@@ -67,7 +67,13 @@ from ..shares import RateLimiter, Shares, install_access_log_filter
 from ..sources import Application, Applications, Credential
 from ..spool import DB_ERRORS, DatabaseUnavailable
 from ..stats import REPORT_KINDS, TtlCache
-from ..supervision import Supervisors, SupervisorSpec, application_report, safe_report
+from ..supervision import (
+    Supervisors,
+    SupervisorSpec,
+    application_report,
+    failure_report,
+    safe_report,
+)
 from ..testrun import check_test_url, is_test_url, run_id, scenario_requests
 from ..testrun import summary as test_run_summary
 from ..versions import parse_source_version
@@ -1829,6 +1835,16 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             **application_report(report, repo.clock.now_ms()),
         }
 
+    @app.get("/v1/operations/applications/{sid}/failures", dependencies=auth)
+    def operations_failures(
+        sid: Annotated[int, Path(ge=1, le=2147483647)], request: Request, response: Response
+    ) -> dict[str, Any]:
+        identity = getattr(request.state, "supervisor", None)
+        if not identity or identity["source_id"] not in (None, sid):
+            raise HTTPException(403, "Aplicação fora do escopo de supervisão")
+        response.headers["Cache-Control"] = "no-store"
+        return failure_report(repo, sid)
+
     @app.get("/v1/operations/infrastructure/{section}", dependencies=auth)
     def operations_infrastructure(
         section: Section, request: Request, response: Response
@@ -1862,6 +1878,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                     {
                         "operations_summary": True,
                         "operations_application": True,
+                        "operations_failures": True,
                         "operations_infrastructure": request.state.supervisor["source_id"] is None,
                     }
                     if role == "supervisor"

@@ -135,5 +135,17 @@ async def get_service_health() -> dict[str, Any]:
     return await _fetch("infrastructure/service")
 
 
+@server.tool()
+async def get_failure_report(source_id: int) -> dict[str, Any]:
+    """Últimas 2000 tentativas com falha por classe nos últimos 15 minutos de uma aplicação."""
+    return await _fetch(f"applications/{source_id}/failures")
+
+
+@server.tool()
+async def get_operational_events() -> dict[str, Any]:
+    """Até 100 incidentes encerrados nos últimos 30 dias. Requer supervisão global."""
+    return await _fetch("infrastructure/events")
+
+
 if __name__ == "__main__":
     server.run(transport="stdio")
