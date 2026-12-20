@@ -79,3 +79,29 @@ def test_limit(client, monkeypatch):
     for _ in range(30):
         assert client.get(SUMMARY, headers=h).status_code == 200
     assert client.get(SUMMARY, headers=h).status_code == 429
+
+
+def test_application_diagnostics(client):
+    sid = create(client)
+    pub = auth(issue(client, sid))
+    client.put(KEY, json=dict(BODY, payload={"private": "secret-data"}), headers=pub)
+    path = "/v1/operations/applications/"
+    own = auth(supervisor(client, sid))
+    unrestricted = auth(supervisor(client, None))
+    for h in (own, unrestricted):
+        r = client.get(path + str(sid), headers=h)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        data = r.json()
+        assert data["source_id"] == sid and data["current"]["due"] == 1
+        assert data["previous"]["attempts"] == 0 and not data["comparable"]
+        assert (data["window_minutes"], data["baseline_minutes"]) == (15, 60)
+        assert "previous" not in client.get(SUMMARY, headers=h).json()["applications"][0]
+        for value in ("example.com", "secret-data", "pedido:1", "loja"):
+            assert value not in r.text
+    assert client.get(path + "1", headers=unrestricted).json()["current"]["due"] == 0
+    assert client.get(path + "999", headers=unrestricted).status_code == 404
+    for target in ("1", "999"):
+        assert client.get(path + target, headers=own).status_code == 403
+    for headers in ({}, pub, own | scope(sid)):
+        assert client.get(path + str(sid), headers=headers).status_code == 403
+    assert "operations_application" in client.get("/v1/audit").text

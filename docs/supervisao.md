@@ -10,14 +10,15 @@ As versões abaixo são metas. A primeira etapa está em desenvolvimento e ainda
   escopo obrigatório por aplicação ou global, último acesso e rotação por sobreposição.
 - [x] Identificação em whoami, controle de acesso no servidor, limite por credencial e auditoria.
 - [x] Resumo das entregas por aplicação, idade dos dados e sinais de degradação.
-- [x] Processo MCP local experimental com uma ferramenta de leitura e teste de ponta a ponta.
+- [x] Processo MCP local experimental com seis ferramentas de leitura e teste de ponta a ponta.
 - [ ] Visão humana do supervisor. Hoje o painel administrativo só gerencia as credenciais.
 - [ ] Acrescentar ao resumo saúde de workers, banco, spool, disco, WAL e último backup
   disponível. Reservar a infraestrutura compartilhada ao escopo global.
 - [ ] Mostrar alertas ativos e resolvidos e linha do tempo de incidentes com retenção limitada.
   Incluir saúde das credenciais sem revelar valores, nomes ou IPs.
+- [x] Diagnóstico por aplicação, fila e comparação entre períodos.
 - [ ] Incluir sucesso na primeira tentativa, estimativa de drenagem com demanda e vazão
-  observadas, classificação de falhas e comparação entre períodos.
+  observadas, classificação de falhas.
 - [ ] Entregas individuais e auditoria com pseudônimos por aplicação, paginação e limites.
   Omitir texto fornecido por clientes e receptores, mesmo em mensagens de erro.
 - [ ] Benchmark com supervisão simultânea e sem supervisão. Comparar p95, p99, CPU,
@@ -49,8 +50,9 @@ a credencial ou a rota. O processo só consulta a API e não agenda atividades s
 |---|---|
 | `POST /v1/supervisors` com `{"name":"Plantão","source_id":1,"days":30}` | Administrador. Dias de 1 a 365, padrão 30. O campo source_id é obrigatório. Use null para global |
 | `GET /v1/supervisors` e `DELETE /v1/supervisors/{id}` | Administrador |
-| `GET /v1/whoami` | Supervisor identifica seu papel e a capacidade operations_summary. global_access permanece falso porque indica acesso ao painel geral |
+| `GET /v1/whoami` | Supervisor identifica seu papel e as capacidades operations_summary e operations_application. global_access permanece falso porque indica acesso ao painel geral |
 | `GET /v1/operations/summary` | Exclusivo do supervisor. Bearer sem seletor de aplicação |
+| `GET /v1/operations/applications/{sid}` | Supervisor global ou vinculado à aplicação consultada |
 
 Cada consulta autorizada atualiza o último uso e registra ator, operação e horário.
 Limite de 30 consultas por minuto por token e processo, com 429 e Retry-After. A revogação
@@ -63,13 +65,29 @@ insuficiente não prova saúde. O resumo não inclui nomes, destinos, payloads, 
 pedido ou mensagens de receptores. Não delegue tokens administrativos ou de leitura global.
 O supervisor não publica, executa smoke, reenvia, cancela ou altera configurações.
 
-## Ferramentas previstas
+## Ferramentas locais
 
-Disponível nesta etapa apenas `get_operational_summary`. Faltam `get_service_health`,
-`list_applications`, `get_application_health`, `list_alerts`, `get_delivery_statistics`,
-`get_failure_report`, `get_queue_status`, `get_storage_health`, `get_credential_health`,
-`get_operational_events` e `compare_periods`. Cada ferramenta requer uma projeção segura,
-testes de escopo e limites de custo antes de ser exposta.
+Comece por `get_operational_summary` ou `list_applications` sem argumentos. A segunda
+retorna somente IDs, estado e idade do diagnóstico. Para investigar, informe um
+`source_id` inteiro a uma das ferramentas abaixo.
+
+| Ferramenta | Uso |
+|---|---|
+| `get_application_health` | Estado, tendência e recomendações |
+| `get_queue_status` | Pedidos vencidos disponíveis para tentativa e maior atraso em segundos no instante da coleta. Exclui reservas ativas e pedidos futuros |
+| `get_delivery_statistics` | Tentativas, entregas, fração de falhas, p95 em ms e vazão por minuto |
+| `compare_periods` | Últimos 15 minutos e os 60 imediatamente anteriores |
+
+Compare taxas e vazão quando `comparable` for verdadeiro. Os totais cobrem durações
+diferentes. Fila e atraso são instantâneos, sem série histórica. Latência é um indicador
+para investigação em conjunto com falhas e atraso. Cada chamada consome uma consulta.
+O diagnóstico global pode demorar até 30 segundos para incluir aplicações novas.
+Nesse intervalo o detalhe pode retornar 404. Fora do escopo, mesmo IDs inexistentes
+retornam 403. A comparação reutiliza o diagnóstico existente e preserva o resumo v1.
+
+Faltam `get_service_health`, `list_alerts`, `get_failure_report`, `get_storage_health`,
+`get_credential_health` e `get_operational_events`. Cada ferramenta requer uma projeção
+segura, testes de escopo e limites de custo antes de ser exposta.
 
 ## Meta da 1.13
 

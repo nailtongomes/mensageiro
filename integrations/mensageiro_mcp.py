@@ -14,9 +14,8 @@ from mcp.server.fastmcp import FastMCP
 server = FastMCP("Mensageiro")
 
 
-@server.tool()
-async def get_operational_summary() -> dict[str, Any]:
-    """Saúde das entregas nos últimos 15 minutos. Verifique idade e tamanho da amostra."""
+async def _query(source_id: int | None = None) -> dict[str, Any]:
+    path = "summary" if source_id is None else f"applications/{source_id}"
     base = os.environ.get("MENSAGEIRO_URL", "").rstrip("/")
     token = os.environ.get("MENSAGEIRO_SUPERVISOR_TOKEN", "")
     url = urlsplit(base)
@@ -34,7 +33,7 @@ async def get_operational_summary() -> dict[str, Any]:
     try:
         async with httpx.AsyncClient(timeout=10, trust_env=False, follow_redirects=False) as client:
             response = await client.get(
-                base + "/v1/operations/summary", headers={"Authorization": "Bearer " + token}
+                base + "/v1/operations/" + path, headers={"Authorization": "Bearer " + token}
             )
             if response.status_code != 200:
                 raise RuntimeError(f"Consulta indisponível (HTTP {response.status_code})")
@@ -44,6 +43,68 @@ async def get_operational_summary() -> dict[str, Any]:
             return data
     except (httpx.HTTPError, ValueError) as exc:
         raise RuntimeError("Falha de comunicação ou resposta incompatível") from exc
+
+
+@server.tool()
+async def get_operational_summary() -> dict[str, Any]:
+    """Saúde das entregas nos últimos 15 minutos. Verifique idade e tamanho da amostra."""
+    return await _query()
+
+
+@server.tool()
+async def list_applications() -> dict[str, Any]:
+    """IDs e estado das aplicações no diagnóstico autorizado."""
+    summary = await _query()
+    return {
+        "applications": [
+            {k: row[k] for k in ("source_id", "status", "data_age_seconds")}
+            for row in summary["applications"]
+        ]
+    }
+
+
+async def _application(source_id: int, *fields: str) -> dict[str, Any]:
+    data = await _query(source_id)
+    return {
+        key: data[key]
+        for key in (
+            "source_id",
+            "generated_at",
+            "data_age_seconds",
+            "window_minutes",
+            "sample_limit_reached",
+            "sufficient_samples",
+            *fields,
+        )
+    }
+
+
+@server.tool()
+async def get_application_health(source_id: int) -> dict[str, Any]:
+    """Estado, tendência e recomendações da aplicação."""
+    return await _application(source_id, "status", "trend", "findings")
+
+
+@server.tool()
+async def get_queue_status(source_id: int) -> dict[str, Any]:
+    """Pedidos prontos para tentativa e atraso máximo em segundos no instante da coleta."""
+    data = await _application(source_id, "current")
+    current = data.pop("current")
+    return {**data, "due": current["due"], "lag_seconds": current["lag"]}
+
+
+@server.tool()
+async def get_delivery_statistics(source_id: int) -> dict[str, Any]:
+    """Tentativas e entregas recentes. Throughput em entregas por minuto."""
+    return await _application(source_id, "current")
+
+
+@server.tool()
+async def compare_periods(source_id: int) -> dict[str, Any]:
+    """Últimos 15 min e 60 anteriores. Compare taxas, não totais, somente se comparable."""
+    return await _application(
+        source_id, "current", "previous", "baseline_minutes", "comparable", "trend"
+    )
 
 
 if __name__ == "__main__":

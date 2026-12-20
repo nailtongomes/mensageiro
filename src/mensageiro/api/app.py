@@ -66,7 +66,7 @@ from ..shares import RateLimiter, Shares, install_access_log_filter
 from ..sources import Application, Applications, Credential
 from ..spool import DB_ERRORS, DatabaseUnavailable
 from ..stats import REPORT_KINDS, TtlCache
-from ..supervision import Supervisors, SupervisorSpec, safe_report
+from ..supervision import Supervisors, SupervisorSpec, application_report, safe_report
 from ..testrun import check_test_url, is_test_url, run_id, scenario_requests
 from ..testrun import summary as test_run_summary
 from ..versions import parse_source_version
@@ -1807,6 +1807,27 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             ],
         }
 
+    @app.get("/v1/operations/applications/{sid}", dependencies=auth)
+    def operations_application(sid: int, request: Request, response: Response) -> dict[str, Any]:
+        identity = getattr(request.state, "supervisor", None)
+        if not identity or identity["source_id"] not in (None, sid):
+            raise HTTPException(403, "Aplicação fora do escopo de supervisão")
+        response.headers["Cache-Control"] = "no-store"
+        diagnostics = services.alerts.diagnostics
+        # Não invalidar o cache compartilhado em buscas globais por IDs inexistentes.
+        report = (
+            diagnostics.reports().get(sid)
+            if identity["source_id"] is None
+            else diagnostics.get(sid)
+        )
+        if report is None:
+            raise HTTPException(404, "Aplicação ausente no diagnóstico")
+        return {
+            "schema_version": 1,
+            "source_id": sid,
+            **application_report(report, repo.clock.now_ms()),
+        }
+
     @app.get("/v1/whoami", tags=["relatórios"])
     async def whoami(
         request: Request, authorization: Annotated[str | None, Header()] = None
@@ -1826,7 +1847,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             "source": getattr(request.state, "source", None),
             "can_publish": role in ("admin", "publisher"),
             "capabilities": {
-                **({"operations_summary": True} if role == "supervisor" else {}),
+                **(
+                    {"operations_summary": True, "operations_application": True}
+                    if role == "supervisor"
+                    else {}
+                ),
                 "publish": role == "publisher" or (role == "admin" and source_id.get() == 1),
                 "read": role in ("admin", "read", "publisher", "reader"),
                 "manage_shares": role == "admin",
