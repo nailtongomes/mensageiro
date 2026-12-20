@@ -72,7 +72,12 @@ Consulte `GET /v1/reports/diagnosis` ou, com um link de análise, acrescente
 Uma hipótese em `possible_cause` precisa de confirmação. Não interprete dados insuficientes
 como serviço saudável. O link cobre uma aplicação e omite a saúde global.
 
-## Supervisor experimental
+## Supervisão operacional
+
+O limite é de 30 consultas por minuto por token de supervisor e por processo.
+Em HTTP 429, aguarde o prazo de `Retry-After` antes de repetir. Em HTTP 403, confira
+o escopo em `/v1/whoami`. Leia este guia pelo recurso MCP `mensageiro://docs/agents.md`.
+No Swagger UI em `/docs`, clique em **Authorize** e informe apenas o token, sem o prefixo Bearer.
 
 Se `GET /v1/whoami` indicar o papel `supervisor`, consulte apenas
 `GET /v1/operations/summary` e `GET /v1/operations/applications/{sid}`.

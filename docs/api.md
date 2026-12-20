@@ -31,7 +31,9 @@ não chega inteiro em `HTTP_BODY_TIMEOUT_SECONDS` (30 s) responde `408 request_t
 ([D-70](decisoes.md)). Texto com surrogate solto (`\ud800`) responde `400` com mensagem clara.
 
 Timestamps são inteiros em **milissegundos desde a época (UTC)**. A documentação interativa
-fica em `/docs` (OpenAPI).
+fica em `/docs` (OpenAPI). Em **Authorize**, cole apenas o token, sem o prefixo
+`Bearer`. O Swagger UI envia o cabeçalho nas operações protegidas. Use **Logout**
+antes de trocar de perfil. Teste primeiro `GET /v1/whoami` para verificar o escopo.
 
 ## Cadastrar ou sobrescrever
 
@@ -499,7 +501,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.12.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.13.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o

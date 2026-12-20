@@ -25,12 +25,13 @@ versão exata (`:1.2.3`) no compose. Atualizar é trocar a tag de propósito, de
 `CHANGELOG.md`. Evite `latest`: um `docker compose pull` não deve trocar a versão sem você saber.
 
 Para fixar também o conteúdo (imune a uma tag republicada), use o digest que aparece na release:
-`ghcr.io/nailtongomes/mensageiro:1.12.0@sha256:...`.
+`ghcr.io/nailtongomes/mensageiro:1.13.0@sha256:...`.
 
 ## Como lançar
 
 1. No PR, mova os itens de `## [Não lançado]` do `CHANGELOG.md` para `## [X.Y.Z] - AAAA-MM-DD` e
-   suba a versão em `pyproject.toml` e `src/mensageiro/__init__.py` (o teste
+   atualize também `server._mcp_server.version` em `integrations/mensageiro_mcp.py` (o teste STDIO confere o valor).
+   Suba a versão em `pyproject.toml` e `src/mensageiro/__init__.py` (o teste
    `test_version_is_consistent_and_in_changelog` confere os três), depois rode `uv lock`. Troque
    também a tag da imagem (`ghcr.io/nailtongomes/mensageiro:X.Y.Z`) nos compose, no
    `deploy/.env.example` e nos docs; `test_image_tag_matches_version` aponta o que faltar.

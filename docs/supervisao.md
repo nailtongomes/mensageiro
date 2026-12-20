@@ -179,10 +179,24 @@ O histórico não guarda mensagens, destinatários ou o sufixo do identificador.
 Alertas que não passam pelo estado persistente, como indisponibilidade do próprio
 banco, ficam fora do histórico.
 
-## Meta da 1.13
+## Versão 1.13.0
+
+- [x] Autenticação Bearer no Swagger UI. Em `/docs`, use **Authorize** com o valor
+  do token sem prefixo. Confira o papel em `GET /v1/whoami`. Para emitir uma credencial
+  consulte `GET /v1/sources` como administrador e escolha uma aplicação ativa.
+- [x] As 12 ferramentas anunciam `readOnlyHint`. O servidor STDIO informa a versão
+  do adaptador do Mensageiro no handshake. Ao atualizar a API, substitua também
+  `integrations/mensageiro_mcp.py` pela cópia da mesma tag e reinicie o cliente MCP.
+- [x] O recurso Markdown `mensageiro://docs/agents.md` consulta `/agents.md`
+  na origem configurada, sem enviar o token. O guia inclui o limite de supervisão.
+- [x] Erros de ferramenta preservam o status HTTP, os campos `message` e `next_action`
+  em 4xx e o cabeçalho `Retry-After` quando disponível. Em 403, confira o escopo.
+  Em 429, aguarde o prazo indicado antes de tentar novamente.
+
+## Etapas futuras
 
 - [ ] Transporte Streamable HTTP opcional, com OAuth e autorização por escopo.
-- [ ] Manual operacional como recurso MCP e testes com clientes hospedados.
+- [ ] Testes com clientes hospedados.
 - [ ] Avaliar agendamento externo e acionamento por alertas com deduplicação.
   Ações corretivas permanecem sob controle humano.
 
@@ -190,6 +204,6 @@ banco, ficam fora do histórico.
 
 Executados localmente os testes de permissões, isolamento e migração em SQLite e PostgreSQL,
 o fluxo de emissão e revogação no navegador e o teste STDIO com a API local. Reproduza com
-`uv sync --frozen`, `uv run pytest tests/test_supervision.py tests/test_sources.py tests/test_migrations.py`
+`uv sync --frozen`, `uv run pytest tests/test_agents_113.py tests/test_supervision.py tests/test_sources.py tests/test_migrations.py`
 e `uv run --script integrations/check_stdio.py` na raiz. O último usa a porta local 18192.
-A matriz de CI cobre também atualização direta desde 1.8.0, 1.9.0, 1.10.0 e 1.11.0.
+A matriz de CI cobre também atualização direta desde 1.8.0, 1.9.0, 1.10.0, 1.11.0 e 1.12.0.
