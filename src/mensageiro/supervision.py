@@ -6,8 +6,9 @@ from typing import Any
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import insert, or_, select, update
+from sqlalchemy import func, insert, or_, select, update
 
+from .diagnostics import SAMPLE
 from .errorclass import error_class
 from .repository import Repository
 from .schema import attempts, sources, supervisors, webhooks
@@ -145,6 +146,48 @@ def safe_report(report: dict[str, Any], now: int) -> dict[str, Any]:
             }
             for f in report["findings"]
         ],
+    }
+
+
+def flow_metrics(repo: Repository, sid: int, report: dict[str, Any]) -> dict[str, Any]:
+    # Exclusivo do detalhe solicitado. Mesma janela e exclusão de testes do diagnóstico.
+    w, a = webhooks.c, attempts.c
+    end = report["generated_at"]
+    minutes = report["window_minutes"]
+    start = end - minutes * 60000
+    scope = (
+        w.source_id == sid,
+        or_(w.source_id != 1, w.user_id.is_(None), w.user_id != repo.settings.test_user_id),
+    )
+    with repo.db.read() as conn:
+        arrivals = conn.execute(
+            select(func.count())
+            .select_from(webhooks)
+            .where(*scope, w.revision_created_at.between(start, end))
+        ).scalar_one()
+        first, success = conn.execute(
+            select(func.count(), func.count().filter(a.outcome == "delivered"))
+            .select_from(attempts.join(webhooks))
+            .where(
+                *scope,
+                a.started_at.between(start, end),
+                a.attempt == 1,
+                a.outcome.in_(("failed", "delivered")),
+            )
+        ).one()
+    current = report["current"]
+    quality = report["data_quality"]
+    net = current["delivered"] - arrivals
+    estimate = None
+    if current["due"] == 0:
+        estimate = 0
+    elif net > 0 and current["delivered"] >= SAMPLE and not quality["sample_limit_reached"]:
+        estimate = (current["due"] * minutes * 60 + net - 1) // net
+    return {
+        "first_attempts": first,
+        "first_attempt_success_rate": round(success / first, 4) if first else None,
+        "arrivals_per_minute": round(arrivals / minutes, 3),
+        "estimated_drain_seconds": estimate,
     }
 
 

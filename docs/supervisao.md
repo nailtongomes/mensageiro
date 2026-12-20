@@ -11,14 +11,13 @@ As versões abaixo são metas. A primeira etapa está em desenvolvimento e ainda
 - [x] Identificação em whoami, controle de acesso no servidor, limite por credencial e auditoria.
 - [x] Resumo das entregas por aplicação, idade dos dados e sinais de degradação.
 - [x] Processo MCP local experimental com doze ferramentas de leitura e teste de ponta a ponta.
-- [ ] Visão humana do supervisor. Hoje o painel administrativo só gerencia as credenciais.
+- [x] Painel de supervisão com seletor de aplicação e incidentes para o escopo global.
 - [x] Consultas globais de workers, banco, spool, disco, WAL e backup automático.
 - [x] Alertas ativos agrupados e validade das credenciais sem valores, nomes ou IPs.
 - [x] Migração aditiva 0010 e histórico de incidentes encerrados por 30 dias.
 - [x] Classificação de falhas por aplicação.
 - [x] Diagnóstico por aplicação, fila e comparação entre períodos.
-- [ ] Incluir sucesso na primeira tentativa, estimativa de drenagem com demanda e vazão
-  observadas.
+- [x] Sucesso na primeira tentativa e estimativa de drenagem com demanda e vazão observadas.
 - [ ] Entregas individuais e auditoria com pseudônimos por aplicação, paginação e limites.
   Omitir texto fornecido por clientes e receptores, mesmo em mensagens de erro.
 - [ ] Benchmark com supervisão simultânea e sem supervisão. Comparar p95, p99, CPU,
@@ -43,6 +42,29 @@ uv run --script /caminho/mensageiro/integrations/mensageiro_mcp.py
 O SDK fica no ambiente isolado do script. O processo usa STDIO e não abre porta.
 O cliente chama `get_operational_summary` sem argumentos. O agente não escolhe o servidor,
 a credencial ou a rota. O processo só consulta a API e não agenda atividades sozinho.
+
+## Painel humano
+
+Entre em `/dashboard` com o token de supervisão. Use **Sair** para encerrar. O painel
+mantém o token de supervisão digitado apenas em memória. Ao recarregar, entre novamente.
+Escolha a aplicação pelo ID. **Atualizar** consulta os dados manualmente e o horário
+de coleta indica a idade do diagnóstico. O perfil global também vê alertas ativos e
+encerramentos dos últimos 30 dias. O painel de supervisão não oferece ações de escrita.
+
+O detalhe da aplicação, `get_delivery_statistics` e `get_queue_status` incluem `flow`.
+Os cálculos usam a janela de 15 minutos do diagnóstico e excluem o usuário de teste
+da aplicação padrão.
+
+- `first_attempt_success_rate` é a fração entregue entre primeiras tentativas retidas
+  com resultado entregue ou falha. Sem tentativas elegíveis, retorna null. Consulte
+  `first_attempts` antes de interpretar a taxa.
+- `arrivals_per_minute` aproxima a demanda contando as revisões atuais criadas na
+  janela por minuto. Sobrescritas podem reduzir essa contagem.
+- `estimated_drain_seconds` divide a fila vencida pela diferença entre entregas e
+  entradas por segundo, arredondando para cima. Fila vazia resulta em zero.
+  Com menos de 20 entregas, amostra limitada ou saldo não positivo, uma fila
+  pendente fica sem previsão. A estimativa pressupõe ritmo constante e não inclui
+  agendamentos futuros nem reservas ativas.
 
 ## Contrato e limites
 

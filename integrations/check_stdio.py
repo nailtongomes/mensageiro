@@ -64,6 +64,10 @@ async def check(url: str, admin: str) -> None:
             for name, field in fields.items():
                 result = await session.call_tool(name, {"source_id": 1})
                 assert not result.isError and field in result.structuredContent
+                if name in ("get_delivery_statistics", "get_queue_status"):
+                    flow = result.structuredContent["flow"]
+                    assert flow["first_attempt_success_rate"] is None
+                    assert flow["estimated_drain_seconds"] == 0
             assert (await session.call_tool("compare_periods", {"source_id": 2})).isError
             response = await session.call_tool("get_operational_summary", {})
             assert (

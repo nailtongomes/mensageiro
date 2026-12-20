@@ -94,3 +94,8 @@ e informe se a amostra atingiu o limite. Com supervisão global, use
 `get_operational_events` ou `GET /v1/operations/infrastructure/events`
 para consultar encerramentos recentes. O horário de encerramento pode incluir
 espera pela notificação. Verifique também os alertas ativos.
+
+No detalhe por aplicação, consulte `flow.first_attempts` junto com
+`flow.first_attempt_success_rate`. A drenagem em `flow.estimated_drain_seconds`
+é uma projeção para a fila vencida. Null significa sem previsão. Confira a
+demanda estimada por revisões atuais e a vazão antes de comunicar um prazo.

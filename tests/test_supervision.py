@@ -255,3 +255,63 @@ def test_incident_retry(client, services, clock, monkeypatch):
     alerts.sync_and_notify()
     alerts.sync_and_notify()
     assert len(client.get(path, headers=h).json()["resolved"]) == 1
+
+
+def test_supervisor_flow(client, services, clock):
+    from sqlalchemy import select
+
+    from mensageiro.schema import attempts, webhooks
+    from mensageiro.supervision import flow_metrics
+
+    sid = create(client)
+    client.put(KEY, json=BODY, headers=auth(issue(client, sid)))
+    now = clock.now_ms()
+    with services.db.write() as conn:
+        wid = conn.scalar(select(webhooks.c.id).where(webhooks.c.source_id == sid))
+        for attempt, outcome, age in [
+            (1, "failed", 0),
+            (2, "delivered", 0),
+            (1, "delivered", 0),
+            (1, "superseded", 0),
+            (1, "failed", 901),
+        ]:
+            conn.execute(
+                attempts.insert().values(
+                    webhook_id=wid,
+                    revision=1,
+                    message_id="private",
+                    attempt=attempt,
+                    url_host="private",
+                    started_at=now - age * 1000,
+                    duration_ms=5,
+                    success=int(outcome == "delivered"),
+                    outcome=outcome,
+                )
+            )
+
+    def flow(origin):
+        return client.get(
+            f"/v1/operations/applications/{origin}", headers=auth(supervisor(client, origin))
+        ).json()["flow"]
+
+    assert flow(sid) == dict(
+        first_attempts=2,
+        first_attempt_success_rate=0.5,
+        arrivals_per_minute=0.067,
+        estimated_drain_seconds=None,
+    )
+    assert flow(1) == dict(
+        first_attempts=0,
+        first_attempt_success_rate=None,
+        arrivals_per_minute=0,
+        estimated_drain_seconds=0,
+    )
+    report = dict(
+        generated_at=now,
+        window_minutes=15,
+        current=dict(delivered=21, due=2),
+        data_quality=dict(sample_limit_reached=False),
+    )
+    assert flow_metrics(services.repo, sid, report)["estimated_drain_seconds"] == 90
+    report["data_quality"]["sample_limit_reached"] = True
+    assert flow_metrics(services.repo, sid, report)["estimated_drain_seconds"] is None
