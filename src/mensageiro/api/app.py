@@ -45,6 +45,7 @@ from ..diagnostics import markdown
 from ..errorclass import CLASSES
 from ..guard import host_problem
 from ..hashing import canonical_json, encode_payload, mask_urls
+from ..infra_report import Section, infrastructure
 from ..ingest import Ingestor, Outcome, Spooled
 from ..policy import DeliveryOverrides, resolve, validate_overrides
 from ..repository import (
@@ -1828,6 +1829,16 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             **application_report(report, repo.clock.now_ms()),
         }
 
+    @app.get("/v1/operations/infrastructure/{section}", dependencies=auth)
+    def operations_infrastructure(
+        section: Section, request: Request, response: Response
+    ) -> dict[str, Any]:
+        identity = getattr(request.state, "supervisor", None)
+        if not identity or identity["source_id"] is not None:
+            raise HTTPException(403, "Use uma credencial de supervisão global")
+        response.headers["Cache-Control"] = "no-store"
+        return infrastructure(services, section)
+
     @app.get("/v1/whoami", tags=["relatórios"])
     async def whoami(
         request: Request, authorization: Annotated[str | None, Header()] = None
@@ -1848,7 +1859,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             "can_publish": role in ("admin", "publisher"),
             "capabilities": {
                 **(
-                    {"operations_summary": True, "operations_application": True}
+                    {
+                        "operations_summary": True,
+                        "operations_application": True,
+                        "operations_infrastructure": request.state.supervisor["source_id"] is None,
+                    }
                     if role == "supervisor"
                     else {}
                 ),

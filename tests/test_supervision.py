@@ -105,3 +105,57 @@ def test_application_diagnostics(client):
     for headers in ({}, pub, own | scope(sid)):
         assert client.get(path + str(sid), headers=headers).status_code == 403
     assert "operations_application" in client.get("/v1/audit").text
+
+
+def test_infrastructure(client, monkeypatch):
+    from mensageiro.alerts import Alert, Alerts
+    from mensageiro.backup import AutoBackup
+
+    path = "/v1/operations/infrastructure/"
+    pub = issue(client)
+    local = auth(supervisor(client, 1))
+    key = supervisor(client, None)
+    h = auth(key)
+    for headers, allowed in [(local, False), (h, True)]:
+        assert (
+            client.get("/v1/whoami", headers=headers).json()["capabilities"][
+                "operations_infrastructure"
+            ]
+            is allowed
+        )
+    monkeypatch.setattr(
+        Alerts,
+        "snapshot",
+        lambda self: [Alert("client_failing:private", "warning", "private", "private")] * 2,
+    )
+    monkeypatch.setattr(
+        AutoBackup,
+        "health",
+        lambda self, now: dict(enabled=True, failed="private", last_ok_at=None, stale_seconds=None),
+    )
+    for section in ("service", "storage", "alerts", "credentials"):
+        for headers in ({}, local, auth(pub), h | scope(1)):
+            assert client.get(path + section, headers=headers).status_code == 403
+        r = client.get(path + section, headers=h)
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
+        for value in (
+            "private",
+            "plantão",
+            "produção",
+            pub["token"],
+            key["token"],
+            '"path"',
+            '"files"',
+        ):
+            assert value not in r.text
+        data = r.json()
+        if section == "credentials":
+            assert data["supervisors"]["expiring_7d"] == 2
+            assert data["source_tokens"]["unrevoked"] == 1
+        elif section == "service":
+            assert data["workers_alive"] == 0
+        elif section == "storage":
+            assert data["backup"]["failed"] is True
+        else:
+            assert data["items"] == [dict(code="client_failing", severity="warning", count=2)]
+    assert client.get(path + "raw", headers=h).status_code == 422

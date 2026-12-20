@@ -44,11 +44,19 @@ async def check(url: str, admin: str) -> None:
                 "get_delivery_statistics": "current",
                 "get_queue_status": "lag_seconds",
             }
+            global_tools = {
+                "get_service_health": "workers_alive",
+                "get_storage_health": "backup",
+                "list_alerts": "items",
+                "get_credential_health": "supervisors",
+            }
             assert {t.name for t in (await session.list_tools()).tools} == {
                 "get_operational_summary",
                 "list_applications",
                 *fields,
+                *global_tools,
             }
+            assert (await session.call_tool("list_alerts", {})).isError
             listing = await session.call_tool("list_applications", {})
             assert listing.structuredContent["applications"][0]["source_id"] == 1
             for name, field in fields.items():
@@ -62,6 +70,15 @@ async def check(url: str, admin: str) -> None:
             )
             assert (await api.delete(f"/v1/supervisors/{data['id']}")).status_code == 204
             assert (await session.call_tool("get_operational_summary", {})).isError
+
+        result = await api.post("/v1/supervisors", json={"name": "Global", "source_id": None})
+        result.raise_for_status()
+        params.env = {"MENSAGEIRO_URL": url, "MENSAGEIRO_SUPERVISOR_TOKEN": result.json()["token"]}
+        async with stdio_client(params) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            for name, field in global_tools.items():
+                response = await session.call_tool(name, {})
+                assert not response.isError and field in response.structuredContent
 
 
 if __name__ == "__main__":

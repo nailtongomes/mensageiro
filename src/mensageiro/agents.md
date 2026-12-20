@@ -81,3 +81,9 @@ retornado a `get_application_health`, `get_queue_status`, `get_delivery_statisti
 `compare_periods`. Compare taxas apenas quando comparable for verdadeiro.
 Use o escopo concedido sem enviar seletor. Verifique a idade e a suficiência da amostra.
 O supervisor não possui acesso geral às demais rotas deste guia.
+
+Se whoami conceder `operations_infrastructure`, consulte também `get_service_health`,
+`get_storage_health`, `list_alerts` e `get_credential_health` sem argumentos.
+As seções de `GET /v1/operations/infrastructure/{section}` são respectivamente
+service, storage, alerts e credentials. Alertas são agregados ativos. Ausência de
+registro de backup não confirma uma cópia boa. Um 503 impede avaliar a saúde.
