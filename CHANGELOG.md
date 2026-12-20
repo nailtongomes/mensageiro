@@ -11,6 +11,25 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.13.0] - 2026-12-20
+
+### Corrigido
+
+- Swagger UI envia o token Bearer nas rotas autenticadas. Em `/docs`, use **Authorize**
+  e cole somente o token. Rotas públicas e a ingestão legada mantêm o acesso anterior.
+- Ao emitir supervisores para uma aplicação inexistente ou desativada, o erro 404 orienta
+  a consultar as aplicações ativas.
+- O MCP preserva as orientações de erros 4xx e o prazo de `Retry-After`. A inicialização
+  identifica a versão do Mensageiro. As 12 ferramentas indicam que são de leitura.
+
+### Adicionado
+
+- Recurso MCP `mensageiro://docs/agents.md` com o guia público da instância, incluindo
+  o limite de 30 consultas por minuto por token de supervisor e processo.
+
+Atualize o script MCP local junto com a imagem e reinicie o cliente. Sem migração de
+banco desde 1.12.0 ou alteração dos contratos de publicação e entrega. Resolve #44.
+
 ## [1.12.0] - 2026-12-20
 
 ### Adicionado

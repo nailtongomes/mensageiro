@@ -18,10 +18,11 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlencode, urlsplit
 
 import anyio.to_thread
-from fastapi import Depends, FastAPI, Header, HTTPException, Path, Query, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import (
     BaseModel,
@@ -705,16 +706,25 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             self.next_action = action
 
     @app.exception_handler(StarletteHTTPException)
-    async def http_error(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+    async def http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
         # Mesmo formato dos outros erros ({"error", "message"}, api.md); "detail" continua
         # para quem já lê o formato do FastAPI (D-53: /v1 só ganha campos).
         # O texto padrão do Starlette ("Method Not Allowed", "Not Found") vira português (D-75).
         message = http_message(exc.status_code, exc.detail)
+        guidance = recovery(exc.status_code)
+        if exc.status_code == 403 and request.scope.get("endpoint") is operations_infrastructure:
+            guidance["next_action"] = (
+                "Use uma credencial de supervisão global sem seletor de aplicação."
+            )
+        if exc.status_code == 404 and request.scope.get("endpoint") is issue_supervisor:
+            guidance["next_action"] = (
+                "Consulte GET /v1/sources e use o source_id de uma aplicação ativa."
+            )
         return JSONResponse(
             {
                 "error": HTTP_ERROR_CODES.get(exc.status_code, "http_error"),
                 "message": message,
-                **recovery(exc.status_code),
+                **guidance,
                 "detail": message if isinstance(exc.detail, str) else exc.detail,
                 **(
                     {"required_permission": exc.required_permission, "next_action": exc.next_action}
@@ -917,9 +927,21 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             )
         return role
 
-    async def require_publisher(
-        request: Request, authorization: Annotated[str | None, Header()] = None
-    ) -> None:
+    bearer = HTTPBearer(
+        scheme_name="Bearer",
+        auto_error=False,
+        description="Informe apenas o token, sem o prefixo Bearer.",
+    )
+
+    async def raw_authorization(
+        request: Request, _: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
+    ) -> str | None:
+        # OpenAPI usa o esquema HTTP. A validação e a auditoria mantêm o cabeçalho original.
+        return request.headers.get("authorization")
+
+    Authorization = Annotated[str | None, Depends(raw_authorization)]
+
+    async def require_publisher(request: Request, authorization: Authorization) -> None:
         if await token_role(authorization, request) not in ("admin", "publisher"):
             raise PermissionDenied(
                 "credencial sem permissão para publicar",
@@ -929,15 +951,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     publish = [Depends(require_publisher)]
 
-    async def require_token(
-        request: Request, authorization: Annotated[str | None, Header()] = None
-    ) -> str:
+    async def require_token(request: Request, authorization: Authorization) -> str:
         """Leitura: aceita token completo ou só de leitura."""
         return await token_role(authorization, request)
 
-    async def require_admin(
-        request: Request, authorization: Annotated[str | None, Header()] = None
-    ) -> None:
+    async def require_admin(request: Request, authorization: Authorization) -> None:
         """Escrita, ações, exportação e secrets: só token completo (D-28)."""
         if await token_role(authorization, request) != "admin":
             raise PermissionDenied(
@@ -954,7 +972,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         given = (authorization or "")[7:].strip().encode()
         return "token:" + hashlib.sha256(given).hexdigest()[:10]
 
-    async def actor(authorization: Annotated[str | None, Header()] = None) -> str:
+    async def actor(authorization: Authorization) -> str:
         return actor_of(authorization)
 
     Actor = Annotated[str, Depends(actor)]
@@ -1858,9 +1876,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return infrastructure(services, section)
 
     @app.get("/v1/whoami", tags=["relatórios"])
-    async def whoami(
-        request: Request, authorization: Annotated[str | None, Header()] = None
-    ) -> dict[str, Any]:
+    async def whoami(request: Request, authorization: Authorization) -> dict[str, Any]:
         """Papel, aplicação e capacidades do token, com identidade para auditoria.
 
         ``can_write`` é administração global; ``can_publish`` inclui publisher.
@@ -2030,12 +2046,10 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         body["ingest_db_failure_at"] = state["ingest_db_failure_at"]
         return JSONResponse(body, status_code=code)
 
-    @app.get("/metrics", tags=["observabilidade"])
-    async def metrics(
-        request: Request, authorization: Annotated[str | None, Header()] = None
-    ) -> Response:
-        if not settings.metrics_public:
-            await token_role(authorization, request)
+    @app.get(
+        "/metrics", tags=["observabilidade"], dependencies=[] if settings.metrics_public else auth
+    )
+    async def metrics() -> Response:
         body = await anyio.to_thread.run_sync(generate_latest, services.metrics.registry)
         return Response(body, media_type=CONTENT_TYPE_LATEST)
 
@@ -2414,7 +2428,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     @app.post("/v1/smoke", tags=["testes em produção"])
     async def smoke(
         request: Request,
-        authorization: Annotated[str | None, Header()] = None,
+        authorization: Authorization,
         body: SmokeBody | None = None,
     ) -> JSONResponse:
         """Teste de ponta a ponta: grava um webhook sob o ``user_id`` de teste e espera a

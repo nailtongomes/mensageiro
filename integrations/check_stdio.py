@@ -5,11 +5,13 @@
 """Teste com API local descartável e cliente oficial do MCP."""
 
 import asyncio
+import json
 import os
 import secrets
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 import httpx
@@ -37,7 +39,21 @@ async def check(url: str, admin: str) -> None:
             env={"MENSAGEIRO_URL": url, "MENSAGEIRO_SUPERVISOR_TOKEN": data["token"]},
         )
         async with stdio_client(params) as streams, ClientSession(*streams) as session:
-            await session.initialize()
+            init = await session.initialize()
+            project = tomllib.loads(await asyncio.to_thread(Path("pyproject.toml").read_text))[
+                "project"
+            ]
+            assert init.serverInfo.version == project["version"]
+            tools = (await session.list_tools()).tools
+            assert len(tools) == 12 and all(t.annotations.readOnlyHint is True for t in tools)
+            guide = next(
+                r
+                for r in (await session.list_resources()).resources
+                if str(r.uri) == "mensageiro://docs/agents.md"
+            )
+            assert guide.mimeType == "text/markdown"
+            text = (await session.read_resource(guide.uri)).contents[0].text
+            assert text == (await api.get("/agents.md")).text and "30 consultas por minuto" in text
             fields = {
                 "get_failure_report": "by_class",
                 "get_application_health": "status",
@@ -52,13 +68,23 @@ async def check(url: str, admin: str) -> None:
                 "list_alerts": "items",
                 "get_credential_health": "supervisors",
             }
-            assert {t.name for t in (await session.list_tools()).tools} == {
+            assert {t.name for t in tools} == {
                 "get_operational_summary",
                 "list_applications",
                 *fields,
                 *global_tools,
             }
-            assert (await session.call_tool("list_alerts", {})).isError
+            denied = await session.call_tool("list_alerts", {})
+            assert denied.isError
+            message = denied.content[0].text
+            assert "HTTP 403" in message and data["token"] not in message
+            expected = await api.get(
+                "/v1/operations/infrastructure/alerts",
+                headers={"Authorization": "Bearer " + data["token"]},
+            )
+            assert expected.status_code == 403
+            for field in ("message", "next_action"):
+                assert expected.json()[field] in message
             listing = await session.call_tool("list_applications", {})
             assert listing.structuredContent["applications"][0]["source_id"] == 1
             for name, field in fields.items():
@@ -74,8 +100,26 @@ async def check(url: str, admin: str) -> None:
                 not response.isError
                 and response.structuredContent["applications"][0]["source_id"] == 1
             )
+            # Até duas janelas se o relógio virar durante o teste.
+            for _ in range(62):
+                limited = await api.get(
+                    "/v1/whoami", headers={"Authorization": "Bearer " + data["token"]}
+                )
+                if limited.status_code == 429:
+                    failure = await session.call_tool("list_alerts", {})
+                    if "HTTP 429" in failure.content[0].text:
+                        break
+            else:
+                raise AssertionError("O MCP não informou HTTP 429")
+            assert failure.isError
+            error = failure.content[0].text
+            context = json.loads(error[error.index("{") :])
+            assert 1 <= int(context["Retry-After"]) <= 60
+            for field in ("message", "next_action"):
+                assert context[field] == limited.json()[field]
             assert (await api.delete(f"/v1/supervisors/{data['id']}")).status_code == 204
-            assert (await session.call_tool("get_operational_summary", {})).isError
+            revoked = await session.call_tool("get_operational_summary", {})
+            assert revoked.isError and "HTTP 401" in revoked.content[0].text
 
         result = await api.post("/v1/supervisors", json={"name": "Global", "source_id": None})
         result.raise_for_status()
