@@ -1,5 +1,7 @@
 # mensageiro
 
+[Plano e progresso da supervisão operacional e do MCP](docs/supervisao.md)
+
 Fila persistente de webhooks com **sobrescrita por chave**. Você faz um `PUT` com uma chave
 estável (ex.: `42:123`, usuário 42 e pedido 123), uma URL e um payload; o serviço confirma **persistência** e passa
 a tentar entregar **a versão mais recente** daquela chave até o destino responder com sucesso

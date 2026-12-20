@@ -178,6 +178,7 @@
   <span id="demo" class="pill warning" hidden title="mensageiro demo: dados fictícios, destinos test://, nada sai para a rede">DEMO</span>
   <span id="overall" class="pill muted">carregando</span>
   <select id="source" hidden aria-label="Aplicação" style="max-width:180px"></select>
+  <button id="supervisors" hidden>Supervisores</button>
   <button id="applications" hidden>Aplicações</button>
   <span id="role" class="pill warning" hidden title="Token de MENSAGEIRO_API_READONLY_TOKENS: consulta e CSV, sem ações">somente leitura</span>
   <span id="meta" class="muted"></span>
@@ -500,6 +501,35 @@ async function loadSources() {
 }
 on("source", () => switchSource($("source").value), "change");
 on("applications", applications);
+on("supervisors", supervisorPanel);
+async function supervisorPanel() {
+  const [apps, result] = await Promise.all([loadSources(),api("/v1/supervisors")]);
+  const name = h("input",{id:"sup-name",placeholder:"Nome do agente",maxlength:100});
+  const scope = h("select",{id:"sup-scope","aria-label":"Escopo"},
+    h("option",{value:""},"Escolha o escopo"),
+    apps.filter(s=>s.enabled).map(s=>h("option",{value:s.id},sourceLabel(s))),
+    h("option",{value:"global"},"Todas as aplicações, inclusive futuras"));
+  const days = h("input",{type:"number",min:1,max:365,value:30,required:true});
+  const issue = h("button",{class:"primary",id:"sup-create",onclick:async()=>{
+    if (!scope.value || !name.value.trim() || !days.checkValidity()) throw new Error("Confira nome, escopo e validade.");
+    const token = await post("/v1/supervisors",{name:name.value.trim(),source_id:scope.value==="global"?null:Number(scope.value),days:Number(days.value)});
+    openDrawer("Credencial do supervisor",[h("button",{onclick:supervisorPanel},"Voltar")],
+      h("p",{},"Copie agora e guarde com segurança. O valor só aparece nesta tela."),
+      h("pre",{id:"issued"},token.token),copyButton(token.token));
+  }},"Gerar credencial");
+  openDrawer("Supervisores",[],
+    h("p",{},"Consulta de indicadores de entrega via API e MCP. Sem acesso a pedidos, conteúdo ou ações administrativas."),
+    h("div",{class:"row"},name,scope,h("label",{},"Validade em dias ",days),issue),
+    h("h3",{},"Credenciais"),
+    table(["Nome","Escopo","Último uso","Validade","Ação"],result.items,t=>h("tr",{},
+      h("td",{},t.name),h("td",{},t.source_id===null?"Global":apps.find(a=>a.id===t.source_id)?.name),
+      h("td",{},dt(t.last_used_at)),h("td",{},dt(t.expires_at)),
+      h("td",{},t.revoked_at?"Revogada":t.expires_at<=Date.now()?"Expirada":h("button",{class:"danger",onclick:async()=>{
+        if (!await ask({title:"Revogar "+t.name+"?",text:"A credencial perderá acesso imediatamente.",danger:true})) return;
+        await raw("/v1/supervisors/"+t.id,{method:"DELETE"});
+        await supervisorPanel();
+      }},"Revogar")))));
+}
 const healthNames = {healthy:"Saudável",warning:"Atenção",critical:"Degradado",insufficient_data:"Amostra insuficiente"};
 async function usageReport() {
   const report = await api("/v1/reports/usage");
@@ -711,6 +741,7 @@ class Pager {
   }
 }
 function showLogin(msg) {
+  $("supervisors").hidden = true;
   $("source").hidden = $("applications").hidden = true; selectedSource = "1";
   $("app").hidden = true; $("login").hidden = false; $("loginerr").textContent = msg || "";
   for (const d of document.querySelectorAll("dialog[open]")) d.close();
@@ -1201,8 +1232,9 @@ async function start() {
   const state = loadState();
   try {
     const me = await api("/v1/whoami");
+    if (me.role === "supervisor") return showLogin("Use esta credencial na API operacional ou no MCP.");
     if (!me.global_access) return showLogin("Token de aplicação válido para a API. Entre com um token global para acessar o painel.");
-    manageSources = me.can_write;
+    manageSources = me.can_write; $("supervisors").hidden = !manageSources;
     await loadSources();
     document.body.classList.toggle("readonly", !me.can_write); $("role").hidden = me.can_write;
     api("/v1/info").then((i) => { $("demo").hidden = !i.demo; $("version").textContent = "v" + i.version; $("version").title = "horários em " + TZ; }).catch(() => {});

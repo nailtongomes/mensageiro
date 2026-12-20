@@ -71,3 +71,10 @@ Consulte `GET /v1/reports/diagnosis` ou, com um link de análise, acrescente
 `findings` antes de resumir os últimos 15 minutos. Cite as amostras e unidades.
 Uma hipótese em `possible_cause` precisa de confirmação. Não interprete dados insuficientes
 como serviço saudável. O link cobre uma aplicação e omite a saúde global.
+
+## Supervisor experimental
+
+Se `GET /v1/whoami` indicar o papel `supervisor`, consulte apenas
+`GET /v1/operations/summary` ou a ferramenta local `get_operational_summary`.
+Use o escopo concedido sem enviar seletor. Verifique a idade e a suficiência da amostra.
+O supervisor não possui acesso geral às demais rotas deste guia.

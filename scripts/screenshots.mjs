@@ -232,6 +232,16 @@ await analysisPage.screenshot({path: `${out}/analise-celular.png`, fullPage: tru
 
 const apps = await page();
 await ready(apps);
+await apps.click("#supervisors");
+await apps.fill("#sup-name","Plantão");
+await apps.selectOption("#sup-scope","1");
+await apps.click("#sup-create");
+await apps.waitForSelector("#issued");
+await apps.locator("#drawer-tools button").first().click();
+await apps.getByRole("button",{name:"Revogar",exact:true}).click();
+await apps.click("#ask-ok");
+await apps.getByText("Revogada",{exact:true}).waitFor();
+await apps.keyboard.press("Escape");
 await apps.click("#applications");
 await apps.waitForSelector("#source-name");
 await apps.waitForTimeout(250);

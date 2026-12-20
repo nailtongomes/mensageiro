@@ -66,6 +66,7 @@ from ..shares import RateLimiter, Shares, install_access_log_filter
 from ..sources import Application, Applications, Credential
 from ..spool import DB_ERRORS, DatabaseUnavailable
 from ..stats import REPORT_KINDS, TtlCache
+from ..supervision import Supervisors, SupervisorSpec, safe_report
 from ..testrun import check_test_url, is_test_url, run_id, scenario_requests
 from ..testrun import summary as test_run_summary
 from ..versions import parse_source_version
@@ -801,6 +802,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             return "read"
         return ""
 
+    supervisors_api = Supervisors(repo)
     applications = Applications(repo)
     readable = {
         "get_webhook",
@@ -864,7 +866,18 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 await anyio.to_thread.run_sync(applications.lookup, int(selected))
                 source_id.set(int(selected))
             return role
-        role = await managed((authorization or "")[7:].strip(), request) or ""
+        raw = (authorization or "")[7:].strip()
+        if raw.startswith("sup_"):
+            try:
+                identity = await anyio.to_thread.run_sync(
+                    supervisors_api.verify, raw, endpoint, selected is not None
+                )
+            except DB_ERRORS as exc:
+                raise HTTPException(503, "Supervisão temporariamente indisponível") from exc
+            if identity:
+                request.state.supervisor = identity
+                return "supervisor"
+        role = await managed(raw, request) or ""
         if not role:
             await auth_failure(request)
             raise HTTPException(401, "token inválido", headers={"WWW-Authenticate": "Bearer"})
@@ -1760,6 +1773,40 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     def efficiency() -> dict[str, Any]:
         return applications.efficiency()
 
+    @app.post("/v1/supervisors", dependencies=admin, status_code=201)
+    def issue_supervisor(body: SupervisorSpec, who: Actor, response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return supervisors_api.issue(body, who)
+
+    @app.get("/v1/supervisors", dependencies=admin)
+    def list_supervisors(response: Response) -> dict[str, Any]:
+        response.headers["Cache-Control"] = "no-store"
+        return {"items": supervisors_api.listing()}
+
+    @app.delete("/v1/supervisors/{sid}", dependencies=admin, status_code=204)
+    def revoke_supervisor(sid: int, who: Actor) -> Response:
+        supervisors_api.revoke(sid, who)
+        return Response(status_code=204)
+
+    @app.get("/v1/operations/summary", dependencies=auth)
+    def operations_summary(request: Request, response: Response) -> dict[str, Any]:
+        identity = getattr(request.state, "supervisor", None)
+        if not identity:
+            raise HTTPException(403, "Use uma credencial de supervisão")
+        response.headers["Cache-Control"] = "no-store"
+        sid = identity["source_id"]
+        diagnostics = services.alerts.diagnostics
+        reports = diagnostics.reports() if sid is None else {sid: diagnostics.get(sid)}
+        now = repo.clock.now_ms()
+        return {
+            "schema_version": 1,
+            "service_version": __version__,
+            "window_minutes": 15,
+            "applications": [
+                {"source_id": key, **safe_report(report, now)} for key, report in reports.items()
+            ],
+        }
+
     @app.get("/v1/whoami", tags=["relatórios"])
     async def whoami(
         request: Request, authorization: Annotated[str | None, Header()] = None
@@ -1773,10 +1820,13 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             "role": role,
             "actor": actor_of(authorization),
             "can_write": role == "admin",
-            "source_id": source_id.get(),
+            "source_id": request.state.supervisor["source_id"]
+            if role == "supervisor"
+            else source_id.get(),
             "source": getattr(request.state, "source", None),
             "can_publish": role in ("admin", "publisher"),
             "capabilities": {
+                **({"operations_summary": True} if role == "supervisor" else {}),
                 "publish": role == "publisher" or (role == "admin" and source_id.get() == 1),
                 "read": role in ("admin", "read", "publisher", "reader"),
                 "manage_shares": role == "admin",

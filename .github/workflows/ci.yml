@@ -59,11 +59,16 @@ jobs:
       - run: uv sync --frozen
       # Inclui concorrência, sobrescrita, corrida de confirmação, recuperação de reservas e prune.
       - run: uv run pytest -q
+      - name: MCP local com API descartável e revogação em sessão
+        if: matrix.db == 'sqlite'
+        run: uv run --script integrations/check_stdio.py
       - name: Atualização direta das versões em uso (SQLite e PostgreSQL)
         if: matrix.db == 'postgres'
         run: |
           bash scripts/upgrade_test.sh HEAD v1.8.0
           bash scripts/upgrade_test.sh HEAD v1.9.0
+          bash scripts/upgrade_test.sh HEAD v1.10.0
+          bash scripts/upgrade_test.sh HEAD v1.11.0
 
   security:
     name: dependências e segredos
