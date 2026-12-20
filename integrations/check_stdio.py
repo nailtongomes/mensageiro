@@ -39,12 +39,14 @@ async def check(url: str, admin: str) -> None:
         async with stdio_client(params) as streams, ClientSession(*streams) as session:
             await session.initialize()
             fields = {
+                "get_failure_report": "by_class",
                 "get_application_health": "status",
                 "compare_periods": "previous",
                 "get_delivery_statistics": "current",
                 "get_queue_status": "lag_seconds",
             }
             global_tools = {
+                "get_operational_events": "resolved",
                 "get_service_health": "workers_alive",
                 "get_storage_health": "backup",
                 "list_alerts": "items",

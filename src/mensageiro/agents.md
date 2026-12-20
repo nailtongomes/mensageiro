@@ -87,3 +87,10 @@ Se whoami conceder `operations_infrastructure`, consulte também `get_service_he
 As seções de `GET /v1/operations/infrastructure/{section}` são respectivamente
 service, storage, alerts e credentials. Alertas são agregados ativos. Ausência de
 registro de backup não confirma uma cópia boa. Um 503 impede avaliar a saúde.
+
+Com `operations_failures`, chame `get_failure_report(source_id)` ou
+`GET /v1/operations/applications/{sid}/failures`. Conte tentativas por classe
+e informe se a amostra atingiu o limite. Com supervisão global, use
+`get_operational_events` ou `GET /v1/operations/infrastructure/events`
+para consultar encerramentos recentes. O horário de encerramento pode incluir
+espera pela notificação. Verifique também os alertas ativos.

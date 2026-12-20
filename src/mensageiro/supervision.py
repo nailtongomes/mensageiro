@@ -1,14 +1,16 @@
 """Supervisão sem acesso aos pedidos brutos."""
 
 import secrets
+from collections import Counter
 from typing import Any
 
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import insert, or_, select, update
 
+from .errorclass import error_class
 from .repository import Repository
-from .schema import sources, supervisors
+from .schema import attempts, sources, supervisors, webhooks
 from .shares import RateLimiter
 from .sources import digest
 
@@ -100,7 +102,12 @@ class Supervisors:
         allowed, retry = self.limit.allow(str(row.id))
         if not allowed:
             raise HTTPException(429, "Limite de supervisão", headers={"Retry-After": str(retry)})
-        allowed_routes = {"whoami", "operations_summary", "operations_application"}
+        allowed_routes = {
+            "whoami",
+            "operations_summary",
+            "operations_application",
+            "operations_failures",
+        }
         if row.source_id is None:
             allowed_routes.add("operations_infrastructure")
         if selected or endpoint not in allowed_routes:
@@ -159,4 +166,35 @@ def application_report(report: dict[str, Any], now: int) -> dict[str, Any]:
         "comparable": quality["comparable"],
         "current": {k: report["current"][k] for k in (*metrics, "due", "lag")},
         "previous": {k: report["previous"][k] for k in metrics},
+    }
+
+
+def failure_report(repo: Repository, sid: int) -> dict[str, Any]:
+    now = repo.clock.now_ms()
+    a, w = attempts.c, webhooks.c
+    limit = 2000
+    with repo.db.read() as conn:
+        if conn.scalar(select(sources.c.id).where(sources.c.id == sid)) is None:
+            raise HTTPException(404, "Aplicação inexistente")
+        rows = conn.execute(
+            select(a.status_code, a.error)
+            .select_from(attempts.join(webhooks))
+            .where(
+                w.source_id == sid,
+                or_(w.source_id != 1, w.user_id.is_(None), w.user_id != repo.settings.test_user_id),
+                a.started_at.between(now - 900000, now),
+                a.outcome == "failed",
+            )
+            .order_by(a.started_at.desc(), a.id.desc())
+            .limit(limit + 1)
+        ).all()
+    counts = Counter(error_class(r.status_code, r.error) or "outro" for r in rows[:limit])
+    return {
+        "schema_version": 1,
+        "source_id": sid,
+        "generated_at": now,
+        "window_minutes": 15,
+        "sample_limit_reached": len(rows) > limit,
+        "failures": sum(counts.values()),
+        "by_class": dict(counts),
     }

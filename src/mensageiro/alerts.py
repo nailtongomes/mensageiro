@@ -11,13 +11,14 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 from sqlalchemy import delete, func, insert, or_, select, update
+from sqlalchemy.engine import Connection
 
 from . import __version__
 from .backup import AutoBackup
 from .diagnostics import Diagnostics
 from .hashing import canary_key, mask_urls
 from .repository import EXPIRED, PENDING, UNDECRYPTABLE, Filters
-from .schema import alert_state, attempts, audit_log, source_tokens, sources, webhooks
+from .schema import alert_state, attempts, audit_log, incidents, source_tokens, sources, webhooks
 from .stats import Stats, TtlCache
 from .texts import plural
 from .upkeep import config_warnings, disk_status
@@ -66,6 +67,30 @@ class Alert:
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def _close_incidents(conn: Connection, ids: list[str], now: int, cutoff: int) -> None:
+    # Arquivar apenas as linhas realmente removidas, inclusive após notificação concorrente.
+    t = alert_state.c
+    rows = conn.execute(
+        delete(alert_state)
+        .where(t.id.in_(ids), t.last_seen <= cutoff)
+        .returning(t.id, t.severity, t.since, t.last_seen)
+    ).all()
+    if rows:
+        conn.execute(
+            insert(incidents),
+            [
+                dict(
+                    code=row.id.partition(":")[0],
+                    severity=row.severity,
+                    since=row.since,
+                    last_seen=row.last_seen,
+                    resolved_at=now,
+                )
+                for row in rows
+            ],
+        )
 
 
 class Alerts:
@@ -932,7 +957,7 @@ class Alerts:
                 else:
                     drop.append(alert_id)  # nunca foi avisado: só some
             if drop:
-                conn.execute(delete(alert_state).where(alert_state.c.id.in_(drop)))
+                _close_incidents(conn, drop, now, now - hold_ms)
 
         queue: list[tuple[str, Alert]] = [
             ("firing", a) for a in sorted(urgent, key=lambda a: (_rank(a.severity), a.id))
@@ -972,12 +997,7 @@ class Alerts:
                         )
                     if resolved_ids:
                         # Só se continuou sumido (outro processo pode tê-lo visto de novo).
-                        conn.execute(
-                            delete(alert_state).where(
-                                alert_state.c.id.in_(resolved_ids),
-                                alert_state.c.last_seen <= now - hold_ms,
-                            )
-                        )
+                        _close_incidents(conn, resolved_ids, now, now - hold_ms)
         return {
             "firing": len(current),
             "resolved": len(drop) + len(resolved_ids),

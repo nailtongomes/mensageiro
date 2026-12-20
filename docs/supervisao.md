@@ -10,14 +10,15 @@ As versões abaixo são metas. A primeira etapa está em desenvolvimento e ainda
   escopo obrigatório por aplicação ou global, último acesso e rotação por sobreposição.
 - [x] Identificação em whoami, controle de acesso no servidor, limite por credencial e auditoria.
 - [x] Resumo das entregas por aplicação, idade dos dados e sinais de degradação.
-- [x] Processo MCP local experimental com dez ferramentas de leitura e teste de ponta a ponta.
+- [x] Processo MCP local experimental com doze ferramentas de leitura e teste de ponta a ponta.
 - [ ] Visão humana do supervisor. Hoje o painel administrativo só gerencia as credenciais.
 - [x] Consultas globais de workers, banco, spool, disco, WAL e backup automático.
 - [x] Alertas ativos agrupados e validade das credenciais sem valores, nomes ou IPs.
-- [ ] Alertas resolvidos e linha do tempo de incidentes com retenção limitada.
+- [x] Migração aditiva 0010 e histórico de incidentes encerrados por 30 dias.
+- [x] Classificação de falhas por aplicação.
 - [x] Diagnóstico por aplicação, fila e comparação entre períodos.
 - [ ] Incluir sucesso na primeira tentativa, estimativa de drenagem com demanda e vazão
-  observadas, classificação de falhas.
+  observadas.
 - [ ] Entregas individuais e auditoria com pseudônimos por aplicação, paginação e limites.
   Omitir texto fornecido por clientes e receptores, mesmo em mensagens de erro.
 - [ ] Benchmark com supervisão simultânea e sem supervisão. Comparar p95, p99, CPU,
@@ -103,7 +104,29 @@ Backup externo fica fora da medição. Sem last_ok_at não há confirmação de 
 Validade não garante acesso, pois a aplicação pode estar desativada. Credenciais
 legadas de configuração ficam fora das contagens.
 
-Faltam `get_failure_report` e `get_operational_events`, com testes de escopo e custo.
+### Investigação de falhas e recuperação
+
+Com `operations_failures`, passe o `source_id` autorizado a `get_failure_report`
+(`GET /v1/operations/applications/{sid}/failures`). A consulta conta as últimas
+2.000 tentativas com falha iniciadas nos últimos 15 minutos e ainda retidas.
+Cada tentativa conta separadamente. Confira `sample_limit_reached` antes de
+interpretar o total. A amostra pode diferir do diagnóstico em cache. O resultado
+agrupa classes como http_429, http_5xx, timeout, dns e tls sem texto de erro.
+
+Com supervisão global, use `get_operational_events` sem argumentos
+(`GET /v1/operations/infrastructure/events`). A lista `resolved` contém até
+100 encerramentos dos últimos 30 dias, do mais recente ao mais antigo.
+Se `truncated` for verdadeiro, há mais registros no período. Consulte
+`list_alerts` separadamente para verificar condições ativas.
+
+O histórico começa com os encerramentos processados após a migração 0010.
+A manutenção remove registros antigos em lotes. Cada item mostra o código,
+a última gravidade, a primeira e a última observação e o encerramento em ms Unix.
+O encerramento inclui a espera contra oscilações e pode atrasar enquanto houver
+reenvio de notificação pendente. Não indica a hora exata da recuperação.
+O histórico não guarda mensagens, destinatários ou o sufixo do identificador.
+Alertas que não passam pelo estado persistente, como indisponibilidade do próprio
+banco, ficam fora do histórico.
 
 ## Meta da 1.13
 

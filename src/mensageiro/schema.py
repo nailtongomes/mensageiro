@@ -264,3 +264,15 @@ supervisors = Table(
     Column("last_used_at", BigInteger),
     Column("revoked_at", BigInteger),
 )
+
+incidents = Table(
+    "resolved_incidents",
+    metadata,
+    Column("id", PK, primary_key=True, autoincrement=True),
+    Column("code", String(255), nullable=False),
+    Column("severity", String(16), nullable=False),
+    Column("since", BigInteger, nullable=False),
+    Column("last_seen", BigInteger, nullable=False),
+    Column("resolved_at", BigInteger, nullable=False),
+)
+Index("ix_incidents_resolved", incidents.c.resolved_at, incidents.c.id)

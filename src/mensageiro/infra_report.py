@@ -6,11 +6,11 @@ from typing import Any, Literal
 
 from sqlalchemy import func, select
 
-from .schema import source_tokens, supervisors
+from .schema import incidents, source_tokens, supervisors
 from .services import Services
 from .upkeep import disk_status
 
-Section = Literal["service", "storage", "alerts", "credentials"]
+Section = Literal["service", "storage", "alerts", "credentials", "events"]
 
 
 def infrastructure(services: Services, section: Section) -> dict[str, Any]:
@@ -37,6 +37,22 @@ def infrastructure(services: Services, section: Section) -> dict[str, Any]:
                 {"code": code, "severity": severity, "count": n}
                 for (code, severity), n in sorted(counts.items())
             ]
+        )
+    elif section == "events":
+        t = incidents.c
+        with services.db.read() as conn:
+            rows = (
+                conn.execute(
+                    select(t.code, t.severity, t.since, t.last_seen, t.resolved_at)
+                    .where(t.resolved_at >= now - 30 * 86400000)
+                    .order_by(t.resolved_at.desc(), t.id.desc())
+                    .limit(101)
+                )
+                .mappings()
+                .all()
+            )
+        result.update(
+            resolved=[dict(r) for r in rows[:100]], truncated=len(rows) > 100, retention_days=30
         )
     elif section == "storage":
         backup = services.alerts.backup.health(now)
