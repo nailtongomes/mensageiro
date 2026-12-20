@@ -75,6 +75,9 @@ como serviço saudável. O link cobre uma aplicação e omite a saúde global.
 ## Supervisor experimental
 
 Se `GET /v1/whoami` indicar o papel `supervisor`, consulte apenas
-`GET /v1/operations/summary` ou a ferramenta local `get_operational_summary`.
+`GET /v1/operations/summary` e `GET /v1/operations/applications/{sid}`.
+Por MCP, comece com `list_applications` ou `get_operational_summary`. Passe um source_id
+retornado a `get_application_health`, `get_queue_status`, `get_delivery_statistics` ou
+`compare_periods`. Compare taxas apenas quando comparable for verdadeiro.
 Use o escopo concedido sem enviar seletor. Verifique a idade e a suficiência da amostra.
 O supervisor não possui acesso geral às demais rotas deste guia.

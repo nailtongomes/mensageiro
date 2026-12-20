@@ -100,7 +100,7 @@ class Supervisors:
         allowed, retry = self.limit.allow(str(row.id))
         if not allowed:
             raise HTTPException(429, "Limite de supervisão", headers={"Retry-After": str(retry)})
-        if selected or endpoint not in {"whoami", "operations_summary"}:
+        if selected or endpoint not in {"whoami", "operations_summary", "operations_application"}:
             raise HTTPException(403, "Supervisor restrito às consultas operacionais autorizadas")
         with self.repo.db.write(bounded=True) as c:
             if not c.execute(
@@ -135,4 +135,25 @@ def safe_report(report: dict[str, Any], now: int) -> dict[str, Any]:
             }
             for f in report["findings"]
         ],
+    }
+
+
+def application_report(report: dict[str, Any], now: int) -> dict[str, Any]:
+    metrics = (
+        "attempts",
+        "delivered",
+        "failure_rate",
+        "attempt_p95_ms",
+        "attempts_per_delivery",
+        "throughput",
+    )
+    quality = report["data_quality"]
+    return {
+        **safe_report(report, now),
+        "window_minutes": report["window_minutes"],
+        "baseline_minutes": report["baseline_minutes"],
+        "sufficient_samples": quality["sufficient_samples"],
+        "comparable": quality["comparable"],
+        "current": {k: report["current"][k] for k in (*metrics, "due", "lag")},
+        "previous": {k: report["previous"][k] for k in metrics},
     }

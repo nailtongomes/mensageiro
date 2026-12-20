@@ -38,9 +38,23 @@ async def check(url: str, admin: str) -> None:
         )
         async with stdio_client(params) as streams, ClientSession(*streams) as session:
             await session.initialize()
-            assert [t.name for t in (await session.list_tools()).tools] == [
-                "get_operational_summary"
-            ]
+            fields = {
+                "get_application_health": "status",
+                "compare_periods": "previous",
+                "get_delivery_statistics": "current",
+                "get_queue_status": "lag_seconds",
+            }
+            assert {t.name for t in (await session.list_tools()).tools} == {
+                "get_operational_summary",
+                "list_applications",
+                *fields,
+            }
+            listing = await session.call_tool("list_applications", {})
+            assert listing.structuredContent["applications"][0]["source_id"] == 1
+            for name, field in fields.items():
+                result = await session.call_tool(name, {"source_id": 1})
+                assert not result.isError and field in result.structuredContent
+            assert (await session.call_tool("compare_periods", {"source_id": 2})).isError
             response = await session.call_tool("get_operational_summary", {})
             assert (
                 not response.isError
