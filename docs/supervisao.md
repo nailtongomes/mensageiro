@@ -10,12 +10,11 @@ As versões abaixo são metas. A primeira etapa está em desenvolvimento e ainda
   escopo obrigatório por aplicação ou global, último acesso e rotação por sobreposição.
 - [x] Identificação em whoami, controle de acesso no servidor, limite por credencial e auditoria.
 - [x] Resumo das entregas por aplicação, idade dos dados e sinais de degradação.
-- [x] Processo MCP local experimental com seis ferramentas de leitura e teste de ponta a ponta.
+- [x] Processo MCP local experimental com dez ferramentas de leitura e teste de ponta a ponta.
 - [ ] Visão humana do supervisor. Hoje o painel administrativo só gerencia as credenciais.
-- [ ] Acrescentar ao resumo saúde de workers, banco, spool, disco, WAL e último backup
-  disponível. Reservar a infraestrutura compartilhada ao escopo global.
-- [ ] Mostrar alertas ativos e resolvidos e linha do tempo de incidentes com retenção limitada.
-  Incluir saúde das credenciais sem revelar valores, nomes ou IPs.
+- [x] Consultas globais de workers, banco, spool, disco, WAL e backup automático.
+- [x] Alertas ativos agrupados e validade das credenciais sem valores, nomes ou IPs.
+- [ ] Alertas resolvidos e linha do tempo de incidentes com retenção limitada.
 - [x] Diagnóstico por aplicação, fila e comparação entre períodos.
 - [ ] Incluir sucesso na primeira tentativa, estimativa de drenagem com demanda e vazão
   observadas, classificação de falhas.
@@ -85,9 +84,26 @@ O diagnóstico global pode demorar até 30 segundos para incluir aplicações no
 Nesse intervalo o detalhe pode retornar 404. Fora do escopo, mesmo IDs inexistentes
 retornam 403. A comparação reutiliza o diagnóstico existente e preserva o resumo v1.
 
-Faltam `get_service_health`, `list_alerts`, `get_failure_report`, `get_storage_health`,
-`get_credential_health` e `get_operational_events`. Cada ferramenta requer uma projeção
-segura, testes de escopo e limites de custo antes de ser exposta.
+### Infraestrutura compartilhada
+
+Somente com `capabilities.operations_infrastructure` em whoami. As quatro ferramentas
+não recebem argumentos. Usam `GET /v1/operations/infrastructure/{section}` e exigem
+supervisão global. A separação mantém o custo e o contrato do resumo por aplicação.
+
+| Ferramenta | section | Como interpretar |
+|---|---|---|
+| `get_service_health` | service | Workers com heartbeat recente, total registrado, fila, backend e tamanho do banco. Confira generated_at |
+| `get_storage_health` | storage | Espaço do volume de dados, WAL local SQLite em bytes, spool e backup automático. null indica dado indisponível ou inaplicável |
+| `list_alerts` | alerts | Contagens ativas por código e gravidade, sem mensagens ou identificadores |
+| `get_credential_health` | credentials | Tokens de aplicações e supervisores sem revogação, incluindo vencidos, sem validade e a vencer em sete dias |
+
+`queried_at` é o instante da consulta em milissegundos Unix. Serviço e alertas usam o
+cache de estatísticas. Se o banco cair, a própria autenticação pode retornar 503.
+Backup externo fica fora da medição. Sem last_ok_at não há confirmação de cópia boa.
+Validade não garante acesso, pois a aplicação pode estar desativada. Credenciais
+legadas de configuração ficam fora das contagens.
+
+Faltam `get_failure_report` e `get_operational_events`, com testes de escopo e custo.
 
 ## Meta da 1.13
 

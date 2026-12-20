@@ -16,6 +16,10 @@ server = FastMCP("Mensageiro")
 
 async def _query(source_id: int | None = None) -> dict[str, Any]:
     path = "summary" if source_id is None else f"applications/{source_id}"
+    return await _fetch(path)
+
+
+async def _fetch(path: str) -> dict[str, Any]:
     base = os.environ.get("MENSAGEIRO_URL", "").rstrip("/")
     token = os.environ.get("MENSAGEIRO_SUPERVISOR_TOKEN", "")
     url = urlsplit(base)
@@ -105,6 +109,30 @@ async def compare_periods(source_id: int) -> dict[str, Any]:
     return await _application(
         source_id, "current", "previous", "baseline_minutes", "comparable", "trend"
     )
+
+
+@server.tool()
+async def get_credential_health() -> dict[str, Any]:
+    """Credenciais sem revogação e vencimentos nos próximos sete dias. Requer supervisão global."""
+    return await _fetch("infrastructure/credentials")
+
+
+@server.tool()
+async def list_alerts() -> dict[str, Any]:
+    """Alertas ativos agrupados por código e gravidade. Requer supervisão global."""
+    return await _fetch("infrastructure/alerts")
+
+
+@server.tool()
+async def get_storage_health() -> dict[str, Any]:
+    """Disco, WAL SQLite, spool e backup automático. Requer supervisão global."""
+    return await _fetch("infrastructure/storage")
+
+
+@server.tool()
+async def get_service_health() -> dict[str, Any]:
+    """Workers ativos, banco e fila. Requer supervisão global."""
+    return await _fetch("infrastructure/service")
 
 
 if __name__ == "__main__":

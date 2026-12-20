@@ -100,7 +100,10 @@ class Supervisors:
         allowed, retry = self.limit.allow(str(row.id))
         if not allowed:
             raise HTTPException(429, "Limite de supervisão", headers={"Retry-After": str(retry)})
-        if selected or endpoint not in {"whoami", "operations_summary", "operations_application"}:
+        allowed_routes = {"whoami", "operations_summary", "operations_application"}
+        if row.source_id is None:
+            allowed_routes.add("operations_infrastructure")
+        if selected or endpoint not in allowed_routes:
             raise HTTPException(403, "Supervisor restrito às consultas operacionais autorizadas")
         with self.repo.db.write(bounded=True) as c:
             if not c.execute(
