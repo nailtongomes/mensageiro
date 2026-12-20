@@ -11,6 +11,27 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.12.0] - 2026-12-20
+
+### Adicionado
+
+- Perfil de supervisão de leitura, por aplicação ou global. O administrador emite e revoga
+  credenciais com validade limitada. O servidor registra o uso e limita as consultas.
+- Painel de supervisão em `/dashboard` com saúde, fila, sucesso inicial, vazão e estimativa de
+  drenagem. O escopo global inclui alertas ativos e incidentes encerrados nos últimos 30 dias.
+- API operacional e integração MCP local opcional via STDIO, com 12 ferramentas de leitura
+  para diagnóstico. Veja [configuração e limites](docs/supervisao.md).
+- Cenário opcional de benchmark de ingestão com supervisão simultânea.
+
+### Atualização
+
+- As migrações aditivas 0009 e 0010 criam tabelas de supervisores e incidentes encerrados.
+  Nenhuma credencial é criada automaticamente. O histórico começa após a atualização.
+- Preserve o banco e as chaves de criptografia antes de atualizar. Para voltar à versão
+  anterior, restaure o backup correspondente. Atualize API e workers juntos.
+- Os contratos de publicação e entrega e os tokens atuais permanecem válidos.
+  O MCP é executado separadamente e não abre portas no serviço.
+
 ## [1.11.0] - 2026-12-13
 
 ### Adicionado

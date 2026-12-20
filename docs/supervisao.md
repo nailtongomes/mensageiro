@@ -1,9 +1,9 @@
 # Supervisão operacional e MCP
 
 Plano aprovado para adoção gradual, com base na 1.11.0. Atualizar este registro em cada PR.
-As versões abaixo são metas. A primeira etapa está em desenvolvimento e ainda não foi publicada.
+A versão 1.12.0 inclui o painel e a API de supervisão. O adaptador MCP local continua experimental.
 
-## Progresso da 1.12
+## Escopo da 1.12.0
 
 - [x] Migração aditiva 0009. Tabela própria de supervisores, inicialmente vazia.
 - [x] Emissão, listagem e revogação pelo administrador no painel e na API. Validade limitada,
@@ -18,12 +18,41 @@ As versões abaixo são metas. A primeira etapa está em desenvolvimento e ainda
 - [x] Classificação de falhas por aplicação.
 - [x] Diagnóstico por aplicação, fila e comparação entre períodos.
 - [x] Sucesso na primeira tentativa e estimativa de drenagem com demanda e vazão observadas.
-- [ ] Entregas individuais e auditoria com pseudônimos por aplicação, paginação e limites.
-  Omitir texto fornecido por clientes e receptores, mesmo em mensagens de erro.
-- [ ] Benchmark com supervisão simultânea e sem supervisão. Comparar p95, p99, CPU,
-  memória e contenção de escrita da auditoria antes de habilitar consultas contínuas.
 
-## Como testar a primeira etapa
+## Medição local na 1.12.0
+
+Reproduza em ambiente isolado com SQLite e o receptor local.
+
+```sh
+uv run python -m bench.run --backend sqlite --profile full --only ingest_new_keys supervision --out comparacao.json
+```
+
+Uma rodada por cenário com 64 clientes, 20.000 PUTs e banco novo a cada execução.
+O segundo cenário consulta o detalhe da aplicação enquanto publica, com dois segundos
+de pausa após cada consulta. Cada acesso inclui autenticação e escrita de auditoria.
+
+| Medida | Sem supervisão | Com supervisão |
+|---|---:|---:|
+| PUTs por segundo | 409,8 | 398,1 |
+| p95 de ingestão em ms | 195,45 | 211,84 |
+| p99 de ingestão em ms | 217,53 | 249,28 |
+| CPU média do serviço | 98,2% | 99,8% |
+| Pico de RSS em MiB | 112,3 | 116,1 |
+
+Ambos entregaram 20.000 pedidos sem duplicatas, erros de ingestão ou uso do spool.
+As 20 consultas retornaram HTTP 200, com p95 de 1,07 s. A medição inclui a escrita
+de auditoria, mas não isola o tempo de espera pelo banco. Uma rodada local não
+estabelece capacidade de produção. A atualização do painel permanece manual.
+
+## Próximas etapas
+
+- [ ] Entregas individuais e auditoria com pseudônimos por aplicação, paginação e limites.
+  A auditoria atual não registra a aplicação em cada linha. Definir uma origem inequívoca
+  antes de expor eventos por aplicação. Omitir texto de clientes e receptores.
+- [ ] Medir contenção de escrita da auditoria separadamente e repetir com PostgreSQL
+  antes de habilitar consultas contínuas.
+
+## Como testar a 1.12.0
 
 1. Em ambiente de homologação atualizado, abra **Supervisores** como administrador.
    Escolha uma aplicação e uma validade. O escopo global inclui também aplicações futuras.

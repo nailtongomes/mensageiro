@@ -575,21 +575,52 @@ class Bench:
         )
         return result
 
-    async def s_ingest(self) -> dict[str, Any]:
+    async def s_supervision(self) -> dict[str, Any]:
+        return await self.s_ingest(supervise=True)
+
+    async def s_ingest(self, supervise: bool = False) -> dict[str, Any]:
         self.fresh()
         size_before = self.db_size()
-        ing = await self.load(
-            self.profile.ingest,
-            lambda i: (
-                f"ing:{i}",
-                {
-                    "url": FAST,
-                    "payload": {"order_id": i, "task_status": "pendente"},
-                    "source_version": 1,
-                    "labels": {"user_id": str(i % 100)},
-                },
-            ),
+        statuses: dict[str, int] = {}
+        durations: list[float] = []
+        if supervise:
+            key = self.api("POST", "/v1/supervisors", json={"name": "bench", "source_id": 1})[
+                "token"
+            ]
+        load = asyncio.create_task(
+            self.load(
+                self.profile.ingest,
+                lambda i: (
+                    f"ing:{i}",
+                    {
+                        "url": FAST,
+                        "payload": {"order_id": i, "task_status": "pendente"},
+                        "source_version": 1,
+                        "labels": {"user_id": str(i % 100)},
+                    },
+                ),
+            )
         )
+        if supervise:
+            async with httpx.AsyncClient(
+                base_url=f"http://127.0.0.1:{API_PORT}",
+                headers={"authorization": f"Bearer {key}"},
+                timeout=15,
+                trust_env=False,
+            ) as client:
+                while not load.done():
+                    start = time.perf_counter()
+                    try:
+                        response = await client.get("/v1/operations/applications/1")
+                        status = str(response.status_code)
+                    except httpx.HTTPError:
+                        status = "network_error"
+                    durations.append(time.perf_counter() - start)
+                    statuses[status] = statuses.get(status, 0) + 1
+                    await asyncio.wait({load}, timeout=2)
+        ing = await load
+        if supervise:
+            ing["supervision"] = {"statuses": statuses, "latency_ms": summary(durations, 1000)}
         drain = self.wait_drained(300)
         out = {
             "ingest": ing,
@@ -1115,6 +1146,8 @@ class Bench:
             "database_locked_during_ingest": self.s_db_locked,
             "burst_flaskhub": self.s_burst,
         }
+        if only and "supervision" in only:
+            scenarios["supervision"] = self.s_supervision
         if self.soak_minutes is not None:  # perfil soak: só a medida de memória
             scenarios = {"soak_memory": self.s_soak}
         results = {}
