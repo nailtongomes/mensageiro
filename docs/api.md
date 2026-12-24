@@ -278,6 +278,8 @@ envio), `retrying` (pendente com falha), `delivered`, `expired:ttl`, `expired:ma
 | `label` (repetível, `nome:valor`) | `label=user_id:42` |
 | `event`, `host`, `key_prefix` | `host=api.cliente.com`, `key_prefix=order:` |
 | `min_attempts` | `min_attempts=3` |
+| `status_code` (último código HTTP; repetível ou por vírgula) | `status_code=401,403` |
+| `paused` | `paused=true`: pendentes de [destino pausado](#destinos-cabeçalhos-adicionais-e-pausa) |
 | `in_flight`, `has_error` | `has_error=true` |
 | `overdue_seconds` | pendentes cuja revisão é mais velha que N segundos |
 | `created_after/before`, `updated_after/before` | em milissegundos |
@@ -293,11 +295,50 @@ GET /v1/webhooks?user_id=42&status=pending&include_total=true&limit=1
 | Rota | Efeito |
 |---|---|
 | `POST /v1/webhooks/{key}/retry` | `pending`: tenta agora (sem nova revisão). `expired` ou `cancelled` (inclusive abortado e exportado): **reativa** a mesma revisão com o mesmo `message_id` e prazo novo, enquanto o payload existir. `delivered`: `409` (use `/replay`). |
-| `POST /v1/bulk/retry?<filtros>&limit=10000` | Antecipa para agora todas as pendentes filtradas (ex.: `host=...` depois que um destino voltou). Devolve `{"updated": n}`. No `serve`, este e o `/retry` de uma chave também tiram o destino do recuo ([D-72](decisoes.md)): ele é testado de novo na hora. |
+| `POST /v1/bulk/retry?<filtros>&limit=10000` | Antecipa para agora todas as pendentes filtradas (ex.: `host=...` depois que um destino voltou). Devolve `{"updated": n}`. No `serve`, este e o `/retry` de uma chave também tiram o destino do recuo ([D-72](decisoes.md)): ele é testado de novo na hora. Com `status=expired` (e outro filtro), **reabre** as expiradas que ainda têm payload, com prazo novo. `dry_run=true` só conta (`{"dry_run": true, "matched": n}`). |
 | `POST /v1/webhooks/{key}/replay` | Só para `delivered`. Reenvia a revisão entregue com **novo** `message_id` e `x-mensageiro-replay-of-revision`, para o receptor não descartar como duplicata. Uma nova revisão que chegue antes descarta o replay. |
 | `DELETE /v1/webhooks/{key}` | `pending` vira `cancelled`. Um envio já em trânsito não é desfeito, mas seu resultado é ignorado. |
 
 Todas as ações desta seção e das seguintes são registradas na [auditoria](#auditoria).
+
+## Destinos: cabeçalhos adicionais e pausa
+
+Para o cliente que exige uma chave no cabeçalho, ou para parar os envios a um destino
+([D-82](decisoes.md)). Sem cadastro, nada muda. Só token completo, inclusive para consultar: a
+resposta traz os valores.
+
+```http
+POST /v1/destinations
+{"pattern": "sistema.cliente.com.br",
+ "headers": [{"name": "X-Api-Key", "value": "chave-combinada"}]}
+```
+
+A resposta (`201`) traz `advanced`: quantas pendentes foram antecipadas e já saem com os
+cabeçalhos. São até 3 por destino, sem nome repetido.
+
+| Padrão | Alcança |
+|---|---|
+| `sistema.cliente.com.br` | Tudo nesse host, em `http` e `https` |
+| `*.cliente.com.br` | Qualquer subdomínio (não o próprio `cliente.com.br`) |
+| `sistema.cliente.com.br/cliente-a/*` | Só esse trecho do caminho |
+| `https://sistema.cliente.com.br/api/webhook` | Só essa URL, com qualquer query |
+
+Se dois padrões alcançam a mesma URL, valem os cabeçalhos do mais específico; os dois não se
+somam. Um nome igual ao de um cabeçalho do Mensageiro o substitui: não use os `webhook-*` se o
+cliente confere a assinatura.
+
+| Rota | Efeito |
+|---|---|
+| `GET /v1/destinations` | Lista, com `pending`, `paused_pending`, `refused_pending` (401 ou 403), `urls` e `users` |
+| `GET /v1/destinations/preview?pattern=...` | O que o padrão alcança, sem gravar |
+| `PUT /v1/destinations/{id}` | Troca o padrão e os cabeçalhos (o corpo inteiro) |
+| `DELETE /v1/destinations/{id}` | Remove; se estava pausado, as pendentes voltam para a fila |
+| `POST /v1/destinations/{id}/pause` | Pausa. Corpo opcional: `{"reason": "...", "until": 1798200000000}` (retoma sozinho, em até um ciclo de manutenção) |
+| `POST /v1/destinations/{id}/resume` | Retoma: as pendentes saem agora, com o prazo que restava |
+| `POST /v1/destinations/{id}/test` | Envia um POST real de teste (`{"teste": true, ...}`) e devolve código e resposta. Usa a URL do webhook mais recente, ou `{"url": "..."}`. Não entra na fila nem no histórico |
+
+Durante a pausa, o `PUT` continua respondendo `201`; a pendente aparece com `"paused": true` e
+sem `next_attempt_at` nem `expires_at`, e `/retry` nela responde `409`.
 
 ## Abortar em lote
 
@@ -501,7 +542,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.13.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.14.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -628,6 +669,7 @@ aparecem em listagens nem em logs. Sobrescrever o payload preserva o secret.
 | `x-mensageiro-attempt` | Número da tentativa desta revisão |
 | `x-mensageiro-event` | `event`, se houver |
 | `x-mensageiro-replay-of-revision` | Presente em replays |
+| até 3 à sua escolha | Os cadastrados para o [destino](#destinos-cabeçalhos-adicionais-e-pausa) |
 
 ### O que o receptor deve fazer
 

@@ -188,6 +188,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `ANALYSIS_CACHE_SECONDS` | `600` | Cache do resumo do link de análise |
 | `VERSION_TIE` | `reject` | Mesma `source_version` com conteúdo diferente: `reject` (`409`) ou `replace` (vence o último, [D-46](decisoes.md)) |
 | `ALERT_CLIENT_FAILING_MIN` / `_SECONDS` | `5` / `1800` | Alerta por cliente: N entregas falhando há mais de X segundos |
+| `ALERT_DESTINATION_PAUSED_SECONDS` | `86400` | Alerta `destination_paused`: destino pausado há mais que isso ([D-82](decisoes.md)) |
 | `USER_AGENT` | `mensageiro` | Sem `/`, recebe `/<versão>`; com `/`, vai exato (ex.: `Worker-Pet-N3/v1.0`) |
 | `INGEST_TOKENS` | vazio | Tokens só de ingestão para `POST /v1/ingest/{token}` (filas legadas, [D-49](decisoes.md)) |
 | `AUTH_BAN_MAX_FAILURES` | `50` | Tentativas com token errado que banem o IP; antes disso o IP fica em observação (`0` desliga só o automático; o manual vale, [D-68](decisoes.md)) |
@@ -383,7 +384,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.13.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.14.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -551,6 +552,8 @@ Rodar antes e depois de um deploy dá uma linha de base para pegar regressão: c
 | Selo "crítico" com `worker_down` | Card Workers; `docker compose logs mensageiro` | Reinicie o serviço. Se o heartbeat parar de novo, procure `MemoryError`, disco cheio ou banco travado no log |
 | `delivery_lag` ou vencidos aguardando crescendo | Indicadores; card Workers (em trânsito) | Destino lento ocupa vagas: veja **Destinos degradados** e o grupo `por destino`. Sem destino culpado, CPU ou disco do servidor |
 | `destination_failing:<host>` | Grupo `por classe do último erro` com filtro do host | `http_5xx`/`timeout`: o destino está fora, espere ou fale com o cliente. `dns`/`tls`: domínio ou certificado do cliente. `http_4xx`: URL ou payload; avise o cliente pelo relatório de falhas |
+| Entregas com `401` ou `403` | Filtro por código HTTP; resposta do destino no detalhe | Confirme com o cliente o nome e o valor do cabeçalho e cadastre na aba **Destinos**: as pendentes saem na hora. As que expiraram voltam com **Reenviar expirados**. Se a resposta é de um firewall, o cliente precisa liberar o IP do servidor |
+| Cliente em manutenção | Aba **Destinos** | **Pausar**: os pedidos esperam sem gastar prazo. Marque a data de retorno para não esquecer |
 | `expired_recently` | Relatório de falhas (CSV, coluna `error_class`) | Avalie e use **Tentar agora** ou `/retry` se ainda fizer sentido |
 | `disk_low` | `GET /v1/stats/summary` (`db_size_bytes`), `/data/backup` | Confira a retenção e as cópias antigas; o checkpoint do WAL roda na manutenção |
 | `ip_banned` ou `auth_failures` | Aba **Bloqueios** | Token velho em alguma integração ou varredura. Remova o banimento só se for seu |
