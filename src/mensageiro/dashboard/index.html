@@ -32,6 +32,12 @@
            backdrop-filter: blur(8px); position: sticky; top: 0; z-index: 3; flex-wrap: wrap; }
   header h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: -.01em; }
   header .grow, .filters .grow { flex: 1; }
+  /* Celular: só o essencial fica fixo; o resto rola numa linha dentro do cabeçalho. */
+  @media (max-width: 700px) {
+    header { flex-wrap: nowrap; overflow-x: auto; padding: 6px 12px; scrollbar-width: none; }
+    header > * { flex: none; }
+    header #version, header #meta, header .grow, header #theme-label { display: none; }
+  }
   main { padding: 16px 20px 48px; max-width: 1440px; margin: 0 auto; display: grid; gap: 16px; }
   section.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; box-shadow: var(--shadow); min-width: 0; }
   .card > h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted);
@@ -270,6 +276,7 @@
           <option value="">todas as situações</option>
           <option value="pending">aguardando 1º envio</option>
           <option value="retrying">em retentativa</option>
+          <option value="paused">pausado (destino pausado)</option>
           <option value="delivered">entregue</option>
           <option value="expired">expirado (prazo ou tentativas)</option>
           <option value="aborted">abortado</option>
@@ -429,9 +436,9 @@ const $ = (id) => document.getElementById(id);
 const store = window.localStorage;
 let token = store.getItem("mensageiro.token") || "";
 let timer = null;
-const SIT = { pending: "aguardando", retrying: "em retentativa", delivered: "entregue", "expired:ttl": "expirado (prazo)",
+const SIT = { pending: "aguardando", paused: "pausado", retrying: "em retentativa", delivered: "entregue", "expired:ttl": "expirado (prazo)",
   "expired:max_attempts": "expirado (tentativas)", "expired:gone": "expirado (410 do destino)", "expired:undecryptable": "expirado (secret não decifra)", cancelled: "cancelado", aborted: "abortado", exported: "exportado" };
-const SIT_CLASS = { pending: "pending", retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", "expired:gone": "critical", "expired:undecryptable": "critical" };
+const SIT_CLASS = { pending: "pending", paused: "warning", retrying: "warning", delivered: "ok", "expired:ttl": "critical", "expired:max_attempts": "critical", "expired:gone": "critical", "expired:undecryptable": "critical" };
 const SEV = { critical: "crítico", warning: "atenção", ok: "ok" };
 const OUTCOME = { delivered: "entregue", failed: "falhou", superseded: "substituída", expired: "expirou", cancelled: "cancelada" };
 const KIND = { revision: "revisão", replay: "reenvio" };
@@ -800,7 +807,7 @@ async function loadSummary() {
     k("Em retentativa", p.retrying, p.retrying ? "warn" : "", () => setList({ situation: "retrying" })),
     k("Vencidos aguardando", p.due, p.due > 0 && (p.oldest_due_lag_seconds || 0) > 60 ? "warn" : ""),
     k("Em trânsito", p.in_flight),
-    p.paused ? k("Em destino pausado", p.paused, "warn") : null,
+    p.paused ? k("Em destino pausado", p.paused, "warn", () => setList({ situation: "paused" })) : null,
     k("Expiram em breve", p.expiring_soon, p.expiring_soon ? "crit" : ""),
     k("Pendente mais antigo", age(p.oldest_age_seconds)),
     k("Entregues", w.delivered, "", () => setList({ situation: "delivered", period: "86400" })),
@@ -948,8 +955,7 @@ async function loadList(reset) {
   fill($("list"), r.items, (x) => h("tr", { class: "click", onclick: () => openDetail(x.key) },
     h("td", { class: "mono" }, x.key, x.terminal ? h("span", { class: "chip", title: "estado terminal: novos PUTs diferentes são ignorados" }, "terminal") : null),
     h("td", {}, x.user_id || "—"),
-    h("td", {}, sit(x.situation), x.in_flight ? h("span", { class: "muted", title: "em trânsito agora" }, " ↗") : null,
-      x.paused ? h("span", { class: "chip", title: "destino pausado: espera a retomada, sem contar prazo" }, "pausado") : null),
+    h("td", {}, sit(x.situation), x.in_flight ? h("span", { class: "muted", title: "em trânsito agora" }, " ↗") : null),
     h("td", { class: "num" }, x.revision), h("td", { class: "num" }, x.attempts),
     h("td", {}, x.host), h("td", { class: "err", title: x.last_error || "" }, x.last_error || ""),
     h("td", {}, x.paused ? "—" : x.status === "pending" ? when(x.next_attempt_at) : when(x.finished_at)), h("td", {}, when(x.updated_at))),
@@ -962,8 +968,14 @@ function describeFilter() {
   return q.toString().replaceAll("&", ", ").replaceAll("=", ": ") || "(sem filtro)";
 }
 function afterChange() { refresh(); loadList(true).catch(showError); }
+// Ações sobre pendentes: a situação filtrada continua valendo quando é de pendente.
+function pendingQuery() {
+  const q = filterQuery(); q.delete("status");
+  if (!["pending", "retrying", "paused"].includes(q.get("situation"))) q.delete("situation");
+  return q;
+}
 on("a-retry", async () => {
-  const q = filterQuery(); q.delete("status"); q.delete("situation"); q.set("status", "pending");
+  const q = pendingQuery(); q.set("status", "pending");
   const r = await post("/v1/bulk/retry?" + q);
   toast(r.updated + " pendente(s) antecipada(s)."); afterChange();
 });
@@ -976,7 +988,7 @@ on("a-reopen", async () => {
   toast(r.updated + " de volta à fila."); afterChange();
 });
 on("a-abort", async () => {
-  const q = filterQuery(); q.delete("status"); q.delete("situation");
+  const q = pendingQuery();
   const dry = await post("/v1/bulk/abort?" + q + "&dry_run=true");
   if (!dry.matched) { toast("Nenhuma pendente com esse filtro."); return; }
   const ok = await ask({ title: `Abortar ${dry.matched} pendente(s)?`, text: `Filtro: ${describeFilter()}\nDá para reativar uma delas pelo detalhe, se preciso.`,
@@ -1344,7 +1356,9 @@ let lastOk = 0, nextAt = 0, refreshing = false, failed = "";
 async function refresh() {
   if (refreshing) return;
   refreshing = true; nextAt = Date.now() + 10000;
-  try { await Promise.all([loadSummary(), loadGroups()]); lastOk = Date.now(); failed = ""; }
+  const jobs = [loadSummary(), loadGroups()];
+  if (manageSources && !$("tab-destinations").hidden) jobs.push(loadDestinations());
+  try { await Promise.all(jobs); lastOk = Date.now(); failed = ""; }
   catch (e) { if (e.name !== "AbortError" && e.message !== "401") failed = "falha ao atualizar: " + e.message; }
   finally { refreshing = false; tick(); }
 }

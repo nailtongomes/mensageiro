@@ -40,7 +40,7 @@ from .clock import Clock
 from .config import Settings
 from .crypto import SecretBox, generate_secret, new_message_id, new_token
 from .db import Database
-from .destination_rules import load_rules
+from .destination_rules import NO_RULES, Rules, load_rules
 from .errorclass import error_class
 from .hashing import content_hash, encode_payload, normalize_url, url_host
 from .headers import delivery_headers
@@ -61,6 +61,7 @@ STATUSES = (PENDING, DELIVERED, EXPIRED, CANCELLED)
 SITUATIONS = (
     "pending",
     "retrying",
+    "paused",
     "delivered",
     "expired",
     "expired:ttl",
@@ -240,8 +241,12 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def situation_of(status: str, attempts_: int, finish_reason: str | None) -> str:
+def situation_of(
+    status: str, attempts_: int, finish_reason: str | None, paused: bool = False
+) -> str:
     if status == PENDING:
+        if paused:
+            return "paused"
         return "retrying" if attempts_ else "pending"
     if status == EXPIRED:
         return f"expired:{finish_reason or 'ttl'}"
@@ -254,6 +259,10 @@ def situation_expr() -> Any:
     """Mesma regra de ``situation_of`` em SQL (para agrupar). Literais inline: o PostgreSQL
     exige que a expressão do GROUP BY seja textualmente igual à do SELECT."""
     return case(
+        (
+            and_(webhooks.c.status == PENDING, webhooks.c.paused_left_ms.is_not(None)),
+            literal_column("'paused'"),
+        ),
         (and_(webhooks.c.status == PENDING, webhooks.c.attempts > 0), literal_column("'retrying'")),
         (webhooks.c.status == PENDING, literal_column("'pending'")),
         (
@@ -273,7 +282,9 @@ def situation_expr() -> Any:
 
 
 def _situation_condition(name: str) -> Any:
-    pending = webhooks.c.status == PENDING
+    pending = and_(webhooks.c.status == PENDING, webhooks.c.paused_left_ms.is_(None))
+    if name == "paused":
+        return and_(webhooks.c.status == PENDING, webhooks.c.paused_left_ms.is_not(None))
     if name == "pending":
         return and_(pending, webhooks.c.attempts == 0)
     if name == "retrying":
@@ -436,7 +447,7 @@ class Repository:
         for _ in range(3):
             try:
                 with self.db.write(bounded=True) as conn:
-                    result = self._put(conn, req)
+                    result = self._put(conn, req, self._rules(conn))
                     self._activity(conn, [req], [result])
                     return result
             except IntegrityError as exc:  # corrida de inserção da mesma chave nova
@@ -470,9 +481,10 @@ class Repository:
         try:
             with self.db.write(bounded=True) as conn:
                 out: list[PutResult | ServiceError] = []
+                rules = self._rules(conn)
                 for req in reqs:
                     try:
-                        out.append(self._put(conn, req))
+                        out.append(self._put(conn, req, rules))
                     except ServiceError as exc:
                         out.append(exc)
                 self._activity(conn, reqs, out)
@@ -486,7 +498,19 @@ class Repository:
                     results.append(exc)
             return results
 
-    def _put(self, conn: Connection, req: PutRequest) -> PutResult:
+    def _rules(self, conn: Connection) -> Rules:
+        return load_rules(conn, self.clock.now_ms(), only_paused=True)
+
+    @staticmethod
+    def _queue(rules: Rules, source: int, url: str, ttl_seconds: int, now: int) -> dict[str, Any]:
+        """Colunas de uma pendente que entra na fila agora. Com o destino pausado (D-82), ela já
+        entra segurada: não conta como atrasada nem passa pela reserva."""
+        ttl = ttl_seconds * 1000
+        if rules.paused(source, url):
+            return {"next_attempt_at": None, "expires_at": None, "paused_left_ms": ttl}
+        return {"next_attempt_at": now, "expires_at": now + ttl, "paused_left_ms": None}
+
+    def _put(self, conn: Connection, req: PutRequest, rules: Rules) -> PutResult:
         now = self.clock.now_ms()
         url = normalize_url(req.url)
         digest = content_hash(url, req.payload)
@@ -524,8 +548,7 @@ class Repository:
                     "message_id": message_id,
                     "secret_enc": self.box.encrypt(secret),
                     "attempts": 0,
-                    "next_attempt_at": now,
-                    "expires_at": now + policy.ttl_seconds * 1000,
+                    **self._queue(rules, req.source_id, url, policy.ttl_seconds, now),
                     "revision_created_at": now,
                     "created_at": now,
                     "updated_at": now,
@@ -693,8 +716,10 @@ class Repository:
             "message_id": message_id,
             "replay_of_revision": None,
             "attempts": 0,
-            "next_attempt_at": now,
-            "expires_at": now + policy.ttl_seconds * 1000,
+            # Com um envio em voo, quem segura a revisão nova é a reserva, depois do resultado.
+            **self._queue(
+                NO_RULES if keep_lease else rules, req.source_id, url, policy.ttl_seconds, now
+            ),
             "lease_token": row["lease_token"] if keep_lease else None,
             "lease_expires_at": row["lease_expires_at"] if keep_lease else None,
             "last_attempt_at": None,
@@ -706,7 +731,6 @@ class Repository:
             "finish_reason": None,
             "compacted": 0,
             "terminal": terminal,
-            "paused_left_ms": None,  # destino pausado: a reserva segura a revisão nova de novo
         }
         values["event"] = req.event if req.event is not None else row["event"]
         values["user_id"] = req.user_id if req.user_id is not None else row["user_id"]
@@ -1303,7 +1327,9 @@ class Repository:
             now = self.clock.now_ms()
             row = self._load_for_update(conn, key)
             if row["status"] == PENDING:
-                if row["paused_left_ms"] is not None:
+                if row["paused_left_ms"] is not None or self._rules(conn).paused(
+                    row["source_id"], row["url"]
+                ):
                     raise Conflict("destino pausado; retome o destino para enviar", key=key)
                 conn.execute(
                     update(webhooks)
@@ -1314,15 +1340,16 @@ class Repository:
                 if row["payload"] is None:
                     raise Conflict("payload já removido pela retenção; envie um novo PUT")
                 policy = resolve(row["policy"], self.settings)
+                # Cancelada com um envio ainda em voo: a reserva segura depois do resultado.
+                flying = row["lease_token"] is not None and (row["lease_expires_at"] or 0) > now
+                rules = NO_RULES if flying else self._rules(conn)
                 conn.execute(
                     update(webhooks)
                     .where(webhooks.c.id == row["id"])
                     .values(
                         status=PENDING,
                         attempts=0,
-                        next_attempt_at=now,
-                        expires_at=now + policy.ttl_seconds * 1000,
-                        paused_left_ms=None,
+                        **self._queue(rules, row["source_id"], row["url"], policy.ttl_seconds, now),
                         finished_at=None,
                         finish_reason=None,
                         updated_at=now,
@@ -1360,8 +1387,9 @@ class Repository:
                     message_id=message_id,
                     replay_of_revision=row["revision"],
                     attempts=0,
-                    next_attempt_at=now,
-                    expires_at=now + policy.ttl_seconds * 1000,
+                    **self._queue(
+                        self._rules(conn), row["source_id"], row["url"], policy.ttl_seconds, now
+                    ),
                     lease_token=None,
                     lease_expires_at=None,
                     finished_at=None,
@@ -1438,7 +1466,13 @@ class Repository:
             with self.db.write() as conn:
                 now = self.clock.now_ms()
                 rows = conn.execute(
-                    select(webhooks.c.id, webhooks.c.message_id, webhooks.c.policy)
+                    select(
+                        webhooks.c.id,
+                        webhooks.c.message_id,
+                        webhooks.c.policy,
+                        webhooks.c.source_id,
+                        webhooks.c.url,
+                    )
                     .where(*conds)
                     .limit(min(batch, limit - total))
                     .with_for_update(skip_locked=True)
@@ -1463,6 +1497,10 @@ class Repository:
                             updated_at=now,
                         )
                     )
+                rules = self._rules(conn)
+                held = [r.id for r in rows if rules.paused(r.source_id, r.url)]
+                if held:
+                    hold(conn, held, now)
                 if rows:
                     conn.execute(
                         update(revisions)
@@ -1616,11 +1654,13 @@ class Repository:
 
     def _public(self, row: Any, label_map: dict[str, str], now: int) -> dict[str, Any]:
         in_flight = bool(row["lease_token"]) and (row["lease_expires_at"] or 0) > now
+        # Destino pausado (D-82): sem próxima tentativa nem prazo até retomar.
+        paused = row["status"] == PENDING and row["paused_left_ms"] is not None
         return {
             "key": row["key"],
             "user_id": row["user_id"],
             "status": row["status"],
-            "situation": situation_of(row["status"], row["attempts"], row["finish_reason"]),
+            "situation": situation_of(row["status"], row["attempts"], row["finish_reason"], paused),
             "terminal": bool(row["terminal"]),
             "revision": row["revision"],
             "source_version": row["source_version"],
@@ -1632,8 +1672,7 @@ class Repository:
             "replay_of_revision": row["replay_of_revision"],
             "attempts": row["attempts"],
             "in_flight": in_flight,
-            # Destino pausado (D-82): sem próxima tentativa nem prazo até retomar.
-            "paused": row["status"] == PENDING and row["paused_left_ms"] is not None,
+            "paused": paused,
             "next_attempt_at": row["next_attempt_at"],
             "expires_at": row["expires_at"],
             "last_attempt_at": row["last_attempt_at"],
@@ -1648,9 +1687,25 @@ class Repository:
             "sensitive_paths": json.loads(row["sensitive_paths"]) if row["sensitive_paths"] else [],
         }
 
-    def filter_conditions(self, f: Filters, *, scoped: bool = True) -> list[Any]:
+    def only_source(self, conn: Connection) -> bool:
+        """A aplicação da requisição é a única cadastrada? (consulta de uma linha)"""
+        return not conn.execute(
+            select(sources.c.id).where(sources.c.id != source_id.get()).limit(1)
+        ).first()
+
+    def filter_conditions(
+        self, f: Filters, *, scoped: bool = True, conn: Connection | None = None
+    ) -> list[Any]:
+        """Com ``conn``, no SQLite e com uma aplicação só, o filtro de aplicação fica fora do
+        índice (``+ 0``): ele casa com todas as linhas, e o planejador o escolhia no lugar da
+        ordem da lista, lendo e ordenando a tabela inteira. O resultado é o mesmo."""
         now = self.clock.now_ms()
-        conds: list[Any] = [webhooks.c.source_id == source_id.get()] if scoped else []
+        conds: list[Any] = []
+        if scoped:
+            column: Any = webhooks.c.source_id
+            if conn is not None and self.db.is_sqlite and self.only_source(conn):
+                column = column + 0
+            conds.append(column == source_id.get())
         if f.status:
             conds.append(webhooks.c.status.in_(f.status))
         if f.event is not None:
@@ -1719,11 +1774,11 @@ class Repository:
     def list(
         self, f: Filters, limit: int = 50, cursor: int | None = None, include_total: bool = False
     ) -> dict[str, Any]:
-        conds = self.filter_conditions(f)
-        page_conds = list(conds)
-        if cursor is not None:
-            page_conds.append(webhooks.c.id < cursor)
         with self.db.read() as conn:
+            conds = self.filter_conditions(f, conn=conn)
+            page_conds = list(conds)
+            if cursor is not None:
+                page_conds.append(webhooks.c.id < cursor)
             rows = (
                 conn.execute(
                     select(*PUBLIC_COLUMNS, webhooks.c.lease_token, webhooks.c.paused_left_ms)
@@ -2135,7 +2190,7 @@ class Repository:
             force=True,
             sensitive_paths=json.loads(row["sensitive_paths"]) if row["sensitive_paths"] else [],
         )
-        result = self._put(conn, req)
+        result = self._put(conn, req, self._rules(conn))
         conn.execute(
             update(ignored)
             .where(ignored.c.id == row["id"])

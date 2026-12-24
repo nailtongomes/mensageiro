@@ -206,6 +206,20 @@ await p.waitForSelector("#destinations td:has-text('pausado')");
 await p.waitForTimeout(400);
 await p.evaluate(() => { document.getElementById("toast").hidePopover(); document.querySelector(".tabs").scrollIntoView({ block: "start" }); });
 await p.screenshot({ path: `${out}/destinos.png` });
+// A aba se atualiza com o resto do painel, e as pausadas têm situação própria (D-83).
+await Promise.all([p.waitForResponse((r) => r.url().endsWith("/v1/destinations")), p.click("#refresh")]);
+await p.click('.tabs button[data-tab="webhooks"]');
+await p.click("#f-clear");
+await p.selectOption("#f-situation", "paused");
+await p.click("#f-apply");
+await p.waitForSelector("#list td:has-text('pausado')");
+if (await p.locator("#list td:has-text('aguardando')").count()) errors.push("pausada listada como aguardando");
+const [abort] = await Promise.all([p.waitForRequest((r) => r.url().includes("/v1/bulk/abort")), p.click("#a-abort")]);
+if (!abort.url().includes("situation=paused")) errors.push("abortar ignorou a situação filtrada: " + abort.url());
+await p.waitForSelector("#ask[open]");
+await p.keyboard.press("Escape");
+await p.click("#f-clear");
+await p.click('.tabs button[data-tab="destinations"]');
 await p.locator("#destinations button:has-text('Retomar')").click();
 await p.waitForSelector("#destinations td:has-text('ativo')");
 await p.locator("#destinations button:has-text('Remover')").click();
@@ -225,6 +239,8 @@ m.on("pageerror", (e) => errors.push(e.stack || String(e)));
 m.on("console", (msg) => { if (msg.type() === "error") errors.push(msg.text()); });
 await ready(m);
 const overflow = await m.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+const headerHeight = await m.evaluate(() => document.querySelector("header").offsetHeight);
+if (headerHeight > 60) errors.push(`cabeçalho do celular com ${headerHeight}px`);
 if (overflow > 0) errors.push(`página do celular estoura ${overflow}px na horizontal`);
 // Alerta com texto longo sem espaço (ex.: config_warning com nome de variável) quebra a linha.
 const alertOverflow = await m.evaluate(() => {

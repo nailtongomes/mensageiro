@@ -9,7 +9,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import case, func, or_, select, text, true
+from sqlalchemy import case, exists, func, or_, select, text, true
 
 from .errorclass import error_class, error_class_expr
 from .repository import (
@@ -108,6 +108,15 @@ def _percentile(sorted_values: list[float], p: float) -> float | None:
     return sorted_values[idx]
 
 
+def _attempt_of_source() -> Any:
+    """Tentativas da aplicação da requisição. EXISTS por tentativa: a janela (``started_at``)
+    decide o que ler. Com ``IN (todos os webhooks da aplicação)``, o SQLite percorria a tabela
+    de webhooks inteira para somar a última hora (D-83)."""
+    return exists().where(
+        webhooks.c.id == attempts.c.webhook_id, webhooks.c.source_id == source_id.get()
+    )
+
+
 class TtlCache:
     """Cache curto por chave (``STATS_CACHE_SECONDS``) para leituras caras repetidas.
 
@@ -173,13 +182,18 @@ class Stats:
     def summary(self, window_seconds: int = 3600, scoped: bool = False) -> dict[str, Any]:
         now = self.clock.now_ms()
         wh = webhooks.c.source_id == source_id.get() if scoped else true()
-        att = attempts.c.webhook_id.in_(select(webhooks.c.id).where(wh)) if scoped else true()
+        att = _attempt_of_source() if scoped else true()
         ig = ignored.c.source_id == source_id.get() if scoped else true()
         window_start = now - window_seconds * 1000
         with self.db.read() as conn:
             by_status = {s: 0 for s in (PENDING, DELIVERED, EXPIRED, CANCELLED)}
+            # Com uma aplicação só, o filtro não muda a conta e impede o uso só do índice. No
+            # SQLite as duas consultas leem o mesmo instantâneo do banco.
+            alone = scoped and self.db.is_sqlite and self.repo.only_source(conn)
             for status, count in conn.execute(
-                select(webhooks.c.status, func.count()).where(wh).group_by(webhooks.c.status)
+                select(webhooks.c.status, func.count())
+                .where(true() if alone else wh)
+                .group_by(webhooks.c.status)
             ):
                 by_status[status] = count
 
@@ -190,7 +204,15 @@ class Stats:
                     select(
                         func.sum(case((due, 1), else_=0)).label("due"),
                         func.sum(case((flying, 1), else_=0)).label("in_flight"),
-                        func.sum(case((webhooks.c.attempts > 0, 1), else_=0)).label("failing"),
+                        func.sum(
+                            case(
+                                (
+                                    (webhooks.c.attempts > 0) & webhooks.c.paused_left_ms.is_(None),
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ).label("failing"),
                         func.min(case((due, webhooks.c.next_attempt_at), else_=None)).label(
                             "oldest_due"
                         ),
@@ -266,8 +288,15 @@ class Stats:
                     .group_by(webhooks.c.status)
                 ).all()
             )
+            # ``+ 0`` no SQLite: a data decide o que ler, não o índice da aplicação (D-83).
+            created_by: Any = (
+                webhooks.c.source_id + 0 if self.db.is_sqlite else webhooks.c.source_id
+            )
             created_window = conn.execute(
-                select(func.count()).where(wh, webhooks.c.revision_created_at >= window_start)
+                select(func.count()).where(
+                    created_by == source_id.get() if scoped else true(),
+                    webhooks.c.revision_created_at >= window_start,
+                )
             ).scalar_one()
             day_ago = now - 86_400_000
             # O roteiro de adequação manda itens inválidos de propósito sob o user_id de teste.
@@ -479,7 +508,9 @@ class Stats:
             "delivered": func.sum(case((t.status == DELIVERED, 1), else_=0)),
             "expired": func.sum(case((t.status == EXPIRED, 1), else_=0)),
             "cancelled": func.sum(case((t.status == CANCELLED, 1), else_=0)),
-            "failing": func.sum(case((pending & (t.attempts > 0), 1), else_=0)),
+            "failing": func.sum(
+                case((pending & (t.attempts > 0) & t.paused_left_ms.is_(None), 1), else_=0)
+            ),
             "stuck": func.sum(
                 case(
                     (
@@ -526,11 +557,7 @@ class Stats:
                         ),
                     )
                     .where(
-                        attempts.c.webhook_id.in_(
-                            select(webhooks.c.id).where(webhooks.c.source_id == source_id.get())
-                        )
-                        if scoped
-                        else true(),
+                        _attempt_of_source() if scoped else true(),
                         attempts.c.url_host.in_(hosts),
                         attempts.c.started_at >= window_start,
                     )

@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from .crypto import generate_secret, new_message_id
 from .destination_rules import Matcher, Rules, load_rules, matcher, normalize_pattern
 from .hashing import encode_payload, normalize_url, url_host
+from .headers import FRAMING_HEADERS
 from .policy import resolve
 from .repository import PENDING, Claim, Conflict, NotFound, Repository, ServiceError, hold
 from .schema import destinations, webhooks
@@ -32,6 +33,7 @@ log = logging.getLogger(__name__)
 
 MAX_HEADERS = 3
 BATCH = 1_000
+FULL_SYNC_MS = 300_000  # a manutenção relê a fila inteira no máximo a cada 5 min (D-83)
 
 
 class ExtraHeader(BaseModel):
@@ -44,6 +46,8 @@ class ExtraHeader(BaseModel):
     def _name(cls, value: str) -> str:
         if not re.fullmatch(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+", value):
             raise ValueError("nome de cabeçalho inválido; use letras, números e hífen")
+        if value.lower() in FRAMING_HEADERS:
+            raise ValueError(f"{value} é calculado a cada envio; com valor fixo, todos falham")
         return value
 
     @field_validator("value")
@@ -92,6 +96,7 @@ class Destinations:
         self.repo = repo
         self.db = repo.db
         self.clock = repo.clock
+        self._synced: tuple[Any, int] | None = None  # cadastros e hora da última conferência
 
     # ------------------------------------------------------------ Consulta
     def _pending_groups(self, conn: Connection, source: int, conds: list[Any]) -> list[Any]:
@@ -317,18 +322,40 @@ class Destinations:
                 self._clear(conn, ident, now)
                 note = "data de retorno"
                 self.repo._audit(conn, "sistema", "destination_resume", pattern, 1, note, now)
-        return self.sync()
+        with self.db.read() as conn:
+            now = self.clock.now_ms()
+            state = [
+                tuple(r)
+                for r in conn.execute(
+                    select(destinations.c.id, destinations.c.updated_at)
+                    .where(destinations.c.paused_at.is_not(None))
+                    .order_by(destinations.c.id)
+                )
+            ]
+        last = self._synced
+        if state and last and last[0] == state and 0 <= now - last[1] < FULL_SYNC_MS:
+            # Nada mudou nos cadastros: só pode faltar segurar uma falha de envio que estava em
+            # voo na pausa. Reler as já seguradas a cada rodada custava uma varredura da fila.
+            return self.sync(only_new=True)
+        changed = self.sync()
+        self._synced = (state, now)
+        return changed
 
-    def sync(self, source: int | None = None) -> int:
+    def sync(self, source: int | None = None, only_new: bool = False) -> int:
         """Acerta as pendentes com as pausas atuais: segura as alcançadas e solta as demais, com
-        o prazo que restava. Pode repetir à vontade."""
+        o prazo que restava. Pode repetir à vontade. ``only_new``: só procura o que segurar."""
         changed = 0
         with self.db.read() as conn:
-            rules = load_rules(conn, self.clock.now_ms())
+            rules = load_rules(conn, self.clock.now_ms(), only_paused=True)
             conds: list[Any] = []
             if source is not None:
                 conds.append(webhooks.c.source_id == source)
-            if not rules.any_paused:
+            if only_new:
+                conds.append(webhooks.c.paused_left_ms.is_(None))
+                hosts = rules.paused_hosts()
+                if hosts is not None:
+                    conds.append(webhooks.c.url_host.in_(hosts))
+            elif not rules.any_paused:
                 conds.append(webhooks.c.paused_left_ms.is_not(None))
         for rows in self._pages(conds):
             to_hold, to_release = [], []

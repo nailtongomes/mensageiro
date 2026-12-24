@@ -8,6 +8,9 @@ from .crypto import signature_header
 
 _SAFE = "".join(chr(c) for c in range(0x21, 0x7F) if chr(c) != "%") + " "
 
+# Descrevem o corpo na conexão: um valor fixo faz todos os envios falharem (D-83).
+FRAMING_HEADERS = ("content-length", "transfer-encoding")
+
 
 def delivery_headers(
     *,
@@ -41,6 +44,8 @@ def delivery_headers(
         # Cabeçalho HTTP só leva ASCII. O PUT já recusa (D-60); pedidos antigos com acento saem
         # com o evento em percent-encoding em vez de falhar em todas as tentativas.
         headers["x-mensageiro-event"] = event if event.isascii() else quote(event, safe=_SAFE)
+    # Cadastro da 1.14.0 com um nome que o cadastro hoje recusa: não vai no envio.
+    extra = {k: v for k, v in (extra or {}).items() if k.lower() not in FRAMING_HEADERS}
     if extra:
         # Cadastrados para o destino (D-82). Nome repetido: vale o que o operador cadastrou, uma
         # vez só (nomes de cabeçalho não diferenciam maiúsculas).

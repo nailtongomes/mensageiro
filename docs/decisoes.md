@@ -1009,7 +1009,7 @@ O [plano de supervisão](supervisao.md) registra entregas, limites e próximas e
 
 ## Destinos: cabeçalhos adicionais e pausa (versão 1.14.0)
 
-**D-82. O operador cadastra o destino; sem cadastro, nada muda.** Alguns clientes exigem uma
+**D-82. O operador cadastra o destino; sem cadastro, nada muda.** *Ajustes na 1.14.1: D-83.* Alguns clientes exigem uma
 chave combinada num cabeçalho e respondem `403` sem ela. A origem não precisa saber disso: o
 cadastro fica no Mensageiro, por aplicação (D-79), na aba **Destinos** ou em `/v1/destinations`.
 
@@ -1038,3 +1038,24 @@ cadastro fica no Mensageiro, por aplicação (D-79), na aba **Destinos** ou em `
   `destination_failing` diz quando a recusa é `401` ou `403`, e aponta o cadastro.
 - **Lote de expiradas.** `POST /v1/bulk/retry` aceita `status=expired`, com outro filtro (D-16).
   Sem pedir, continua só com as pendentes.
+
+**D-83. A consulta lê só o que precisa, e a pausa vale desde a chegada (versão 1.14.1).**
+
+- **Janela primeiro.** O filtro por aplicação (D-79) casa com todas as linhas quando há uma
+  aplicação só, e o SQLite o escolhia como ponto de partida. As tentativas da janela são filtradas
+  por `EXISTS`, a partir da data. Onde o índice da aplicação atrapalha, o filtro vai como
+  `source_id + 0`, que o SQLite não usa como índice; o resultado é o mesmo. No PostgreSQL o plano
+  já era bom e nada muda.
+- **Com uma aplicação só**, a contagem por status do resumo dispensa o filtro (SQLite, na mesma
+  transação em que confere que não há outra). Com duas ou mais, o filtro volta sozinho.
+- **Pedido para destino pausado já entra segurado**, na transação do `PUT`, do lote, do `/retry` e
+  do `/replay`. A reserva continua segurando o que escapa: falha de um envio que estava em voo e
+  revisão nova que espera esse envio (D-47).
+- **Manutenção da pausa.** Enquanto os cadastros não mudam, cada rodada só procura o que falta
+  segurar. A fila inteira é relida quando um cadastro muda e, por garantia, a cada 5 minutos.
+- **Situação `paused`.** Pausada não é "aguardando" nem "em retentativa": não sai até a retomada.
+  O painel compartilhado com o cliente continua mostrando a situação anterior: a pausa é um
+  assunto do operador.
+- **`Content-Length` e `Transfer-Encoding` não podem ser cadastrados.** Ajusta a D-82, em que o
+  valor cadastrado sempre vale: esses dois descrevem o corpo de cada envio, e um valor fixo faz
+  todos falharem. Os outros nomes continuam livres.

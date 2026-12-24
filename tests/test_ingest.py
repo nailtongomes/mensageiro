@@ -51,10 +51,10 @@ def test_unexpected_error_in_one_item_does_not_fail_the_others(services, monkeyp
     ing = make(services)
     real = services.repo._put
 
-    def flaky(conn, r):  # type: ignore[no-untyped-def]
+    def flaky(conn, r, rules):  # type: ignore[no-untyped-def]
         if r.key == "k:bad":
             raise RuntimeError("bug")
-        return real(conn, r)
+        return real(conn, r, rules)
 
     monkeypatch.setattr(services.repo, "_put", flaky)
     out = ing.apply([(req("k:1", "a"), 0), (req("k:bad", "a"), 0), (req("k:2", "a"), 0)])
