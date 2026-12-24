@@ -729,11 +729,16 @@ class Alerts:
         """Por cliente: N ou mais entregas do mesmo ``user_id`` falhando há mais de X minutos."""
         s = self.settings
         limit = now - s.alert_client_failing_seconds * 1000
+        created: Any = webhooks.c.revision_created_at
+        if self.db.is_sqlite:
+            # Fora do índice de propósito: quase tudo no banco é mais antigo que o limite, e o
+            # SQLite lia a tabela inteira por ele em vez de só as pendentes (D-83).
+            created = created + 0
         conds = [
             webhooks.c.status == PENDING,
             webhooks.c.attempts > 0,
             webhooks.c.paused_left_ms.is_(None),  # D-82: pausa não é falha do cliente
-            webhooks.c.revision_created_at <= limit,
+            created <= limit,
             webhooks.c.user_id.is_not(None),
         ]
         if excluded:

@@ -11,6 +11,32 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.14.1] - 2026-12-24
+
+Otimizações e correções (D-83). Sem migração e sem opção nova.
+
+### Otimizado
+
+- **Resumo do painel no SQLite:** desde a 1.9.0, somar a última hora percorria todos os webhooks
+  do banco. Agora lê só a janela pedida. O mesmo vale para o agrupamento por destino.
+- Lista filtrada (código HTTP, label) e alerta `client_failing` no SQLite: não leem mais a tabela
+  por um índice que casa com todas as linhas.
+- Com um destino pausado, a manutenção não relê a fila inteira a cada rodada.
+
+### Corrigido
+
+- Cadastrar `Content-Length` ou `Transfer-Encoding` num destino fazia todos os envios dele
+  falharem. O cadastro recusa os dois nomes, e um cadastro antigo com eles os ignora no envio.
+- Com o destino pausado, `/retry` e `/replay` respondiam "sai agora". A resposta já vem com
+  `paused: true`.
+- Pedidos para um destino pausado já entram segurados: não contam mais como atrasados nem
+  passam pela fila do worker.
+- `situation` de uma pausada é `paused` (antes, `pending` ou `retrying`), na API, nos filtros, nos
+  grupos e no painel. `pending.retrying` do resumo não conta mais as pausadas.
+- Painel: a aba Destinos se atualiza com o resto, e o cabeçalho no celular ocupa uma linha.
+- Painel: **Abortar pendentes** e **Tentar pendentes agora** respeitam a situação filtrada. Antes,
+  com "em retentativa" no filtro, alcançavam todas as pendentes.
+
 ## [1.14.0] - 2026-12-24
 
 Cabeçalhos adicionais e pausa por destino (D-82). Sem cadastro, os envios não mudam.

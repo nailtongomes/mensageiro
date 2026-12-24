@@ -268,7 +268,7 @@ def test_pause_holds_everything_and_freezes_the_deadline(client, services, clock
     clock.advance(6 * DAY)  # resta 1 dia dos 7
     r = client.post(f"/v1/destinations/{ident}/pause", json={"reason": "manutenção do cliente"})
     assert r.json()["paused"] and r.json()["paused_pending"] == 1
-    # Pedido novo continua aceito e é segurado pela reserva.
+    # Pedido novo continua aceito e já entra segurado.
     assert client.put("/v1/webhooks/novo", json={"url": URL, "payload": {}}).status_code == 201
     assert [c.key for c in repo.claim(10)] == ["livre"]
     assert not repo.has_due()
@@ -302,7 +302,7 @@ def test_new_revision_and_in_flight_send_while_paused(client, services, clock):
     assert repo.claim(10) == [] and repo.get("voo")["paused"]
     # Revisão nova numa chave segurada: prazo inteiro de novo, e continua segurada.
     put(repo, "voo", url=URL, payload={"v": 2})
-    assert repo.get("voo")["paused"] is False
+    assert repo.get("voo")["paused"] is True
     assert repo.claim(10) == [] and repo.get("voo")["paused"]
     client.post(f"/v1/destinations/{ident}/resume")
     (claim,) = repo.claim(10)
@@ -353,9 +353,9 @@ def test_many_paused_rows_do_not_starve_the_queue(client, services):
     repo = services.repo
     ident = create(client, headers=[])["id"]
     services.maintenance.destinations.sync = lambda *a: 0  # a queda entre a pausa e o acerto
-    client.post(f"/v1/destinations/{ident}/pause")
     for i in range(30):
         put(repo, f"p{i}", url=URL)
+    client.post(f"/v1/destinations/{ident}/pause")
     put(repo, "livre", url="https://example.com/cb")
     assert [c.key for c in repo.claim(5)] == ["livre"]
 

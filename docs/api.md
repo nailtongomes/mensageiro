@@ -259,7 +259,7 @@ quando o destino respondeu `410`, [D-59](decisoes.md)) e
 envio em andamento.
 
 `situation` resume status e motivo para filtrar e agrupar: `pending` (aguardando o primeiro
-envio), `retrying` (pendente com falha), `delivered`, `expired:ttl`, `expired:max_attempts`,
+envio), `retrying` (pendente com falha), `paused` (pendente de destino pausado), `delivered`, `expired:ttl`, `expired:max_attempts`,
 `expired:gone`, `cancelled`, `aborted` e `exported`.
 
 ## Listar com filtros
@@ -314,7 +314,8 @@ POST /v1/destinations
 ```
 
 A resposta (`201`) traz `advanced`: quantas pendentes foram antecipadas e já saem com os
-cabeçalhos. São até 3 por destino, sem nome repetido.
+cabeçalhos. São até 3 por destino, sem nome repetido. `Content-Length` e `Transfer-Encoding` são
+recusados: são calculados a cada envio.
 
 | Padrão | Alcança |
 |---|---|
@@ -338,7 +339,8 @@ cliente confere a assinatura.
 | `POST /v1/destinations/{id}/test` | Envia um POST real de teste (`{"teste": true, ...}`) e devolve código e resposta. Usa a URL do webhook mais recente, ou `{"url": "..."}`. Não entra na fila nem no histórico |
 
 Durante a pausa, o `PUT` continua respondendo `201`; a pendente aparece com `"paused": true` e
-sem `next_attempt_at` nem `expires_at`, e `/retry` nela responde `409`.
+sem `next_attempt_at` nem `expires_at`, e `/retry` nela responde `409`. Reabrir uma expirada ou
+cancelada e reenviar uma entregue funcionam, mas elas também esperam a retomada.
 
 ## Abortar em lote
 
@@ -542,7 +544,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.14.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.14.1 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o

@@ -141,6 +141,12 @@ class Rules:
     def any_paused(self) -> bool:
         return bool(self._paused)
 
+    def paused_hosts(self) -> list[str] | None:
+        """Hosts alcançados pelas pausas, para filtrar pelo índice. ``None`` se algum padrão usa
+        ``*`` no host."""
+        hosts = {matcher(r.pattern).literal_host for r in self._paused}
+        return None if None in hosts else sorted(h for h in hosts if h)
+
     def header_rule(self, source: int, url: str) -> Rule | None:
         """O cadastro cujos cabeçalhos valem para a URL: só o mais específico."""
         for rule in self._with_headers:
@@ -157,10 +163,13 @@ class Rules:
         return any(r.source_id == source and matcher(r.pattern).matches(url) for r in self._paused)
 
 
-def load_rules(conn: Connection, now: int) -> Rules:
-    rows = conn.execute(
-        select(destinations).where(
-            or_(destinations.c.headers != "[]", destinations.c.paused_at.is_not(None))
-        )
-    )
+NO_RULES = Rules([], 0)
+_PAUSED = select(destinations).where(destinations.c.paused_at.is_not(None))
+_ACTIVE = select(destinations).where(
+    or_(destinations.c.headers != "[]", destinations.c.paused_at.is_not(None))
+)
+
+
+def load_rules(conn: Connection, now: int, only_paused: bool = False) -> Rules:
+    rows = conn.execute(_PAUSED if only_paused else _ACTIVE)
     return Rules([dict(r) for r in rows.mappings()], now)
