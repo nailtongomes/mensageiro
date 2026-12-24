@@ -33,6 +33,9 @@ TERMINAL = (DELIVERED, CANCELLED, EXPIRED)
 # assim com uma espera curta (WAL_TRUNCATE_BUSY_MS) em vez do busy_timeout de segundos.
 WAL_TRUNCATE_BYTES = 64 * 1024 * 1024
 WAL_TRUNCATE_BUSY_MS = 100
+# A limpeza procura só o que venceu desde a última rodada; a procura inteira, que relê os já
+# compactados, fica para o início do processo e uma vez por hora (D-84).
+FULL_PRUNE_MS = 3_600_000
 
 
 class Maintenance:
@@ -42,6 +45,8 @@ class Maintenance:
         self.settings = repo.settings
         self.clock = repo.clock
         self._last_sqlite_maintenance = 0
+        self._full_prune = 0
+        self._compacted_until: tuple[int, int] | None = None  # cortes da última rodada completa
         self.destinations = Destinations(repo)
         self.backup = AutoBackup(self.db.sqlite_path(), self.settings, self.clock)
 
@@ -216,20 +221,36 @@ class Maintenance:
         #    canceladas, abortadas e exportadas, outra (padrão 15 dias).
         delivered_cutoff = now - s.retention_delivered_seconds * 1000
         failed_cutoff = now - s.retention_failed_seconds * 1000
+        full = self._compacted_until is None or not 0 <= now - self._full_prune < FULL_PRUNE_MS
+        since = (0, 0) if full or self._compacted_until is None else self._compacted_until
         due_for_compaction = or_(
-            and_(webhooks.c.status == DELIVERED, webhooks.c.finished_at < delivered_cutoff),
+            and_(
+                webhooks.c.status == DELIVERED,
+                webhooks.c.finished_at >= since[0],
+                webhooks.c.finished_at < delivered_cutoff,
+            ),
             and_(
                 webhooks.c.status.in_((EXPIRED, CANCELLED)),
+                webhooks.c.finished_at >= since[1],
                 webhooks.c.finished_at < failed_cutoff,
             ),
         )
         for _ in range(self._max_batches()):
+            found = self._search(batch, due_for_compaction, webhooks.c.compacted == 0)
+            if not found:
+                self._compacted_until = (delivered_cutoff, failed_cutoff)
+                if full:
+                    self._full_prune = now
+                break
             with self.db.write() as conn:
                 ids = (
                     conn.execute(
                         select(webhooks.c.id)
-                        .where(due_for_compaction, webhooks.c.compacted == 0)
-                        .limit(batch)
+                        .where(
+                            webhooks.c.id.in_(found),
+                            due_for_compaction,
+                            webhooks.c.compacted == 0,
+                        )
                         .with_for_update(skip_locked=True)
                     )
                     .scalars()
@@ -245,8 +266,8 @@ class Maintenance:
                     conn.execute(delete(labels).where(labels.c.webhook_id.in_(ids)))
                     conn.execute(delete(revisions).where(revisions.c.webhook_id.in_(ids)))
             counts["compacted"] += len(ids)
-            if len(ids) < batch:
-                break
+            if not ids:
+                break  # outra instância está com elas
 
         # 3) Remove registros mínimos após a janela de deduplicação.
         cutoff = now - s.dedup_window_seconds * 1000
@@ -298,24 +319,33 @@ class Maintenance:
             ).rowcount
         return counts
 
+    def _search(self, batch: int, *conds: Any) -> list[int]:
+        """Procura o que apagar fora da transação de escrita: sem nada a fazer, a limpeza não
+        segura quem está gravando."""
+        with self.db.read() as conn:
+            return list(conn.execute(select(webhooks.c.id).where(*conds).limit(batch)).scalars())
+
     def _prune_test_user(self, cutoff: int) -> int:
         user_id = self.settings.test_user_id
         if not user_id:
             return 0
         total = 0
         batch = self.settings.prune_batch
+        conds = (
+            webhooks.c.source_id == 1,
+            webhooks.c.user_id == user_id,
+            webhooks.c.status.in_(TERMINAL),
+            # "+ 0": sem isto, o SQLite ia pelo índice de data e lia quase todas as finalizadas
+            # em vez das poucas do user_id de teste.
+            webhooks.c.finished_at + 0 < cutoff,
+        )
         for _ in range(self._max_batches()):
+            found = self._search(batch, *conds)
             with self.db.write() as conn:
                 ids = (
                     conn.execute(
                         select(webhooks.c.id)
-                        .where(
-                            webhooks.c.source_id == 1,
-                            webhooks.c.user_id == user_id,
-                            webhooks.c.status.in_(TERMINAL),
-                            webhooks.c.finished_at < cutoff,
-                        )
-                        .limit(batch)
+                        .where(webhooks.c.id.in_(found), *conds)
                         .with_for_update(skip_locked=True)
                     )
                     .scalars()

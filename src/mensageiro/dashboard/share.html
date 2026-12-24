@@ -149,7 +149,7 @@ function table(el, items, empty) {
 }
 function render(d) {
   const w = d.window, p = d.pending;
-  $("who").textContent = "cliente " + d.user_id;
+  $("who").textContent = d.destination ? "destino " + d.destination : "cliente " + d.user_id;
   const late = p.oldest_age_seconds !== null && p.oldest_age_seconds > 3600;
   const bad = w.expired > 0 || (w.failure_rate !== null && w.failure_rate > 0.5 && w.attempts >= 10);
   const overall = $("overall");

@@ -564,7 +564,7 @@ def test_new_revision_waits_for_the_send_in_flight(repo, how):
     if how == "cancel":
         repo.cancel("k:1")
     elif how == "abort":
-        assert repo.abort_bulk(Filters(key_prefix="k:"), 10) == 1
+        assert repo.abort_bulk(Filters(key_prefix="k:"), 10).done == 1
     else:
         repo.export(Filters(key_prefix="k:"), 10, handoff=True)
     assert repo.get("k:1")["status"] == "cancelled"

@@ -11,6 +11,36 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.15.0] - 2026-12-24
+
+Link compartilhado e pausa em lote por destino, otimizações e correções (D-84). Tem uma migração
+(tabela nova, instantânea), aplicada ao iniciar.
+
+### Adicionado
+
+- **Link compartilhado por destino:** host, URL ou padrão com `*`. Mostra os pedidos de todos os
+  clientes para ele, só leitura. Pelo filtro da aba Webhooks, pela aba Destinos, pela aba Links
+  compartilhados ou por `POST /v1/destination-shares`.
+- **Pausar e retomar em lote por destino:** seleção na aba Destinos, ou direto na aba Webhooks com
+  o destino filtrado, sem cadastrar antes. Na API, `POST /v1/bulk/destinations/pause` e `/resume`.
+
+### Otimizado
+
+- **Link de análise:** não carrega mais o período inteiro na memória. Num banco grande, abrir o
+  link fazia o serviço passar do limite de memória e se reciclar. A resposta é a mesma.
+- **Limpeza automática:** a cada 30 s relia as já compactadas segurando a trava de escrita, e os
+  `PUT` esperavam. Agora procura só o que venceu desde a última rodada.
+- **Agrupamento do painel no SQLite:** cerca de 40% mais rápido sem filtro, com os mesmos números.
+
+### Corrigido
+
+- Abortar, reenviar expirados e tentar pendentes paravam em 10 mil sem avisar. O painel mostra o
+  total e vai até o fim; a API informa `total`, `remaining` e `next_cursor`.
+- Destino cadastrado com a porta padrão (`cliente.com.br:443`) nunca era alcançado: cabeçalhos e
+  pausa eram ignorados em silêncio. O mesmo para domínio com acento quando a URL usa `xn--`.
+- **Tentar pendentes agora** com o destino pausado só dizia "0 antecipadas". Agora diz quantas
+  esperam a retomada.
+
 ## [1.14.1] - 2026-12-24
 
 Otimizações e correções (D-83). Sem migração e sem opção nova.

@@ -1,13 +1,14 @@
-"""Link de painel compartilhado por cliente (D-44).
+"""Link de painel compartilhado por cliente (D-44) ou por destino (D-84).
 
-Um link ativo por ``user_id``: gerar de novo substitui o anterior (que para de funcionar na hora),
-e revogar apaga. O banco guarda só o SHA-256 do token. A visão é só leitura e só daquele
-``user_id``: contagens, atrasos e as entregas recentes, sem payload, sem URL completa (só o host),
-sem secrets e sem ações.
+Um link ativo por ``user_id`` ou por padrão de destino: gerar de novo substitui o anterior (que
+para de funcionar na hora), e revogar apaga. O banco guarda só o SHA-256 do token. A visão é só
+leitura e só daquele cliente ou destino: contagens, atrasos e as entregas recentes, sem payload,
+sem URL completa (só o host), sem secrets e sem ações. A do destino junta todos os clientes.
 """
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import logging
 import re
@@ -15,10 +16,23 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
-from sqlalchemy import and_, case, delete, func, insert, or_, select, update
+from sqlalchemy import (
+    ColumnElement,
+    Connection,
+    Table,
+    and_,
+    case,
+    delete,
+    func,
+    insert,
+    or_,
+    select,
+    update,
+)
 
+from .destination_rules import normalize_pattern, url_conditions
 from .hashing import mask_urls
 from .repository import (
     CANCELLED,
@@ -27,9 +41,10 @@ from .repository import (
     PENDING,
     UNDECRYPTABLE,
     NotFound,
+    ServiceError,
     situation_of,
 )
-from .schema import attempts, ignored, share_links, webhooks
+from .schema import attempts, destination_shares, ignored, share_links, webhooks
 from .scope import source_id
 
 if TYPE_CHECKING:
@@ -42,7 +57,14 @@ VIEW_WINDOW_SECONDS = 86_400
 RECENT_LIMIT = 50
 ATTENTION_LIMIT = 20
 ERROR_CHARS = 200
-VIEW_CACHE_MAX_USERS = 1_000
+VIEW_CACHE_MAX_TARGETS = 1_000
+
+
+class Target(NamedTuple):
+    """O que o link mostra: ``user_id`` ou ``destination`` (padrão de URL)."""
+
+    kind: str
+    value: str
 
 
 def new_token() -> str:
@@ -59,35 +81,41 @@ def _percentile(values: list[float], q: float) -> float | None:
     return values[min(len(values) - 1, int(q * len(values)))]
 
 
+def _link(table: Table, column: Any, digest: str) -> Any:
+    return select(table.c.source_id, column.label("value"), table.c.last_used_at).where(
+        table.c.token_hash == digest
+    )
+
+
 class Shares:
     def __init__(self, repo: Repository) -> None:
         self.repo = repo
         self.db = repo.db
         self.clock = repo.clock
-        # Visão por user_id em cache (SHARE_VIEW_CACHE_SECONDS): cada iframe aberto atualiza
+        # Visão por alvo em cache (SHARE_VIEW_CACHE_SECONDS): cada iframe aberto atualiza
         # sozinho, e várias abas do mesmo cliente não viram várias leituras do banco.
-        self._cache: OrderedDict[tuple[int, str], tuple[int, dict[str, Any]]] = OrderedDict()
+        self._cache: OrderedDict[tuple[int, Target], tuple[int, dict[str, Any]]] = OrderedDict()
         self._cache_lock = threading.Lock()
 
-    def cached_view(self, user_id: str) -> dict[str, Any]:
+    def cached_view(self, target: Target) -> dict[str, Any]:
         ttl_ms = int(self.repo.settings.share_view_cache_seconds * 1000)
         now = self.clock.now_ms()
         with self._cache_lock:
-            hit = self._cache.get((source_id.get(), user_id))
+            hit = self._cache.get((source_id.get(), target))
             if hit is not None and now - hit[0] < ttl_ms:
                 return hit[1]
-        data = self.view(user_id)
+        data = self.view(target)
         if ttl_ms > 0:
             with self._cache_lock:
-                self._cache[source_id.get(), user_id] = (now, data)
-                self._cache.move_to_end((source_id.get(), user_id))
-                while len(self._cache) > VIEW_CACHE_MAX_USERS:
+                self._cache[source_id.get(), target] = (now, data)
+                self._cache.move_to_end((source_id.get(), target))
+                while len(self._cache) > VIEW_CACHE_MAX_TARGETS:
                     self._cache.popitem(last=False)
         return data
 
-    def forget(self, user_id: str) -> None:
+    def forget(self, target: Target) -> None:
         with self._cache_lock:
-            self._cache.pop((source_id.get(), user_id), None)
+            self._cache.pop((source_id.get(), target), None)
 
     # ------------------------------------------------------------ gestão (token completo)
     def create(self, user_id: str, actor: str) -> dict[str, Any]:
@@ -150,41 +178,100 @@ class Shares:
             ).mappings()
             return [dict(r) for r in rows]
 
+    def create_destination(self, pattern: str, actor: str) -> dict[str, Any]:
+        """Cria o link do destino ou substitui o atual. O token só aparece nesta resposta."""
+        try:
+            pattern = normalize_pattern(pattern)
+        except ValueError as exc:
+            raise ServiceError(str(exc)) from exc
+        token = new_token()
+        now = self.clock.now_ms()
+        t = destination_shares
+        with self.db.write() as conn:
+            gone = conn.execute(
+                delete(t).where(t.c.source_id == source_id.get(), t.c.pattern == pattern)
+            )
+            replaced = gone.rowcount > 0
+            ident = conn.execute(
+                insert(t)
+                .values(
+                    source_id=source_id.get(),
+                    pattern=pattern,
+                    token_hash=token_hash(token),
+                    created_at=now,
+                    created_by=actor,
+                )
+                .returning(t.c.id)
+            ).scalar_one()
+            action = "share_replace" if replaced else "share_create"
+            self.repo._audit(conn, actor, action, pattern, 1, None, now)
+        return {
+            "id": ident,
+            "pattern": pattern,
+            "token": token,
+            "created_at": now,
+            "replaced": replaced,
+        }
+
+    def revoke_destination(self, ident: int, actor: str) -> None:
+        t = destination_shares
+        with self.db.write() as conn:
+            mine = (t.c.id == ident) & (t.c.source_id == source_id.get())
+            pattern = conn.execute(select(t.c.pattern).where(mine)).scalar()
+            if pattern is None:
+                raise NotFound("nenhum link ativo com este id", id=ident)
+            conn.execute(delete(t).where(mine))
+            now = self.clock.now_ms()
+            self.repo._audit(conn, actor, "share_revoke", pattern, 1, None, now)
+
+    def list_destinations(self) -> builtins.list[dict[str, Any]]:
+        t = destination_shares
+        with self.db.read() as conn:
+            rows = conn.execute(
+                select(t.c.id, t.c.pattern, t.c.created_at, t.c.created_by, t.c.last_used_at)
+                .where(t.c.source_id == source_id.get())
+                .order_by(t.c.pattern)
+            ).mappings()
+            return [dict(r) for r in rows]
+
     # ------------------------------------------------------------ visão pública
-    def resolve(self, token: str) -> str | None:
-        """``user_id`` do link, ou ``None`` se o token não existe (ou foi revogado/substituído)."""
+    def resolve(self, token: str) -> Target | None:
+        """Alvo do link, ou ``None`` se o token não existe (ou foi revogado/substituído)."""
         if not token.startswith(LINK_PREFIX) or len(token) > 128:
             return None
         digest = token_hash(token)
         with self.db.read() as conn:
-            row = (
-                conn.execute(
-                    select(
-                        share_links.c.source_id, share_links.c.user_id, share_links.c.last_used_at
-                    ).where(share_links.c.token_hash == digest)
-                )
-                .mappings()
-                .first()
-            )
+            kind, table, column = "user_id", share_links, share_links.c.user_id
+            row = conn.execute(_link(table, column, digest)).first()
+            if row is None:
+                t = destination_shares
+                kind, table, column = "destination", t, t.c.pattern
+                row = conn.execute(_link(table, column, digest)).first()
         if row is None:
             return None
         now = self.clock.now_ms()
-        if (row["last_used_at"] or 0) < now - LAST_USED_RESOLUTION_MS:
+        if (row.last_used_at or 0) < now - LAST_USED_RESOLUTION_MS:
             with self.db.write() as conn:
                 conn.execute(
-                    update(share_links)
-                    .where(share_links.c.token_hash == digest)
-                    .values(last_used_at=now)
+                    update(table).where(table.c.token_hash == digest).values(last_used_at=now)
                 )
-        source_id.set(row["source_id"])
-        return str(row["user_id"])
+        source_id.set(row.source_id)
+        return Target(kind, str(row.value))
 
-    def view(self, user_id: str) -> dict[str, Any]:
-        """Resumo de um cliente para o painel compartilhado (sem payload, URL nem secrets)."""
+    @staticmethod
+    def _of_target(conn: Connection, target: Target, table: Any) -> ColumnElement[bool]:
+        source = source_id.get()
+        if target.kind == "user_id":
+            return and_(table.c.source_id == source, table.c.user_id == target.value)
+        return and_(*url_conditions(conn, source, target.value, table))
+
+    def view(self, target: Target) -> dict[str, Any]:
+        """Resumo do cliente ou destino para o painel compartilhado (sem payload, URL nem
+        secrets)."""
         now = self.clock.now_ms()
         since = now - VIEW_WINDOW_SECONDS * 1000
-        mine = (webhooks.c.source_id == source_id.get()) & (webhooks.c.user_id == user_id)
         with self.db.read() as conn:
+            mine = self._of_target(conn, target, webhooks)
             by_status = {s: 0 for s in (PENDING, DELIVERED, EXPIRED, CANCELLED)}
             for status, count in conn.execute(
                 select(webhooks.c.status, func.count()).where(mine).group_by(webhooks.c.status)
@@ -226,8 +313,7 @@ class Shares:
             )
             awaiting = conn.execute(
                 select(func.count()).where(
-                    ignored.c.source_id == source_id.get(),
-                    ignored.c.user_id == user_id,
+                    self._of_target(conn, target, ignored),
                     ignored.c.status == "ignored",
                 )
             ).scalar_one()
@@ -278,7 +364,10 @@ class Shares:
         total = int(a["total"] or 0)
         ok = int(a["ok"] or 0)
         return {
-            "user_id": user_id,
+            # A query do padrão pode ter um token: não aparece para quem recebe o link.
+            target.kind: target.value
+            if target.kind == "user_id"
+            else target.value.partition("?")[0],
             "generated_at": now,
             "window_seconds": VIEW_WINDOW_SECONDS,
             "by_status": by_status,

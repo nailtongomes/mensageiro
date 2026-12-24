@@ -14,9 +14,9 @@ import json
 import logging
 import re
 from collections.abc import Iterator
-from typing import Any
+from typing import Annotated, Any, Self
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import Connection, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
@@ -85,6 +85,31 @@ class PauseBody(BaseModel):
         if value and "\x00" in value:
             raise ValueError("não pode conter o caractere NUL")
         return value
+
+
+class BulkDestinationsBody(BaseModel):
+    """Vários destinos de uma vez: pelo id do cadastro, pelo padrão, ou os dois (D-84)."""
+
+    model_config = ConfigDict(extra="forbid")
+    ids: list[int] = Field(default_factory=list, max_length=500)
+    patterns: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(
+        default_factory=list, max_length=500
+    )
+
+    @field_validator("patterns")
+    @classmethod
+    def _p(cls, value: list[str]) -> list[str]:
+        return [normalize_pattern(p) for p in value]
+
+    @model_validator(mode="after")
+    def _some(self) -> Self:
+        if not self.ids and not self.patterns:
+            raise ValueError("informe ids ou patterns")
+        return self
+
+
+class BulkPauseBody(BulkDestinationsBody, PauseBody):
+    pass
 
 
 def _host_condition(m: Matcher) -> list[Any]:
@@ -197,23 +222,29 @@ class Destinations:
             now = self.clock.now_ms()
             source = source_id.get()
             self._check_free(conn, source, body.pattern, None)
-            try:
-                ident = conn.execute(
+            ident = self._insert(conn, source, body.pattern, _dump(body.headers), now)
+            note = _names(body.headers)
+            self.repo._audit(conn, actor, "destination_create", body.pattern, 1, note, now)
+        return self._saved(ident)
+
+    @staticmethod
+    def _insert(conn: Connection, source: int, pattern: str, headers: str, now: int) -> int:
+        try:
+            return int(
+                conn.execute(
                     insert(destinations)
                     .values(
                         source_id=source,
-                        pattern=body.pattern,
-                        headers=_dump(body.headers),
+                        pattern=pattern,
+                        headers=headers,
                         created_at=now,
                         updated_at=now,
                     )
                     .returning(destinations.c.id)
                 ).scalar_one()
-            except IntegrityError as exc:  # dois cadastros iguais ao mesmo tempo
-                raise Conflict("destino já cadastrado; edite o existente") from exc
-            note = _names(body.headers)
-            self.repo._audit(conn, actor, "destination_create", body.pattern, 1, note, now)
-        return self._saved(int(ident))
+            )
+        except IntegrityError as exc:  # dois cadastros iguais ao mesmo tempo
+            raise Conflict("destino já cadastrado; edite o existente") from exc
 
     def update(self, ident: int, body: DestinationBody, actor: str) -> dict[str, Any]:
         with self.db.write() as conn:
@@ -253,36 +284,75 @@ class Destinations:
 
     # ------------------------------------------------------------ Pausa
     def pause(self, ident: int, body: PauseBody, actor: str) -> dict[str, Any]:
+        return self.pause_many([ident], [], body, actor)[0]
+
+    def resume(self, ident: int, actor: str) -> dict[str, Any]:
+        return self.resume_many([ident], [], actor)[0]
+
+    def pause_many(
+        self, ids: list[int], patterns: list[str], body: PauseBody, actor: str
+    ) -> list[dict[str, Any]]:
+        """Pausa vários destinos juntos (D-84): ou todos, ou nenhum. O padrão ainda não
+        cadastrado é cadastrado agora, sem cabeçalhos."""
+        source = source_id.get()
         with self.db.write() as conn:
             now = self.clock.now_ms()
             if body.until is not None and not now < body.until < 2**53:
                 raise ServiceError("until deve ser uma data futura, em milissegundos")
-            row = self._load(conn, ident)
-            already = self._public(row, now)["paused"]
-            conn.execute(
-                update(destinations)
-                .where(destinations.c.id == ident)
-                .values(
-                    paused_at=row["paused_at"] if already else now,
-                    paused_until=body.until,
-                    pause_reason=body.reason,
-                    updated_at=now,
+            known = self._by_pattern(conn, source, patterns)
+            for pattern in dict.fromkeys(patterns):
+                if pattern not in known:
+                    known[pattern] = self._insert(conn, source, pattern, "[]", now)
+                    self.repo._audit(conn, actor, "destination_create", pattern, 1, None, now)
+            chosen = list(dict.fromkeys([*ids, *known.values()]))
+            for ident in chosen:
+                row = self._load(conn, ident)
+                already = self._public(row, now)["paused"]
+                conn.execute(
+                    update(destinations)
+                    .where(destinations.c.id == ident)
+                    .values(
+                        paused_at=row["paused_at"] if already else now,
+                        paused_until=body.until,
+                        pause_reason=body.reason,
+                        updated_at=now,
+                    )
                 )
-            )
-            self.repo._audit(conn, actor, "destination_pause", row["pattern"], 1, body.reason, now)
-        # A partir daqui a reserva já segura este destino; falta tirar da fila quem espera.
-        self.sync(row["source_id"])
-        return self.get(ident)
+                self.repo._audit(
+                    conn, actor, "destination_pause", row["pattern"], 1, body.reason, now
+                )
+        # A partir daqui a reserva já segura estes destinos; falta tirar da fila quem espera.
+        self.sync(source)
+        return [x for x in self.listing() if x["id"] in chosen]
 
-    def resume(self, ident: int, actor: str) -> dict[str, Any]:
+    def resume_many(self, ids: list[int], patterns: list[str], actor: str) -> list[dict[str, Any]]:
+        """Retoma vários destinos juntos: ou todos, ou nenhum."""
+        source = source_id.get()
         with self.db.write() as conn:
             now = self.clock.now_ms()
-            row = self._load(conn, ident)
-            self._clear(conn, ident, now)
-            if row["paused_at"] is not None:
-                self.repo._audit(conn, actor, "destination_resume", row["pattern"], 1, None, now)
-        self.sync(row["source_id"])
-        return self.get(ident)
+            known = self._by_pattern(conn, source, patterns)
+            missing = [p for p in patterns if p not in known]
+            if missing:
+                raise NotFound("destino não cadastrado", patterns=missing)
+            chosen = list(dict.fromkeys([*ids, *known.values()]))
+            for ident in chosen:
+                row = self._load(conn, ident)
+                self._clear(conn, ident, now)
+                if row["paused_at"] is not None:
+                    self.repo._audit(
+                        conn, actor, "destination_resume", row["pattern"], 1, None, now
+                    )
+        self.sync(source)
+        return [x for x in self.listing() if x["id"] in chosen]
+
+    @staticmethod
+    def _by_pattern(conn: Connection, source: int, patterns: list[str]) -> dict[str, int]:
+        rows = conn.execute(
+            select(destinations.c.pattern, destinations.c.id).where(
+                destinations.c.source_id == source, destinations.c.pattern.in_(patterns)
+            )
+        )
+        return {pattern: ident for pattern, ident in rows}
 
     @staticmethod
     def _clear(conn: Connection, ident: int, now: int) -> None:

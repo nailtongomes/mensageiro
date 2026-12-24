@@ -23,7 +23,8 @@ externos (Grafana, Metabase, Uptime Kuma, planilhas) sem depender do `/dashboard
 - Aba **Ignorados**: pedidos não aplicados, com motivo, detalhe e repetições; liberar (falso
   positivo) ou descartar um a um ou todos os do filtro (conta antes e pede uma nota); CSV.
 - Aba **Destinos** (token completo): cabeçalhos adicionais por destino, teste de envio, pausar e
-  retomar ([D-82](decisoes.md)).
+  retomar, um a um ou os selecionados juntos ([D-82](decisoes.md), [D-84](decisoes.md)). Na aba
+  Webhooks, com host ou URL no filtro, **Pausar destino…** faz o mesmo sem cadastrar antes.
 - Aba **Bloqueios**: IPs banidos por token inválido, com tentativas, última rota e user agent;
   remover o banimento ([D-51](decisoes.md)). Os itens inválidos da rota de ingestão aparecem em
   **Ignorados** com o motivo "inválido (rota de ingestão)".

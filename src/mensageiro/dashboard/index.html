@@ -323,7 +323,9 @@
         <span class="sep write"></span>
         <button id="a-retry" class="small write" title="Antecipa para agora as pendentes filtradas">Tentar pendentes agora</button>
         <button id="a-reopen" class="small write" title="Põe de volta na fila as expiradas filtradas, com prazo novo (exige filtro além da situação)">Reenviar expirados…</button>
-        <button id="a-share" class="small write" title="Gera o link só leitura do painel deste cliente (exige filtro de user_id); substitui o link anterior">Compartilhar painel deste cliente…</button>
+        <button id="a-share" class="small write" title="Gera o link só leitura do cliente (filtro de user_id) ou do destino (filtro de host ou URL); substitui o link anterior">Compartilhar painel…</button>
+        <button id="a-pause" class="small write" title="Para os envios ao destino filtrado (host ou URL), para todos os clientes">Pausar destino…</button>
+        <button id="a-resume" class="small write" title="Volta a enviar ao destino filtrado (host ou URL)">Retomar destino</button>
         <button id="a-abort" class="small danger write" title="Exige filtro de usuário, URL, host, chave, evento ou label">Abortar pendentes…</button>
         <button id="a-handoff" class="small danger write" title="Exporta e tira da fila: o envio passa para o processo externo">Exportar e assumir envio…</button>
       </div>
@@ -371,22 +373,30 @@
       <p class="intro">Cabeçalhos adicionais e pausa por destino. Use o host ou uma URL; <code>*</code> vale por qualquer
         trecho (<code>*.exemplo.com</code>, <code>exemplo.com/cliente-a/*</code>). Se dois destinos alcançam a mesma URL, valem os
         cabeçalhos do mais específico. O que não está cadastrado segue como sempre.</p>
-      <div class="toolbar"><button class="primary" id="d-new">Cadastrar destino…</button></div>
-      <div class="scroll"><table><thead><tr><th>destino</th><th>cabeçalhos</th><th>situação</th><th class="num">pendentes</th><th class="num">401/403</th><th></th></tr></thead>
+      <div class="toolbar"><button class="primary" id="d-new">Cadastrar destino…</button>
+        <span class="sep"></span>
+        <button class="small" id="d-pause-many" disabled>Pausar selecionados…</button>
+        <button class="small" id="d-resume-many" disabled>Retomar selecionados</button>
+        <span class="muted" id="d-selected" aria-live="polite"></span></div>
+      <div class="scroll"><table><thead><tr><th><input type="checkbox" id="d-all" aria-label="selecionar todos os destinos"></th><th>destino</th><th>cabeçalhos</th><th>situação</th><th class="num">pendentes</th><th class="num">401/403</th><th></th></tr></thead>
         <tbody id="destinations"></tbody></table></div>
     </div>
 
     <div id="tab-shares" hidden>
-      <p class="intro">Um link só leitura por cliente (<code>user_id</code>), para ele acompanhar as entregas ou
-        incorporar num iframe. Gerar de novo <b>substitui</b> o link (o anterior para na hora); revogar apaga. O link completo só
+      <p class="intro">Um link só leitura por cliente (<code>user_id</code>) ou por destino, para acompanhar as entregas ou
+        incorporar num iframe. O do destino mostra os pedidos de <b>todos os clientes</b> para ele. Gerar de novo <b>substitui</b> o link (o anterior para na hora); revogar apaga. O link completo só
         aparece ao gerar.</p>
       <form class="filters write" id="s-form">
-        <input id="s-user" placeholder="user_id" required>
+        <select id="s-kind" aria-label="tipo de link">
+          <option value="user">cliente</option>
+          <option value="destination">destino</option>
+        </select>
+        <input id="s-user" placeholder="user_id" required aria-label="cliente ou destino">
         <button class="primary" id="s-create">Gerar link…</button>
         <span class="grow"></span>
         <button type="button" id="s-analysis" title="Link público de hoje com dados anonimizados para diagnóstico (D-74)">Link de análise de hoje…</button>
       </form>
-      <div class="scroll"><table><thead><tr><th>user_id</th><th>criado</th><th>por</th><th>último uso</th><th></th></tr></thead>
+      <div class="scroll"><table><thead><tr><th>cliente ou destino</th><th>criado</th><th>por</th><th>último uso</th><th></th></tr></thead>
         <tbody id="shares"></tbody></table></div>
     </div>
 
@@ -974,28 +984,39 @@ function pendingQuery() {
   if (!["pending", "retrying", "paused"].includes(q.get("situation"))) q.delete("situation");
   return q;
 }
+// A API age em até 10 mil por chamada; o cursor continua de onde parou, até o fim (D-84).
+async function bulkAll(path, q, field, body) {
+  let done = 0, r;
+  do {
+    try { r = await post(path + "?" + q, body); }
+    catch (e) { throw done ? new Error(`parou depois de ${done}: ${e.message}`) : e; }
+    done += r[field];
+    if (r.next_cursor) { q.set("cursor", r.next_cursor); toast(`${done} até agora; faltam ${r.remaining}…`); }
+  } while (r.next_cursor);
+  return { done, paused: r.paused };
+}
 on("a-retry", async () => {
   const q = pendingQuery(); q.set("status", "pending");
-  const r = await post("/v1/bulk/retry?" + q);
-  toast(r.updated + " pendente(s) antecipada(s)."); afterChange();
+  const r = await bulkAll("/v1/bulk/retry", q, "updated");
+  toast(r.done + " pendente(s) antecipada(s)." + (r.paused ? ` ${r.paused} de destino pausado: saem quando ele for retomado.` : "")); afterChange();
 });
 on("a-reopen", async () => {
   const q = filterQuery(); q.delete("status"); q.delete("situation"); q.set("status", "expired");
   const dry = await post("/v1/bulk/retry?" + q + "&dry_run=true");
   if (!dry.matched) { toast("Nenhum expirado com conteúdo guardado nesse filtro."); return; }
-  if (!(await ask({ title: `Reenviar ${dry.matched} expirado(s)?`, text: `Filtro: ${describeFilter()}\nVoltam para a fila agora, com o mesmo webhook-id e prazo novo.`, ok: "Reenviar" }))) return;
-  const r = await post("/v1/bulk/retry?" + q);
-  toast(r.updated + " de volta à fila."); afterChange();
+  if (!(await ask({ title: `Reenviar ${dry.total} expirado(s)?`, text: `Filtro: ${describeFilter()}\nVoltam para a fila agora, com o mesmo webhook-id e prazo novo.`, ok: "Reenviar" }))) return;
+  const r = await bulkAll("/v1/bulk/retry", q, "updated");
+  toast(r.done + " de volta à fila."); afterChange();
 });
 on("a-abort", async () => {
   const q = pendingQuery();
   const dry = await post("/v1/bulk/abort?" + q + "&dry_run=true");
   if (!dry.matched) { toast("Nenhuma pendente com esse filtro."); return; }
-  const ok = await ask({ title: `Abortar ${dry.matched} pendente(s)?`, text: `Filtro: ${describeFilter()}\nDá para reativar uma delas pelo detalhe, se preciso.`,
+  const ok = await ask({ title: `Abortar ${dry.total} pendente(s)?`, text: `Filtro: ${describeFilter()}\nDá para reativar uma delas pelo detalhe, se preciso.`,
     ok: "Abortar", danger: true, note: true });
   if (!ok) return;
-  const r = await post("/v1/bulk/abort?" + q, { note: ok.note });
-  toast(r.aborted + " abortada(s)."); afterChange();
+  const r = await bulkAll("/v1/bulk/abort", q, "aborted", { note: ok.note });
+  toast(r.done + " abortada(s)."); afterChange();
 });
 async function download(path, opts, name) {
   const res = await raw(path, opts);
@@ -1131,17 +1152,37 @@ async function openIgnored(id) {
       field("recebido", dt(d.received_at)), field("visto por último", dt(d.last_seen_at)), field("resolvido", d.resolved_at ? dt(d.resolved_at) + " por " + d.resolved_by : null)),
     h("h3", {}, "Payload"), h("pre", {}, JSON.stringify(d.payload, null, 2)));
 }
-// ------------------------------------------------------------------ links compartilhados (D-44)
+// ------------------------------------------------------------------ links compartilhados (D-44, D-84)
 async function loadShares() {
   const r = await api("/v1/shares", { signal: fresh("shares") });
-  $("sh-badge").textContent = r.items.length || "";
-  fill($("shares"), r.items, (x) => h("tr", {},
-    h("td", { class: "click", onclick: () => setList({ user: x.user_id }) }, x.user_id), h("td", {}, dt(x.created_at)),
+  const items = [...r.items, ...(r.destinations || [])];
+  $("sh-badge").textContent = items.length || "";
+  fill($("shares"), items, (x) => h("tr", {},
+    x.pattern ? h("td", {}, h("span", { class: "chip" }, "destino"), " ", h("span", { class: "mono" }, x.pattern))
+      : h("td", { class: "click", onclick: () => setList({ user: x.user_id }) }, x.user_id),
+    h("td", {}, dt(x.created_at)),
     h("td", { class: "mono" }, x.created_by), h("td", {}, x.last_used_at ? when(x.last_used_at) : "nunca"),
     h("td", { class: "actions-cell write" },
-      h("button", { class: "small", onclick: () => createShare(x.user_id, true) }, "Gerar novo"), " ",
-      h("button", { class: "small danger", onclick: () => revokeShare(x.user_id) }, "Revogar"))),
+      h("button", { class: "small", onclick: () => x.pattern ? shareDestination(x.pattern) : createShare(x.user_id, true) }, "Gerar novo"), " ",
+      h("button", { class: "small danger", onclick: () => x.pattern ? revokeDestinationShare(x) : revokeShare(x.user_id) }, "Revogar"))),
     5, "Nenhum link ativo.");
+}
+async function shareDestination(text) {
+  const [reach, links] = await Promise.all([previewDestination(text), api("/v1/shares")]);
+  const exists = links.destinations.some((x) => x.pattern === reach.pattern);
+  const ok = await ask({
+    title: exists ? "Gerar um link novo para este destino?" : "Gerar o link deste destino?",
+    text: `${reach.pattern}\nQuem tiver o link vê, só leitura, os pedidos de todos os clientes para este destino, com a chave de cada um. O conteúdo e a URL completa não aparecem.`
+      + (exists ? "\nO link atual para de funcionar na hora." : ""),
+    ok: exists ? "Gerar novo" : "Gerar link", danger: exists });
+  if (!ok) return;
+  showShare(await post("/v1/destination-shares", { pattern: reach.pattern }));
+  if (currentTab === "shares") loadShares().catch(showError);
+}
+async function revokeDestinationShare(x) {
+  if (!(await ask({ title: "Revogar o link deste destino?", text: `${x.pattern}\nQuem tiver o link perde o acesso na hora.`, ok: "Revogar", danger: true }))) return;
+  await raw("/v1/destination-shares/" + x.id, { method: "DELETE" });
+  toast("Link revogado."); loadShares().catch(showError);
 }
 async function createShare(userId, exists) {
   if (exists === undefined) exists = (await api("/v1/shares")).items.some((x) => x.user_id === userId);
@@ -1159,9 +1200,9 @@ async function revokeShare(userId) {
 }
 function showShare(d) {
   const iframe = `<iframe src="${d.url}" style="width:100%;height:720px;border:0" loading="lazy" referrerpolicy="no-referrer" title="Entregas de webhooks"></iframe>`;
-  openDrawer("Link do cliente " + d.user_id, [],
-    h("p", { class: "muted", style: "margin-top:14px" }, d.replaced ? "O link anterior deste cliente parou de funcionar. " : "",
-      "Este é o único momento em que o link completo aparece: copie e envie ao cliente (ou guarde na origem)."),
+  openDrawer(d.pattern ? "Link do destino " + d.pattern : "Link do cliente " + d.user_id, [],
+    h("p", { class: "muted", style: "margin-top:14px" }, d.replaced ? "O link anterior parou de funcionar. " : "",
+      "Este é o único momento em que o link completo aparece: copie e envie a quem vai acompanhar (ou guarde na origem)."),
     h("h3", {}, "Link"), h("pre", {}, d.url), h("div", { class: "row" }, copyButton(d.url), h("a", { href: d.url, target: "_blank", rel: "noreferrer" }, "abrir")),
     h("h3", {}, "Iframe"), h("pre", {}, iframe), copyButton(iframe),
     h("p", { class: "muted" }, "Opções na URL: ?tema=escuro|claro e ?atualizar=60 (segundos). Quem pode incorporar: MENSAGEIRO_SHARE_FRAME_ANCESTORS."));
@@ -1198,16 +1239,72 @@ async function showAnalysis(info) {
 }
 on("s-analysis", () => showAnalysis());
 on("a-share", () => {
-  const u = $("f-user").value.trim();
-  if (!u) { toast("Filtre por um user_id para compartilhar o painel dele.", "err"); return; }
-  return createShare(u);
+  const u = $("f-user").value.trim(), pattern = filteredDestination();
+  if (u) return createShare(u);
+  if (pattern) return shareDestination(pattern);
+  toast("Filtre por um user_id, ou por host ou URL de destino, para compartilhar o painel dele.", "err");
 });
-on("s-form", (e) => { e.preventDefault(); return createShare($("s-user").value.trim()); }, "submit");
-// ------------------------------------------------------------------ destinos (D-82)
+on("s-kind", () => { $("s-user").placeholder = $("s-kind").value === "user" ? "user_id" : "sistema.exemplo.com"; }, "change");
+on("s-form", (e) => {
+  e.preventDefault();
+  const v = $("s-user").value.trim();
+  return $("s-kind").value === "user" ? createShare(v) : shareDestination(v);
+}, "submit");
+// ------------------------------------------------------------------ destinos (D-82, D-84)
+// O destino do filtro da lista: o prefixo de URL vira um padrão com "*" no fim.
+function filteredDestination() {
+  const url = $("f-url").value.trim();
+  if (url) return /^[^:]+:\/\/[^/]+\/./.test(url) && !url.endsWith("*") ? url + "*" : url;
+  return $("f-host").value.trim();
+}
+function previewDestination(pattern) { return api("/v1/destinations/preview?" + new URLSearchParams({ pattern })); }
+const NO_DESTINATION = "Filtre por host ou URL de destino (em Mais filtros) para escolher o destino.";
+on("a-pause", async () => {
+  const pattern = filteredDestination();
+  if (!pattern) { toast(NO_DESTINATION, "err"); return; }
+  const reach = await previewDestination(pattern);
+  pauseDestinations({ patterns: [reach.pattern] }, "Pausar " + reach.pattern, reach.pending - reach.paused_pending,
+    "Vale para todos os clientes deste destino, não só os filtrados na lista.");
+});
+on("a-resume", async () => {
+  const pattern = filteredDestination();
+  if (!pattern) { toast(NO_DESTINATION, "err"); return; }
+  const [reach, { items }] = await Promise.all([previewDestination(pattern), api("/v1/destinations")]);
+  const found = items.find((x) => x.pattern === reach.pattern && x.paused);
+  if (!found) {
+    toast(reach.paused_pending ? "Este destino está pausado por outro cadastro: retome pela aba Destinos." : "Este destino não está pausado.", "err");
+    return;
+  }
+  return resumeDestinations([found.id], reach.pattern);
+});
+const selected = new Set();
+function showSelected() {
+  document.querySelectorAll("#destinations input[type=checkbox]").forEach((e) => { e.checked = selected.has(Number(e.value)); });
+  const total = document.querySelectorAll("#destinations input[type=checkbox]").length;
+  $("d-all").checked = total > 0 && selected.size === total;
+  $("d-all").indeterminate = selected.size > 0 && selected.size < total;
+  $("d-selected").textContent = selected.size ? `${selected.size} selecionado(s)` : "";
+  $("d-pause-many").disabled = $("d-resume-many").disabled = !selected.size;
+}
+on("d-all", () => {
+  document.querySelectorAll("#destinations input[type=checkbox]").forEach((e) => { if ($("d-all").checked) selected.add(Number(e.value)); else selected.delete(Number(e.value)); });
+  showSelected();
+}, "change");
+on("d-pause-many", async () => {
+  const { items } = await api("/v1/destinations");
+  const chosen = items.filter((x) => selected.has(x.id));
+  pauseDestinations({ ids: chosen.map((x) => x.id) }, `Pausar ${chosen.length} destino(s)`,
+    chosen.reduce((n, x) => n + x.pending - x.paused_pending, 0), chosen.map((x) => x.pattern).join("\n"));
+});
+on("d-resume-many", () => resumeDestinations([...selected]));
 async function loadDestinations() {
   const { items } = await api("/v1/destinations", { signal: fresh("destinations") });
   $("d-badge").textContent = items.length || "";
+  const ids = new Set(items.map((x) => x.id));
+  selected.forEach((id) => { if (!ids.has(id)) selected.delete(id); });
   fill($("destinations"), items, (x) => h("tr", {},
+    h("td", {}, h("input", { type: "checkbox", value: x.id, "aria-label": "selecionar " + x.pattern,
+      onchange: (e) => { if (e.target.checked) selected.add(x.id); else selected.delete(x.id); showSelected(); } })),
     h("td", { class: "mono" }, x.pattern),
     h("td", {}, x.headers.length ? x.headers.map((e) => h("div", { class: "mono", style: "max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap", title: e.name + ": " + e.value }, e.name + ": " + e.value)) : "—"),
     h("td", {}, h("span", { class: "sit " + (x.paused ? "warning" : "ok") }, x.paused ? "pausado" : "ativo"),
@@ -1216,9 +1313,12 @@ async function loadDestinations() {
     h("td", { class: "actions-cell" },
       h("button", { class: "small", onclick: () => editDestination(x) }, "Editar"), " ",
       h("button", { class: "small", onclick: () => testDestination(x) }, "Testar"), " ",
-      x.paused ? h("button", { class: "small primary", onclick: () => resumeDestination(x) }, "Retomar") : h("button", { class: "small", onclick: () => pauseDestination(x) }, "Pausar"), " ",
+      x.paused ? h("button", { class: "small primary", onclick: () => resumeDestinations([x.id]) }, "Retomar")
+        : h("button", { class: "small", onclick: () => pauseDestinations({ ids: [x.id] }, "Pausar " + x.pattern, x.pending) }, "Pausar"), " ",
+      h("button", { class: "small", onclick: () => shareDestination(x.pattern) }, "Compartilhar"), " ",
       h("button", { class: "small danger", onclick: () => removeDestination(x) }, "Remover"))),
-    6, "Nenhum destino cadastrado: todos os envios seguem com os cabeçalhos padrão.");
+    7, "Nenhum destino cadastrado: todos os envios seguem com os cabeçalhos padrão.");
+  showSelected();
 }
 const MAX_HEADERS = 3;
 function reachText(r) {
@@ -1271,22 +1371,27 @@ async function testDestination(x) {
       field("cabeçalhos adicionais", r.headers.join(", ")), field("tempo", r.duration_ms + " ms")),
     r.response_excerpt ? h("h3", {}, "Resposta do destino") : null, r.response_excerpt ? h("pre", { class: "excerpt" }, r.response_excerpt) : null);
 }
-function pauseDestination(x) {
+function pauseDestinations(target, title, pending, detail) {
   const until = h("input", { type: "datetime-local", id: "d-until", "aria-label": "retomar em" });
   const reason = h("input", { class: "wide", id: "d-reason", maxlength: 500, placeholder: "motivo (opcional)", "aria-label": "motivo" });
   const save = async (ev) => {
     ev.preventDefault();
-    await post(`/v1/destinations/${x.id}/pause`, { reason: reason.value.trim() || null, until: until.value ? new Date(until.value).getTime() : null });
-    closeDrawer(); toast("Destino pausado."); loadDestinations().catch(showError); afterChange();
+    const r = await post("/v1/bulk/destinations/pause", { ...target, reason: reason.value.trim() || null, until: until.value ? new Date(until.value).getTime() : null });
+    closeDrawer(); toast(r.items.length > 1 ? `${r.items.length} destinos pausados.` : "Destino pausado.");
+    selected.clear(); loadDestinations().catch(showError); afterChange();
   };
-  openDrawer("Pausar " + x.pattern, [], h("form", { onsubmit: save },
-    h("p", { class: "intro" }, `${x.pending} pendente(s) param agora. Pedidos novos continuam aceitos e esperam na fila; o prazo de entrega não corre durante a pausa.`),
+  openDrawer(title, [], h("form", { onsubmit: save },
+    h("p", { class: "intro" }, `${pending} pendente(s) param agora. Pedidos novos continuam aceitos e esperam na fila; o prazo de entrega não corre durante a pausa.`),
+    detail ? h("p", { class: "muted", style: "white-space:pre-line" }, detail) : null,
     h("div", { class: "filters" }, reason, h("label", {}, "Retomar sozinho em (opcional) ", until)),
-    h("button", { class: "primary", id: "d-pause" }, "Pausar destino")));
+    h("button", { class: "primary", id: "d-pause" }, "Pausar")));
 }
-async function resumeDestination(x) {
-  await post(`/v1/destinations/${x.id}/resume`);
-  toast("Destino retomado."); loadDestinations().catch(showError); afterChange();
+async function resumeDestinations(ids, pattern) {
+  await post("/v1/bulk/destinations/resume", { ids });
+  const held = pattern ? (await previewDestination(pattern)).paused_pending : 0;
+  toast((ids.length > 1 ? `${ids.length} destinos retomados.` : "Destino retomado.")
+    + (held ? ` ${held} pendente(s) seguem paradas por outro cadastro: veja a aba Destinos.` : ""));
+  selected.clear(); loadDestinations().catch(showError); afterChange();
 }
 async function removeDestination(x) {
   if (!(await ask({ title: "Remover este destino?", text: `${x.pattern}\nOs próximos envios saem sem os cabeçalhos dele` + (x.paused ? ", e a pausa termina." : "."), ok: "Remover", danger: true }))) return;

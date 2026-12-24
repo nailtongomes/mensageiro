@@ -1009,7 +1009,7 @@ O [plano de supervisão](supervisao.md) registra entregas, limites e próximas e
 
 ## Destinos: cabeçalhos adicionais e pausa (versão 1.14.0)
 
-**D-82. O operador cadastra o destino; sem cadastro, nada muda.** *Ajustes na 1.14.1: D-83.* Alguns clientes exigem uma
+**D-82. O operador cadastra o destino; sem cadastro, nada muda.** *Ajustes: D-83 e D-84.* Alguns clientes exigem uma
 chave combinada num cabeçalho e respondem `403` sem ela. A origem não precisa saber disso: o
 cadastro fica no Mensageiro, por aplicação (D-79), na aba **Destinos** ou em `/v1/destinations`.
 
@@ -1059,3 +1059,30 @@ cadastro fica no Mensageiro, por aplicação (D-79), na aba **Destinos** ou em `
 - **`Content-Length` e `Transfer-Encoding` não podem ser cadastrados.** Ajusta a D-82, em que o
   valor cadastrado sempre vale: esses dois descrevem o corpo de cada envio, e um valor fixo faz
   todos falharem. Os outros nomes continuam livres.
+
+**D-84. Destino é uma unidade de operação: link, pausa em lote e lotes até o fim (versão 1.15.0).**
+
+- **Link compartilhado por destino.** Complementa a D-44, com as mesmas regras: um link ativo por
+  padrão, só o hash do token no banco, só leitura, sem payload, URL completa nem secrets. Usa os
+  padrões da D-82, mas não exige o cadastro. **Mostra os pedidos de todos os clientes** daquele
+  destino, com as chaves: a tela avisa antes de gerar. O link por `user_id` continua mostrando só
+  aquele cliente. A página mostra o padrão sem a query, que pode ter um token.
+- **O filtro do link é a mesma regra da pausa**, escrita em SQL: primeiro os hosts, pelo índice, e
+  só então porta, esquema e caminho. Um teste compara as duas em centenas de padrões, nos dois
+  bancos.
+- **Pausar e retomar em lote.** Por ids, por padrões ou pelos dois, com um motivo e uma data de
+  retorno. É uma transação: ou todos mudam, ou nenhum. Pausar um padrão que não existe o cadastra,
+  sem cabeçalhos; ao retomar, o cadastro fica. No painel, a aba Webhooks pausa o destino filtrado.
+- **Ação em lote vai até o fim.** `limit` protege uma chamada, não o resultado: parar em 10 mil sem
+  avisar deixava pendentes para trás. A resposta diz quantas faltam, e o cursor continua. Ele segue
+  a ordem dos ids e não volta: antecipar de novo as que falharam no meio do lote não teria fim.
+- **Porta padrão e acento.** `cliente.com:443` vale para `https://cliente.com/`, porque a URL é
+  gravada sem a porta padrão; `café.com.br` e `xn--caf-dma.com.br` são o mesmo host. Ajusta a D-82:
+  antes, esses cadastros eram aceitos e nunca alcançavam nada.
+- **Limpeza por marca d'água.** Cada rodada procura só o que venceu desde a anterior. A tabela
+  inteira é relida no início do processo e uma vez por hora, para o que tenha escapado. A procura
+  acontece antes de abrir a escrita.
+- **Agrupamento sem filtro lê a tabela em sequência** (SQLite, uma aplicação só). Os números são os
+  mesmos; excluir as compactadas seria mais rápido e mudaria os totais.
+- **Link de análise em fluxo.** O resumo (D-74) lê o período linha a linha e guarda só as contas. A
+  resposta não muda.

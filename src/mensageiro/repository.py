@@ -15,7 +15,8 @@ import json
 import logging
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from itertools import batched
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -235,6 +236,17 @@ class Filters:
 
     def is_empty(self) -> bool:
         return self == Filters()
+
+
+@dataclass
+class BulkResult:
+    """Ação em lote (D-84): quantas mudaram e o que ficou para a próxima chamada."""
+
+    done: int = 0
+    total: int = 0  # só no dry_run: todas as que casam, sem o limite
+    paused: int = 0  # pendentes de destino pausado, que o lote não antecipa
+    remaining: int = 0
+    next_cursor: str | None = None
 
 
 def _escape_like(value: str) -> str:
@@ -1412,112 +1424,125 @@ class Repository:
         return self.get(key)
 
     def retry_bulk(
-        self, f: Filters, limit: int, actor: str | None = None, dry_run: bool = False
-    ) -> int:
+        self,
+        f: Filters,
+        limit: int,
+        actor: str | None = None,
+        dry_run: bool = False,
+        cursor: int | None = None,
+    ) -> BulkResult:
         """Antecipa para agora as pendentes que casam com os filtros (ex.: destino voltou). Com
         ``status=expired`` no filtro, reabre as expiradas que ainda têm payload, como o
         ``/retry`` de cada uma: mesmo ``message_id``, tentativas zeradas e prazo novo."""
         statuses = f.status or [PENDING]
-        total = 0
+        now = self.clock.now_ms()
+        kinds = []
         if PENDING in statuses:
-            total += self._advance_pending(f, limit, actor, dry_run)
-        if EXPIRED in statuses and total < limit:
-            total += self._reopen_expired(f, limit - total, actor, dry_run)
-        return total
-
-    def _advance_pending(self, f: Filters, limit: int, actor: str | None, dry_run: bool) -> int:
-        with self.db.read() if dry_run else self.db.write() as conn:
-            now = self.clock.now_ms()
-            conds = [
-                *self.filter_conditions(f),
-                webhooks.c.status == PENDING,
-                webhooks.c.next_attempt_at > now,
-            ]
-            if dry_run:
-                return self._count(conn, conds, limit)
-            ids = select(webhooks.c.id).where(*conds).limit(limit).scalar_subquery()
-            updated = int(
-                conn.execute(
-                    update(webhooks)
-                    .where(webhooks.c.id.in_(ids))
-                    .values(next_attempt_at=now, updated_at=now)
-                ).rowcount
-            )
-            if updated:
-                self._audit(conn, actor, "bulk_retry", filters_json(f), updated, None, now)
-            return updated
-
-    def _count(self, conn: Connection, conds: list[Any], limit: int) -> int:
-        ids = select(webhooks.c.id).where(*conds).limit(limit).subquery()
-        return int(conn.execute(select(func.count()).select_from(ids)).scalar_one())
-
-    def _reopen_expired(self, f: Filters, limit: int, actor: str | None, dry_run: bool) -> int:
-        conds = [
-            *self.filter_conditions(f),
-            webhooks.c.status == EXPIRED,
-            webhooks.c.payload.is_not(None),
-        ]
-        if dry_run:
+            kinds.append(and_(webhooks.c.status == PENDING, webhooks.c.next_attempt_at > now))
+        if EXPIRED in statuses:
+            kinds.append(and_(webhooks.c.status == EXPIRED, webhooks.c.payload.is_not(None)))
+        filters = self.filter_conditions(replace(f, status=[]))
+        conds = [*filters, or_(*kinds)]
+        out, ids = self._bulk_ids(conds, limit, cursor, dry_run)
+        if PENDING in statuses:
+            held = [webhooks.c.status == PENDING, webhooks.c.paused_left_ms.is_not(None)]
             with self.db.read() as conn:
-                return self._count(conn, conds, limit)
-        total = 0
-        batch = self.settings.prune_batch
-        while total < limit:
+                out.paused = self._count(conn, [*filters, *held])
+        if dry_run:
+            return out
+        advanced = reopened = 0
+        for chunk in batched(ids, self.settings.prune_batch):
             with self.db.write() as conn:
                 now = self.clock.now_ms()
                 rows = conn.execute(
                     select(
                         webhooks.c.id,
+                        webhooks.c.status,
                         webhooks.c.message_id,
                         webhooks.c.policy,
                         webhooks.c.source_id,
                         webhooks.c.url,
                     )
-                    .where(*conds)
-                    .limit(min(batch, limit - total))
+                    .where(webhooks.c.id.in_(chunk), *conds)
                     .with_for_update(skip_locked=True)
                 ).all()
-                # O prazo novo depende da política de cada uma; quase todas usam a mesma.
-                by_policy: dict[str | None, list[int]] = {}
-                for row in rows:
-                    by_policy.setdefault(row.policy, []).append(row.id)
-                for policy_json, ids in by_policy.items():
-                    ttl = resolve(policy_json, self.settings).ttl_seconds
+                pending = [r.id for r in rows if r.status == PENDING]
+                if pending:
                     conn.execute(
                         update(webhooks)
-                        .where(webhooks.c.id.in_(ids))
-                        .values(
-                            status=PENDING,
-                            attempts=0,
-                            next_attempt_at=now,
-                            expires_at=now + ttl * 1000,
-                            paused_left_ms=None,
-                            finished_at=None,
-                            finish_reason=None,
-                            updated_at=now,
-                        )
+                        .where(webhooks.c.id.in_(pending))
+                        .values(next_attempt_at=now, updated_at=now)
                     )
-                rules = self._rules(conn)
-                held = [r.id for r in rows if rules.paused(r.source_id, r.url)]
-                if held:
-                    hold(conn, held, now)
-                if rows:
-                    conn.execute(
-                        update(revisions)
-                        .where(
-                            revisions.c.webhook_id.in_([r.id for r in rows]),
-                            revisions.c.message_id.in_([r.message_id for r in rows]),
-                        )
-                        .values(outcome=None)
-                    )
-            total += len(rows)
-            if len(rows) < batch:
-                break
-        if total:
-            with self.db.write() as conn:
-                now = self.clock.now_ms()
-                self._audit(conn, actor, "bulk_reopen", filters_json(f), total, None, now)
-        return total
+                expired = [r for r in rows if r.status == EXPIRED]
+                if expired:
+                    self._reopen_expired(conn, expired, now)
+            advanced += len(pending)
+            reopened += len(expired)
+        for action, count in (("bulk_retry", advanced), ("bulk_reopen", reopened)):
+            if count:
+                self.audit(actor, action, filters_json(f), count)
+        out.done = advanced + reopened
+        return out
+
+    def _bulk_ids(
+        self, conds: list[Any], limit: int, cursor: int | None, dry_run: bool
+    ) -> tuple[BulkResult, list[int]]:
+        """Os ids que esta chamada altera, em ordem, e o que sobra para a próxima (D-84). O
+        cursor garante que repetir a chamada não passa duas vezes pela mesma linha."""
+        if cursor is not None:
+            conds = [*conds, webhooks.c.id > cursor]
+        with self.db.read() as conn:
+            if dry_run:
+                return BulkResult(total=self._count(conn, conds)), []
+            ids = list(
+                conn.execute(
+                    select(webhooks.c.id).where(*conds).order_by(webhooks.c.id).limit(limit)
+                ).scalars()
+            )
+            out = BulkResult()
+            if len(ids) == limit:
+                out.remaining = self._count(conn, [*conds, webhooks.c.id > ids[-1]])
+                out.next_cursor = str(ids[-1]) if out.remaining else None
+        return out, ids
+
+    def _count(self, conn: Connection, conds: list[Any]) -> int:
+        return int(
+            conn.execute(select(func.count()).select_from(webhooks).where(*conds)).scalar_one()
+        )
+
+    def _reopen_expired(self, conn: Connection, rows: list[Any], now: int) -> None:
+        # O prazo novo depende da política de cada uma; quase todas usam a mesma.
+        by_policy: dict[str | None, list[int]] = {}
+        for row in rows:
+            by_policy.setdefault(row.policy, []).append(row.id)
+        for policy_json, ids in by_policy.items():
+            ttl = resolve(policy_json, self.settings).ttl_seconds
+            conn.execute(
+                update(webhooks)
+                .where(webhooks.c.id.in_(ids))
+                .values(
+                    status=PENDING,
+                    attempts=0,
+                    next_attempt_at=now,
+                    expires_at=now + ttl * 1000,
+                    paused_left_ms=None,
+                    finished_at=None,
+                    finish_reason=None,
+                    updated_at=now,
+                )
+            )
+        rules = self._rules(conn)
+        held = [r.id for r in rows if rules.paused(r.source_id, r.url)]
+        if held:
+            hold(conn, held, now)
+        conn.execute(
+            update(revisions)
+            .where(
+                revisions.c.webhook_id.in_([r.id for r in rows]),
+                revisions.c.message_id.in_([r.message_id for r in rows]),
+            )
+            .values(outcome=None)
+        )
 
     def cancel(self, key: str, actor: str | None = None) -> dict[str, Any]:
         with self.db.write() as conn:
@@ -1840,7 +1865,12 @@ class Repository:
             self.on_audit(action, count)
 
     def audit(
-        self, actor: str, action: str, target: str | None, count: int, note: str | None
+        self,
+        actor: str | None,
+        action: str,
+        target: str | None,
+        count: int,
+        note: str | None = None,
     ) -> None:
         """Registra uma ação feita fora das rotas da API (ex.: CLI, com ``actor="cli"``)."""
         with self.db.write() as conn:
@@ -1883,31 +1913,24 @@ class Repository:
         actor: str | None = None,
         note: str | None = None,
         dry_run: bool = False,
-    ) -> int:
+        cursor: int | None = None,
+    ) -> BulkResult:
         """Aborta as pendentes filtradas: viram ``cancelled`` com ``finish_reason=aborted``.
 
         Um envio já em trânsito não é desfeito, mas seu resultado é ignorado. Um PUT novo para
         a chave a reabre, como em qualquer cancelamento.
         """
         conds = [*self.filter_conditions(f), webhooks.c.status == PENDING]
+        out, chosen = self._bulk_ids(conds, limit, cursor, dry_run)
         if dry_run:
-            with self.db.read() as conn:
-                n = conn.execute(
-                    select(func.count()).select_from(
-                        select(webhooks.c.id).where(*conds).limit(limit).subquery()
-                    )
-                ).scalar_one()
-            return int(n)
-        total = 0
-        batch = self.settings.prune_batch
-        while total < limit:
+            return out
+        for chunk in batched(chosen, self.settings.prune_batch):
             with self.db.write() as conn:
                 now = self.clock.now_ms()
                 ids = (
                     conn.execute(
                         select(webhooks.c.id)
-                        .where(*conds)
-                        .limit(min(batch, limit - total))
+                        .where(webhooks.c.id.in_(chunk), *conds)
                         .with_for_update(skip_locked=True)
                     )
                     .scalars()
@@ -1931,14 +1954,9 @@ class Repository:
                         .where(revisions.c.webhook_id.in_(ids), revisions.c.outcome.is_(None))
                         .values(outcome="cancelled")
                     )
-            total += len(ids)
-            if len(ids) < batch:
-                break
-        with self.db.write() as conn:
-            self._audit(
-                conn, actor, "bulk_abort", filters_json(f), total, note, self.clock.now_ms()
-            )
-        return total
+            out.done += len(ids)
+        self.audit(actor, "bulk_abort", filters_json(f), out.done, note)
+        return out
 
     def export(
         self,

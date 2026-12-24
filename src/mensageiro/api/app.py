@@ -42,7 +42,7 @@ from ..bans import OPEN_PATHS
 from ..crypto import is_valid_secret
 from ..csvout import to_csv
 from ..db import current_revision, head_revision
-from ..destinations import DestinationBody, PauseBody
+from ..destinations import BulkDestinationsBody, BulkPauseBody, DestinationBody, PauseBody
 from ..diagnostics import markdown
 from ..errorclass import CLASSES
 from ..guard import host_problem
@@ -65,7 +65,7 @@ from ..repository import (
 from ..scope import source_id
 from ..sensitive import split as split_sensitive
 from ..services import Services
-from ..shares import RateLimiter, Shares, install_access_log_filter
+from ..shares import RateLimiter, Shares, Target, install_access_log_filter
 from ..sources import Application, Applications, Credential
 from ..spool import DB_ERRORS, DatabaseUnavailable
 from ..stats import REPORT_KINDS, TtlCache
@@ -298,6 +298,11 @@ class PutResponse(BaseModel):
 class NoteBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     note: str | None = Field(default=None, max_length=1000)
+
+
+class DestinationShareBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pattern: str = Field(min_length=1, max_length=500)
 
 
 class DestinationTestBody(BaseModel):
@@ -1503,23 +1508,32 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         who: Actor,
         limit: Annotated[int, Query(ge=1, le=100_000)] = 10_000,
         dry_run: bool = False,
+        cursor: Annotated[int | None, Query(ge=0)] = None,
     ) -> dict[str, Any]:
         """Antecipa as pendentes filtradas (ex.: ``?host=api.cliente.com`` após uma queda).
 
         Com ``status=expired`` (ou ``pending,expired``), reabre também as expiradas filtradas
         que ainda têm payload, com prazo novo; exige outro filtro além do status.
-        ``dry_run=true`` só conta.
+        ``dry_run=true`` só conta. Passou do ``limit``? ``remaining`` diz quantas faltam, e
+        ``cursor=<next_cursor>`` continua de onde parou. ``paused``: pendentes de destino pausado,
+        que esperam ele voltar.
         """
         if set(f.status) - {"pending", "expired"}:
             raise ServiceError("bulk retry só se aplica a status pending e expired")
         if "expired" in f.status:
             require_scope(replace(f, status=[]), False)
-        n = repo.retry_bulk(f, limit, actor=who, dry_run=dry_run)
+        r = repo.retry_bulk(f, limit, actor=who, dry_run=dry_run, cursor=cursor)
         if dry_run:
-            return {"dry_run": True, "matched": n}
-        if n:
+            matched = min(r.total, limit)
+            return {"dry_run": True, "matched": matched, "total": r.total, "paused": r.paused}
+        if r.done:
             notify_worker(retry_hosts=True)
-        return {"updated": n}
+        return {
+            "updated": r.done,
+            "paused": r.paused,
+            "remaining": r.remaining,
+            "next_cursor": r.next_cursor,
+        }
 
     @app.delete("/v1/webhooks/{key}", dependencies=admin, tags=["webhooks"])
     def cancel_webhook(key: KeyParam, who: Actor) -> dict[str, Any]:
@@ -1539,17 +1553,27 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         dry_run: bool = False,
         all: bool = False,
         limit: Annotated[int, Query(ge=1, le=100_000)] = 10_000,
+        cursor: Annotated[int | None, Query(ge=0)] = None,
     ) -> dict[str, Any]:
         """Aborta as pendentes filtradas (ex.: ``?user_id=42`` ou ``?url_prefix=https://x.com/``).
 
         ``dry_run=true`` só conta. Viram ``cancelled`` com ``finish_reason=aborted``; ``/retry``
-        reabre uma delas enquanto o payload existir.
+        reabre uma delas enquanto o payload existir. Passou do ``limit``? ``remaining`` diz quantas
+        faltam, e ``cursor=<next_cursor>`` continua.
         """
         require_scope(f, all)
         if f.status and f.status != ["pending"]:
             raise ServiceError("abort só se aplica a status pending")
-        n = repo.abort_bulk(f, limit, actor=who, note=body.note if body else None, dry_run=dry_run)
-        return {"dry_run": dry_run, "matched" if dry_run else "aborted": n}
+        note = body.note if body else None
+        r = repo.abort_bulk(f, limit, actor=who, note=note, dry_run=dry_run, cursor=cursor)
+        if dry_run:
+            return {"dry_run": True, "matched": min(r.total, limit), "total": r.total}
+        return {
+            "dry_run": False,
+            "aborted": r.done,
+            "remaining": r.remaining,
+            "next_cursor": r.next_cursor,
+        }
 
     def export_response(data: dict[str, Any], fmt: str) -> Response:
         if fmt == "json":
@@ -1893,6 +1917,24 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         notify_worker(retry_hosts=True)
         return data
 
+    @app.post("/v1/bulk/destinations/pause", dependencies=admin, tags=["destinos"])
+    def bulk_pause_destinations(
+        body: BulkPauseBody, who: Actor, response: Response
+    ) -> dict[str, Any]:
+        """Pausa vários destinos juntos, com o mesmo motivo e a mesma data de retorno. Em
+        ``patterns``, o destino que ainda não existe é cadastrado. Ou todos, ou nenhum."""
+        response.headers["cache-control"] = "no-store"
+        return {"items": registry.pause_many(body.ids, body.patterns, body, who)}
+
+    @app.post("/v1/bulk/destinations/resume", dependencies=admin, tags=["destinos"])
+    def bulk_resume_destinations(
+        body: BulkDestinationsBody, who: Actor, response: Response
+    ) -> dict[str, Any]:
+        response.headers["cache-control"] = "no-store"
+        items = registry.resume_many(body.ids, body.patterns, who)
+        notify_worker(retry_hosts=True)
+        return {"items": items}
+
     @app.post("/v1/destinations/{ident}/test", dependencies=admin, tags=["destinos"])
     async def test_destination(
         ident: int, who: Actor, body: DestinationTestBody | None = None
@@ -2227,15 +2269,16 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         """Cria (ou substitui) o link do painel deste ``user_id``. O anterior para na hora."""
         response.headers["cache-control"] = "no-store"
         data = shares.create(user_id, who)
-        shares.forget(user_id)
+        shares.forget(Target("user_id", user_id))
         data["path"] = f"/share/{data['token']}"
         data["url"] = share_url(request, data["token"])
         return data
 
     @app.get("/v1/shares", dependencies=auth, tags=["painel compartilhado"])
     def list_shares() -> dict[str, Any]:
-        """Clientes com link ativo (sem o token, que só aparece ao criar)."""
-        return {"items": shares.list()}
+        """Clientes (``items``) e destinos (``destinations``) com link ativo, sem o token, que
+        só aparece ao criar."""
+        return {"items": shares.list(), "destinations": shares.list_destinations()}
 
     @app.delete(
         "/v1/shares/{user_id}",
@@ -2245,7 +2288,35 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     )
     def revoke_share(user_id: UserIdParam, who: Actor) -> Response:
         shares.revoke(user_id, who)
-        shares.forget(user_id)
+        shares.forget(Target("user_id", user_id))
+        return Response(status_code=204)
+
+    @app.post(
+        "/v1/destination-shares",
+        dependencies=admin,
+        status_code=201,
+        tags=["painel compartilhado"],
+    )
+    def create_destination_share(
+        body: DestinationShareBody, request: Request, response: Response, who: Actor
+    ) -> dict[str, Any]:
+        """Cria (ou substitui) o link do painel de um destino: host, URL ou padrão com ``*``.
+        Mostra as entregas de **todos os clientes** para ele."""
+        response.headers["cache-control"] = "no-store"
+        data = shares.create_destination(body.pattern, who)
+        shares.forget(Target("destination", data["pattern"]))
+        data["path"] = f"/share/{data['token']}"
+        data["url"] = share_url(request, data["token"])
+        return data
+
+    @app.delete(
+        "/v1/destination-shares/{ident}",
+        dependencies=admin,
+        status_code=204,
+        tags=["painel compartilhado"],
+    )
+    def revoke_destination_share(ident: int, who: Actor) -> Response:
+        shares.revoke_destination(ident, who)
         return Response(status_code=204)
 
     @app.get("/share/{token}", include_in_schema=False, dependencies=share_limited)
@@ -2268,11 +2339,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     @app.get("/share/{token}/data", include_in_schema=False, dependencies=share_limited)
     def share_data(token: str, response: Response) -> dict[str, Any]:
-        user_id = shares.resolve(token)
-        if user_id is None:
+        target = shares.resolve(token)
+        if target is None:
             raise HTTPException(404, "link inválido ou revogado")
         response.headers.update(share_headers)
-        return shares.cached_view(user_id)
+        return shares.cached_view(target)
 
     # ------------------------------------------------------------ link de análise (D-74)
     analysis = services.analysis

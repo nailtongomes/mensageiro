@@ -235,6 +235,20 @@ share_links = Table(
     Column("last_used_at", BigInteger, nullable=True),
 )
 
+# Link de painel compartilhado por destino (D-84): um ativo por padrão; só o hash do token.
+destination_shares = Table(
+    "destination_shares",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_id", Integer, ForeignKey("sources.id"), nullable=False),
+    Column("pattern", String(500), nullable=False),
+    Column("token_hash", String(64), nullable=False, unique=True),
+    Column("created_at", BigInteger, nullable=False),
+    Column("created_by", String(64), nullable=False),
+    Column("last_used_at", BigInteger, nullable=True),
+    UniqueConstraint("source_id", "pattern", name="uq_destination_share_pattern"),
+)
+
 # IPs banidos por token inválido (D-51): valem até alguém remover (painel, API ou CLI).
 ip_bans = Table(
     "ip_bans",

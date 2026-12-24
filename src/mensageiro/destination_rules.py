@@ -6,18 +6,20 @@ transação. O cadastro (criar, pausar, retomar) fica em ``destinations.py``.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 from urllib.parse import urlsplit
 
-from sqlalchemy import Connection, or_, select
+from sqlalchemy import Connection, case, func, or_, select
 
-from .schema import destinations
+from .schema import destinations, webhooks
 
 _PATTERN = re.compile(r"(?:([a-z][a-z0-9+.-]*)://)?([^/?#]+)([/?][^#]*)?(?:#.*)?", re.I)
 _DEFAULT_PORTS = {"http": "80", "https": "443"}
@@ -50,6 +52,19 @@ def normalize_pattern(text: str) -> str:
     return (f"{scheme}://" if scheme else "") + host + path
 
 
+def _readable(host: str) -> str:
+    """Host com acentos na forma legível: ``xn--caf-dma.com.br`` e ``café.com.br`` são o mesmo."""
+    if host.isascii() and "xn--" not in host:
+        return host
+    labels = []
+    for label in host.split("."):
+        if label.startswith("xn--"):
+            with contextlib.suppress(UnicodeError):  # punycode inválido: compara como veio
+                label = label[4:].encode("ascii").decode("punycode")
+        labels.append(unicodedata.normalize("NFC", label))
+    return ".".join(labels)
+
+
 def _glob(text: str) -> re.Pattern[str]:
     """Só ``*`` é curinga: ``?`` e ``[`` são texto comum numa URL."""
     return re.compile(fnmatch.translate(text.replace("[", "[[]").replace("?", "[?]")))
@@ -62,7 +77,7 @@ class Matcher:
     port: bool  # o padrão informa a porta
     path: re.Pattern[str] | None
     query: bool  # o padrão informa a query
-    literal_host: str | None  # host sem curinga: dá para filtrar pelo índice
+    literal_host: str | None  # host sem curinga nem acento: dá para filtrar pelo índice
     weight: int  # caracteres fixos: o padrão mais específico vence
 
     def matches(self, url: str) -> bool:
@@ -71,11 +86,13 @@ class Matcher:
         if parts.scheme != self.scheme if self.scheme else parts.scheme not in ("http", "https"):
             return False
         # Host e caminho separados: o "*" do host nunca alcança o caminho de outro servidor.
-        host = parts.hostname or ""
+        host = _readable(parts.hostname or "")
         if ":" in host:
             host = f"[{host}]"
-        if self.port and parts.port:
-            host = f"{host}:{parts.port}"
+        # A URL gravada não traz a porta padrão: "x.com:443" vale para https://x.com/.
+        port = parts.port or _DEFAULT_PORTS.get(parts.scheme)
+        if self.port and port:
+            host = f"{host}:{port}"
         if not self.host.match(host):
             return False
         if self.path is None:
@@ -92,16 +109,87 @@ def matcher(pattern: str) -> Matcher:
     if not sep:
         scheme, rest = "", pattern
     host, slash, path = rest.partition("/")
-    has_port = re.search(r":(\d+|\*)$", host) is not None
+    host = host.removesuffix(":*")  # qualquer porta: o mesmo que não informar
+    has_port = re.search(r":\d+$", host) is not None
+    plain = "*" not in host and host.isascii() and "xn--" not in host
     return Matcher(
         scheme=scheme,
-        host=_glob(host),
+        host=_glob(_readable(host)),
         port=has_port,
         path=_glob(slash + path) if slash else None,
         query="?" in path,
-        literal_host=None if "*" in host else re.sub(r":\d+$", "", host).strip("[]"),
+        literal_host=re.sub(r":\d+$", "", host).strip("[]") if plain else None,
         weight=len(pattern.replace("*", "")),
     )
+
+
+def _host_only(pattern: str) -> Matcher:
+    """O mesmo padrão sem esquema, porta nem caminho."""
+    host = pattern.partition("://")[2] or pattern
+    return matcher(re.sub(r":(\d+|\*)$", "", host.partition("/")[0]))
+
+
+def _url_regex(pattern: str, sqlite: bool) -> str:
+    """Esquema, porta e caminho do padrão como expressão regular. O host já foi conferido em
+    ``url_conditions``. No SQLite quem avalia é o ``re`` do Python: cada trecho vai num grupo
+    atômico, senão um padrão com muitos ``*`` levaria minutos numa URL longa."""
+    scheme, sep, rest = pattern.partition("://")
+    if not sep:
+        scheme, rest = "https?", pattern
+    host, slash, path = rest.partition("/")
+    server = r"://([^/?]*@)?(\[[^]]*\]|[^/?@:]*)"
+    found = re.search(r":(\d+)$", host)
+    if found is None:
+        start = f"{scheme}{server}(:[0-9]+)?"
+    else:  # a porta padrão não aparece na URL gravada
+        options = [f"{scheme}{server}:{found[1]}"]
+        options += [
+            f"{name}{server}"
+            for name, port in _DEFAULT_PORTS.items()
+            if port == found[1] and scheme in (name, "https?")
+        ]
+        start = f"({'|'.join(options)})"
+    if not slash:
+        return f"^{start}/"
+    anything = ".*" if "?" in path else "[^?]*"
+    first, *middle = (re.escape(piece) for piece in path.split("*"))
+    if middle:
+        *middle, last = middle
+        wrap = f"(?>{anything}?{{}})" if sqlite else f"{anything}{{}}"
+        path = first + "".join(wrap.format(piece) for piece in middle) + anything + last
+    else:
+        path = first
+    return f"^{start}/{path}$" if "?" in rest else f"^{start}/{path}([?].*)?$"
+
+
+def url_conditions(conn: Connection, source: int, pattern: str, table: Any = webhooks) -> list[Any]:
+    """O padrão como filtro SQL sobre ``url_host`` e ``url``, com o mesmo resultado de
+    ``Matcher.matches``. Os hosts vêm primeiro: com eles, o índice reduz o que a expressão
+    regular confere."""
+    url, column, app = table.c.url, table.c.url_host, table.c.source_id
+    m, host = matcher(pattern), _host_only(pattern)
+    sqlite = conn.dialect.name == "sqlite"
+    conds: list[Any] = []
+    if m.literal_host:
+        conds.append(column == m.literal_host)
+    else:
+        known = {h: n for h, n in conn.execute(select(column, func.count()).group_by(column))}
+        name = {h: f"[{h}]" if ":" in h else h for h in known}
+        reached = [h for h in known if host.matches(f"https://{name[h]}/")]
+        rows = sum(known[h] for h in reached)
+        if sqlite and rows * 4 > sum(known.values()):
+            # Curinga que alcança boa parte do banco: pelos índices de host e de aplicação, o
+            # SQLite buscaria linha a linha. As expressões os tiram do plano.
+            column, app = column + "", app + 0
+        if len(reached) < len(known):
+            conds.append(column.in_(reached))
+    if m.scheme or m.port or m.path:
+        if m.query:  # o padrão com query compara "caminho?" quando a URL não tem query
+            url = case((url.like("%?%"), url), else_=url + "?")
+        conds.append(url.regexp_match(_url_regex(pattern, sqlite)))
+    else:
+        conds.append(url.like("http%"))  # test:// só quando pedido
+    return [app == source, *conds]
 
 
 @dataclass(frozen=True)
@@ -143,7 +231,7 @@ class Rules:
 
     def paused_hosts(self) -> list[str] | None:
         """Hosts alcançados pelas pausas, para filtrar pelo índice. ``None`` se algum padrão usa
-        ``*`` no host."""
+        ``*`` ou acento no host."""
         hosts = {matcher(r.pattern).literal_host for r in self._paused}
         return None if None in hosts else sorted(h for h in hosts if h)
 

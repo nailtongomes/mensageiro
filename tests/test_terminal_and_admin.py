@@ -170,11 +170,11 @@ def test_bulk_abort_by_user_requires_scope_counts_and_audits(client, repo, clock
     seed(client, repo, clock)
     assert client.post("/v1/bulk/abort").status_code == 400  # sem filtro: recusa
     r = client.post("/v1/bulk/abort?user_id=42&dry_run=true").json()
-    assert r == {"dry_run": True, "matched": 2}
+    assert r == {"dry_run": True, "matched": 2, "total": 2}
     assert client.get("/v1/webhooks/42:1").json()["status"] == "pending"
 
     r = client.post("/v1/bulk/abort?user_id=42", json={"note": "cliente pediu"}).json()
-    assert r == {"dry_run": False, "aborted": 2}
+    assert r == {"dry_run": False, "aborted": 2, "remaining": 0, "next_cursor": None}
     state = client.get("/v1/webhooks/42:1").json()
     assert (state["status"], state["finish_reason"], state["situation"]) == (
         "cancelled",
