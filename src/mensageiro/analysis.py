@@ -17,16 +17,20 @@ import base64
 import hashlib
 import hmac
 import logging
+from array import array
 from collections import Counter, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from functools import lru_cache
+from itertools import repeat
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, Connection, case, func, or_, select, true
 
 from . import __version__
 from .errorclass import error_class, error_class_expr
 from .policy import resolve
+from .repository import CANCELLED, DELIVERED, EXPIRED
 from .schema import attempts, audit_log, ignored, revisions, sources, webhooks
 from .scope import source_id
 from .stats import TtlCache, _percentile
@@ -52,13 +56,20 @@ EVENT_KINDS = ("tentativas", "revisoes", "chaves")
 _ALIAS_SIZE = {"destino": 8, "cliente": 8, "chave": 12}
 
 
-def _pct(values: list[float], *ps: float, digits: int = 1) -> dict[str, float | None]:
-    values.sort()
-    out: dict[str, float | None] = {"amostras": len(values)}
+def _pct(
+    values: Iterable[Any], *ps: float, digits: int = 1, conv: Callable[[Any], float] = float
+) -> dict[str, float | None]:
+    ordered = sorted(values)
+    out: dict[str, float | None] = {"amostras": len(ordered)}
     for p in ps:
-        v = _percentile(values, p)
-        out[f"p{round(p * 100)}"] = None if v is None else round(v, digits)
+        v = _percentile(ordered, p)
+        out[f"p{round(p * 100)}"] = None if v is None else round(conv(v), digits)
     return out
+
+
+def _numbers() -> array[int]:
+    """Lista compacta de inteiros: 8 bytes por amostra (D-84)."""
+    return array("q")
 
 
 def _iso(ms: int | None) -> str | None:
@@ -69,12 +80,32 @@ def _iso(ms: int | None) -> str | None:
     )
 
 
+@lru_cache(maxsize=64)
+def _day_name(day: int) -> str:
+    return _day(day * DAY_MS)
+
+
+@lru_cache(maxsize=256)
+def _hour_name(hour: int) -> str:
+    return _hour(hour * HOUR_MS)
+
+
 def _day(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, UTC).date().isoformat()
 
 
 def _hour(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, UTC).strftime("%Y-%m-%dT%H:00Z")
+
+
+def _seconds(ms: int) -> float:
+    return ms / 1000
+
+
+class _Load(NamedTuple):
+    per_key: array[int]  # revisões de cada chave
+    sizes: array[int]  # caracteres de cada payload
+    ignored_by: dict[str, int]
 
 
 class Analysis:
@@ -407,90 +438,63 @@ class Analysis:
             "attempt_retention_seconds": s.attempt_retention_seconds,
         }
 
+    @staticmethod
+    def _rows(conn: Connection, stmt: Any) -> Iterator[Any]:
+        """As linhas em páginas, sem guardar o resultado inteiro (no PostgreSQL, com cursor)."""
+        for page in conn.execute(stmt, execution_options={"yield_per": 2_000}).partitions():
+            yield from page
+
+    def _mine(self, conn: Connection) -> ColumnElement[bool]:
+        """Filtro da aplicação. Com uma só no SQLite, fica fora do índice (``+ 0``): por ele, a
+        consulta visitava todos os webhooks, não só os do período (D-83)."""
+        column: Any = webhooks.c.source_id
+        if self.db.is_sqlite and self.repo.only_source(conn):
+            column = column + 0
+        return cast("ColumnElement[bool]", column == source_id.get())
+
+    @staticmethod
+    def _load(
+        conn: Connection, mine: ColumnElement[bool], since: int, now: int, test_user: str | None
+    ) -> _Load:
+        not_test = or_(webhooks.c.user_id.is_(None), webhooks.c.user_id != test_user)
+        per_key = (
+            select(func.count().label("n"))
+            .select_from(revisions.join(webhooks, webhooks.c.id == revisions.c.webhook_id))
+            .where(
+                mine,
+                revisions.c.created_at >= since,
+                revisions.c.created_at < now,
+                not_test if test_user else true(),
+            )
+            .group_by(revisions.c.webhook_id)
+            .subquery()
+        )
+        sizes = (
+            select(func.length(webhooks.c.payload).label("n"))
+            .where(mine, webhooks.c.updated_at >= since, webhooks.c.payload.is_not(None))
+            .subquery()
+        )
+        out = _Load(_numbers(), _numbers(), {})
+        for values, t in ((out.per_key, per_key), (out.sizes, sizes)):
+            for n, count in conn.execute(select(t.c.n, func.count()).group_by(t.c.n)):
+                values.extend(repeat(n, count))
+        for reason, count in conn.execute(
+            select(ignored.c.reason, func.count())
+            .where(
+                ignored.c.source_id == source_id.get(),
+                ignored.c.last_seen_at >= since,
+                ignored.c.last_seen_at < now,
+            )
+            .group_by(ignored.c.reason)
+        ):
+            out.ignored_by[reason] = count
+        return out
+
     def _summary(
         self, days: int, end: int | None = None, *, historical: bool = False
     ) -> dict[str, Any]:
         now = self.clock.now_ms() + 1 if end is None else end
         since = now - days * DAY_MS
-        with self.db.read() as conn:
-            att = conn.execute(
-                select(
-                    attempts.c.webhook_id,
-                    attempts.c.revision,
-                    attempts.c.attempt,
-                    attempts.c.url_host,
-                    attempts.c.started_at,
-                    attempts.c.duration_ms,
-                    attempts.c.status_code,
-                    attempts.c.success,
-                    attempts.c.outcome,
-                    attempts.c.error,
-                    webhooks.c.user_id,
-                )
-                .select_from(attempts.join(webhooks, webhooks.c.id == attempts.c.webhook_id))
-                .where(
-                    webhooks.c.source_id == source_id.get(),
-                    attempts.c.started_at >= since,
-                    attempts.c.started_at < now,
-                )
-                .order_by(attempts.c.started_at)
-            ).all()
-            revs = conn.execute(
-                select(
-                    revisions.c.webhook_id,
-                    revisions.c.revision,
-                    revisions.c.kind,
-                    revisions.c.created_at,
-                    revisions.c.outcome,
-                    webhooks.c.user_id,
-                )
-                .select_from(revisions.join(webhooks, webhooks.c.id == revisions.c.webhook_id))
-                .where(
-                    webhooks.c.source_id == source_id.get(),
-                    revisions.c.created_at >= since,
-                    revisions.c.created_at < now,
-                )
-            ).all()
-            finished = conn.execute(
-                select(
-                    webhooks.c.finished_at,
-                    webhooks.c.status,
-                    webhooks.c.finish_reason,
-                    webhooks.c.user_id,
-                    webhooks.c.url_host,
-                ).where(
-                    webhooks.c.source_id == source_id.get(),
-                    webhooks.c.finished_at >= since,
-                    webhooks.c.finished_at < now,
-                )
-            ).all()
-            sizes = [
-                int(n)
-                for (n,) in conn.execute(
-                    select(func.length(webhooks.c.payload)).where(
-                        webhooks.c.source_id == source_id.get(),
-                        webhooks.c.updated_at >= since,
-                        webhooks.c.payload.is_not(None),
-                    )
-                )
-                if n is not None
-            ]
-            ignored_by: dict[str, int] = dict(
-                conn.execute(
-                    select(ignored.c.reason, func.count())
-                    .where(
-                        ignored.c.source_id == source_id.get(),
-                        ignored.c.last_seen_at >= since,
-                        ignored.c.last_seen_at < now,
-                    )
-                    .group_by(ignored.c.reason)
-                ).all()
-            )
-
-        created = {(r.webhook_id, r.revision): r.created_at for r in revs}
-        test_ids = {r.webhook_id for r in revs if self._is_test(r.user_id)}
-        test_ids |= {a.webhook_id for a in att if self._is_test(a.user_id)}
-
         day_rows: dict[str, dict[str, Any]] = defaultdict(
             lambda: {
                 "revisoes": 0,
@@ -501,8 +505,8 @@ class Analysis:
                 "entregues": 0,
                 "expiradas": 0,
                 "canceladas": 0,
-                "_lags": [],
-                "_dur": [],
+                "_lags": _numbers(),
+                "_dur": _numbers(),
                 "classes": Counter(),
             }
         )
@@ -517,96 +521,167 @@ class Analysis:
                 "primeiras": 0,
                 "classes": Counter(),
                 "http": Counter(),
-                "_dur": [],
-                "_lags": [],
-                "_tent_entrega": [],
+                "_dur": _numbers(),
+                "_lags": _numbers(),
+                "_tent_entrega": _numbers(),
                 "_run": None,
                 "_outages": [],
             }
         )
         clients: dict[str, dict[str, Any]] = defaultdict(
-            lambda: {"revisoes": 0, "entregues": 0, "falhas": 0, "expiradas": 0, "_lags": []}
+            lambda: {
+                "revisoes": 0,
+                "entregues": 0,
+                "falhas": 0,
+                "expiradas": 0,
+                "_lags": _numbers(),
+            }
         )
         recent_hours = now - 48 * HOUR_MS
 
-        for r in revs:
-            if r.webhook_id in test_ids:
-                continue
-            d = day_rows[_day(r.created_at)]
-            d["revisoes"] += 1
-            d["replays"] += r.kind == "replay"
-            per_minute[r.created_at // 60_000] += 1
-            if r.created_at >= recent_hours:
-                hours[_hour(r.created_at)]["revisoes"] += 1
-            clients[self.alias("cliente", r.user_id) or "(sem user_id)"]["revisoes"] += 1
+        # Um HMAC por destino e por cliente, não por linha.
+        client_of = lru_cache(maxsize=50_000)(
+            lambda user: self.alias("cliente", user) or "(sem user_id)"
+        )
+        host_of = lru_cache(maxsize=50_000)(lambda host: self.alias("destino", host) or "?")
+        test_user = self.settings.test_user_id if source_id.get() == 1 else None
+        superseded = extra = recovered = 0
 
-        extra = recovered = 0
-        for a in att:
-            if a.webhook_id in test_ids:
-                continue
-            if a.attempt > 1:
-                extra += 1
-                recovered += int(a.outcome == "delivered")
-            host = self.alias("destino", a.url_host) or "?"
-            client = self.alias("cliente", a.user_id) or "(sem user_id)"
-            d = day_rows[_day(a.started_at)]
-            h = hosts[host]
-            d["tentativas"] += 1
-            h["tentativas"] += 1
-            d["_dur"].append(a.duration_ms)
-            h["_dur"].append(a.duration_ms)
-            if a.attempt == 1:
-                h["primeiras"] += 1
-                h["primeira_ok"] += bool(a.success)
-            if a.status_code is not None:
-                h["http"][str(a.status_code)] += 1
-            if a.started_at >= recent_hours:
-                hours[_hour(a.started_at)]["tentativas"] += 1
-            if a.outcome == "superseded":
-                d["substituidas_em_voo"] += 1
-                continue
-            if a.success:
-                end = a.started_at + a.duration_ms
-                d["entregues"] += 1
-                h["entregues"] += 1
-                clients[client]["entregues"] += 1
-                h["_tent_entrega"].append(a.attempt)
-                rev_at = created.get((a.webhook_id, a.revision))
-                if rev_at is not None:
-                    lag = (end - rev_at) / 1000
-                    d["_lags"].append(lag)
-                    h["_lags"].append(lag)
-                    clients[client]["_lags"].append(lag)
-                if h["_run"] is not None:  # fim de um período fora
-                    first, count = h["_run"]
-                    h["_outages"].append({"falhas": count, "segundos": (end - first) / 1000})
-                    h["_run"] = None
-                continue
-            klass = error_class(a.status_code, a.error) or "outro"
-            d["falhas"] += 1
-            h["falhas"] += 1
-            clients[client]["falhas"] += 1
-            d["classes"][klass] += 1
-            h["classes"][klass] += 1
-            if a.started_at >= recent_hours:
-                hours[_hour(a.started_at)]["falhas"] += 1
-            first, count = h["_run"] or (a.started_at, 0)
-            h["_run"] = (first, count + 1)
+        # As linhas passam uma a uma e só ficam as contas (D-84). Carregar o período inteiro
+        # levava centenas de MB num banco grande, e o serviço se reciclava no meio.
+        with self.db.read() as conn:
+            mine = self._mine(conn)
+            for user, kind, at, outcome in self._rows(
+                conn,
+                select(
+                    webhooks.c.user_id,
+                    revisions.c.kind,
+                    revisions.c.created_at,
+                    revisions.c.outcome,
+                )
+                .select_from(revisions.join(webhooks, webhooks.c.id == revisions.c.webhook_id))
+                .where(
+                    mine,
+                    revisions.c.created_at >= since,
+                    revisions.c.created_at < now,
+                ),
+            ):
+                if user is not None and user == test_user:
+                    continue
+                d = day_rows[_day_name(at // DAY_MS)]
+                d["revisoes"] += 1
+                d["replays"] += kind == "replay"
+                per_minute[at // 60_000] += 1
+                if at >= recent_hours:
+                    hours[_hour_name(at // HOUR_MS)]["revisoes"] += 1
+                clients[client_of(user)]["revisoes"] += 1
+                superseded += outcome == "superseded"
 
-        for f in finished:
-            if self._is_test(f.user_id):
-                continue
-            d = day_rows[_day(f.finished_at)]
-            if f.status == "expired":
-                d["expiradas"] += 1
-                clients[self.alias("cliente", f.user_id) or "(sem user_id)"]["expiradas"] += 1
-            elif f.status == "cancelled":
-                d["canceladas"] += 1
+            created_at = (
+                select(func.max(revisions.c.created_at))
+                .where(
+                    revisions.c.webhook_id == attempts.c.webhook_id,
+                    revisions.c.revision == attempts.c.revision,
+                    revisions.c.created_at >= since,
+                    revisions.c.created_at < now,
+                )
+                .scalar_subquery()
+            )
+            for a in self._rows(
+                conn,
+                select(
+                    webhooks.c.user_id,
+                    attempts.c.url_host,
+                    attempts.c.attempt,
+                    attempts.c.started_at,
+                    attempts.c.duration_ms,
+                    attempts.c.status_code,
+                    attempts.c.success,
+                    attempts.c.outcome,
+                    case((attempts.c.success == 0, attempts.c.error)).label("error"),
+                    case((attempts.c.success == 1, created_at)).label("created_at"),
+                )
+                .select_from(attempts.join(webhooks, webhooks.c.id == attempts.c.webhook_id))
+                .where(
+                    mine,
+                    attempts.c.started_at >= since,
+                    attempts.c.started_at < now,
+                )
+                .order_by(attempts.c.started_at),
+            ):
+                user, host, number, at, took, status, success, outcome, error, rev_at = a
+                if user is not None and user == test_user:
+                    continue
+                if number > 1:
+                    extra += 1
+                    recovered += outcome == "delivered"
+                d = day_rows[_day_name(at // DAY_MS)]
+                h = hosts[host_of(host)]
+                d["tentativas"] += 1
+                h["tentativas"] += 1
+                d["_dur"].append(took)
+                h["_dur"].append(took)
+                if number == 1:
+                    h["primeiras"] += 1
+                    h["primeira_ok"] += bool(success)
+                if status is not None:
+                    h["http"][str(status)] += 1
+                if at >= recent_hours:
+                    hours[_hour_name(at // HOUR_MS)]["tentativas"] += 1
+                if outcome == "superseded":
+                    d["substituidas_em_voo"] += 1
+                    continue
+                c = clients[client_of(user)]
+                if success:
+                    end = at + took
+                    d["entregues"] += 1
+                    h["entregues"] += 1
+                    c["entregues"] += 1
+                    h["_tent_entrega"].append(number)
+                    if rev_at is not None:
+                        for row in (d, h, c):
+                            row["_lags"].append(end - rev_at)
+                    if h["_run"] is not None:  # fim de um período fora
+                        first, count = h["_run"]
+                        h["_outages"].append({"falhas": count, "segundos": (end - first) / 1000})
+                        h["_run"] = None
+                    continue
+                klass = error_class(status, error) or "outro"
+                d["falhas"] += 1
+                h["falhas"] += 1
+                c["falhas"] += 1
+                d["classes"][klass] += 1
+                h["classes"][klass] += 1
+                if at >= recent_hours:
+                    hours[_hour_name(at // HOUR_MS)]["falhas"] += 1
+                first, count = h["_run"] or (at, 0)
+                h["_run"] = (first, count + 1)
+
+            day = (webhooks.c.finished_at // DAY_MS).label("day")
+            for number, status, user, count in conn.execute(
+                select(day, webhooks.c.status, webhooks.c.user_id, func.count())
+                .where(
+                    mine,
+                    webhooks.c.status.in_((DELIVERED, EXPIRED, CANCELLED)),
+                    webhooks.c.finished_at >= since,
+                    webhooks.c.finished_at < now,
+                )
+                .group_by(day, webhooks.c.status, webhooks.c.user_id)
+            ):
+                if user is not None and user == test_user:
+                    continue
+                d = day_rows[_day_name(int(number))]
+                if status == "expired":
+                    d["expiradas"] += count
+                    clients[client_of(user)]["expiradas"] += count
+                elif status == "cancelled":
+                    d["canceladas"] += count
+            load = None if historical else self._load(conn, mine, since, now, test_user)
 
         def close_day(row: dict[str, Any]) -> dict[str, Any]:
             lags, dur = row.pop("_lags"), row.pop("_dur")
-            row["atraso_ate_entrega_s"] = _pct(lags, 0.5, 0.95, 0.99)
-            row["duracao_envio_ms"] = _pct(dur, 0.5, 0.95, digits=0)
+            row["atraso_ate_entrega_s"] = _pct(lags, 0.5, 0.95, 0.99, conv=_seconds)
+            row["duracao_envio_ms"] = _pct(dur, 0.5, 0.95, digits=0, conv=int)
             row["classes"] = dict(row["classes"].most_common())
             return row
 
@@ -631,10 +706,10 @@ class Analysis:
                     "acerto_na_primeira": round(h["primeira_ok"] / h["primeiras"], 4)
                     if h["primeiras"]
                     else None,
-                    "tentativas_por_entrega": _pct([float(t) for t in tries], 0.5, 0.95, digits=0)
+                    "tentativas_por_entrega": _pct(tries, 0.5, 0.95, digits=0)
                     | {"max": max(tries, default=None)},
-                    "atraso_ate_entrega_s": _pct(lags, 0.5, 0.95),
-                    "duracao_envio_ms": _pct(dur, 0.5, 0.95, digits=0),
+                    "atraso_ate_entrega_s": _pct(lags, 0.5, 0.95, conv=_seconds),
+                    "duracao_envio_ms": _pct(dur, 0.5, 0.95, digits=0, conv=int),
                     "classes": dict(h["classes"].most_common()),
                     "http": dict(h["http"].most_common(8)),
                     "periodos_fora": {
@@ -649,15 +724,13 @@ class Analysis:
             {
                 "cliente": name,
                 **{k: c[k] for k in ("revisoes", "entregues", "falhas", "expiradas")},
-                "atraso_ate_entrega_s": _pct(c["_lags"], 0.5, 0.95),
+                "atraso_ate_entrega_s": _pct(c["_lags"], 0.5, 0.95, conv=_seconds),
             }
             for name, c in clients.items()
         ]
         cli.sort(key=lambda x: (-x["falhas"], -x["revisoes"]))
-        minute_counts = [float(n) for n in per_minute.values()]
-        rev_per_key = Counter((r.webhook_id) for r in revs if r.webhook_id not in test_ids)
 
-        if historical:
+        if load is None:
             return {
                 "janela": {"dias": days, "desde": _iso(since), "ate": _iso(now)},
                 "por_dia": [close_day(day_rows[k]) for k in sorted(day_rows)],
@@ -727,21 +800,17 @@ class Analysis:
                 for k in sorted(hours)
             ],
             "carga": {
-                "revisoes_por_minuto": _pct(minute_counts, 0.5, 0.95, digits=0)
-                | {"max": int(max(minute_counts, default=0))},
-                "revisoes_por_chave": _pct(
-                    [float(n) for n in rev_per_key.values()], 0.5, 0.95, digits=0
-                )
-                | {"max": max(rev_per_key.values(), default=0)},
-                "revisoes_substituidas": sum(
-                    1 for r in revs if r.outcome == "superseded" and r.webhook_id not in test_ids
-                ),
-                "payload_caracteres": _pct([float(n) for n in sizes], 0.5, 0.95, digits=0)
-                | {"max": max(sizes, default=None)},
+                "revisoes_por_minuto": _pct(per_minute.values(), 0.5, 0.95, digits=0)
+                | {"max": max(per_minute.values(), default=0)},
+                "revisoes_por_chave": _pct(load.per_key, 0.5, 0.95, digits=0)
+                | {"max": max(load.per_key, default=0)},
+                "revisoes_substituidas": superseded,
+                "payload_caracteres": _pct(load.sizes, 0.5, 0.95, digits=0)
+                | {"max": max(load.sizes, default=None)},
             },
             "destinos": dests,
             "clientes": cli,
-            "ignorados_por_motivo": {k: int(v) for k, v in ignored_by.items()},
+            "ignorados_por_motivo": {k: int(v) for k, v in load.ignored_by.items()},
         }
 
     def _alert(self, a: Any) -> dict[str, Any]:

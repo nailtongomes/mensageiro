@@ -222,9 +222,74 @@ await p.click("#f-clear");
 await p.click('.tabs button[data-tab="destinations"]');
 await p.locator("#destinations button:has-text('Retomar')").click();
 await p.waitForSelector("#destinations td:has-text('ativo')");
-await p.locator("#destinations button:has-text('Remover')").click();
+// Lote (D-84): pausa pela aba Webhooks, com o destino filtrado e ainda sem cadastro.
+await p.click('.tabs button[data-tab="webhooks"]');
+await p.click("#a-pause");
+await p.waitForSelector("#toast:has-text('Filtre por host')");
+await p.evaluate(() => { document.getElementById("f-more").open = true; });
+const { items: [late] } = await (await fetch(base + "/v1/webhooks?status=pending&host=127.0.0.1&limit=1", { headers: { authorization: "Bearer " + token } })).json();
+const target = late.url.split("/").slice(0, 4).join("/");  // esquema, host e o primeiro trecho do caminho
+await p.fill("#f-url", target);
+await p.click("#f-apply");
+await p.click("#a-pause");
+await p.waitForSelector("#drawer[open] :text('todos os clientes')");
+await p.fill("#d-reason", "migração do cliente");
+await p.waitForTimeout(300);
+await p.screenshot({ path: `${out}/pausar-pelo-filtro.png` });
+await p.click("#d-pause");
+await p.waitForSelector("#toast:has-text('Destino pausado')");
+// Lote na aba Destinos: seleciona todos, pausa e retoma juntos; a seleção resiste à atualização.
+await p.click('.tabs button[data-tab="destinations"]');
+await p.waitForSelector(`#destinations td:has-text('${target}*')`);
+await p.check("#d-all");
+await Promise.all([p.waitForResponse((r) => r.url().endsWith("/v1/destinations")), p.click("#refresh")]);
+await p.waitForSelector("#d-selected:has-text('2 selecionado(s)')");
+await p.waitForTimeout(200);
+await p.evaluate(() => { document.getElementById("toast").hidePopover(); document.querySelector(".tabs").scrollIntoView({ block: "start" }); });
+await p.screenshot({ path: `${out}/destinos-lote.png` });
+await p.click("#d-pause-many");
+await p.click("#d-pause");
+await p.waitForSelector("#toast:has-text('2 destinos pausados')");
+await p.waitForFunction(() => document.querySelectorAll("#destinations .sit.warning").length === 2);
+// "Tentar pendentes agora" diz que o destino está pausado, em vez de só "0 antecipadas".
+await p.click('.tabs button[data-tab="webhooks"]');
+await p.click("#a-retry");
+await p.waitForSelector("#toast:has-text('de destino pausado')");
+await p.click("#a-resume");
+await p.waitForSelector("#toast:has-text('seguem paradas por outro cadastro')");
+await p.click('.tabs button[data-tab="destinations"]');
+await p.check("#d-all");
+await p.click("#d-resume-many");
+await p.waitForSelector("#toast:has-text('2 destinos retomados')");
+await p.waitForFunction(() => !document.querySelector("#destinations .sit.warning"));
+// Link compartilhado por destino: gera pelo filtro, abre sem token e aparece na aba de links.
+await p.click('.tabs button[data-tab="webhooks"]');
+await p.click("#a-share");
+await p.waitForSelector("#ask-text:has-text('todos os clientes')");
 await p.click("#ask-ok");
+const destinationLink = await p.locator("#drawer[open] pre").first().textContent();
+await p.click("#drawer-close");
+const outsider = await (await browser.newContext({ viewport: { width: 1280, height: 900 } })).newPage();
+await outsider.goto(destinationLink);
+await outsider.waitForSelector(`#who:has-text('destino ${target}*')`);
+await outsider.waitForSelector("#recent td.key");
+await outsider.screenshot({ path: `${out}/link-do-destino.png` });
+await outsider.context().close();
+await p.click('.tabs button[data-tab="shares"]');
+await p.waitForSelector(`#shares td:has-text('${target}*')`);
+await p.locator("#shares tr:has-text('127.0.0.1') button:has-text('Revogar')").click();
+await p.click("#ask-ok");
+await p.waitForSelector("#toast:has-text('Link revogado')");
+if ((await fetch(destinationLink)).status !== 404) errors.push("link de destino revogado ainda abre");
+await p.click('.tabs button[data-tab="destinations"]');
+for (let left = 2; left; left--) {
+  await p.waitForFunction((n) => document.querySelectorAll("#destinations input").length === n, left);
+  await p.locator("#destinations button:has-text('Remover')").first().click();
+  await p.click("#ask-ok");
+}
 await p.waitForSelector("#destinations td:has-text('Nenhum destino cadastrado')");
+await p.click('.tabs button[data-tab="webhooks"]');
+await p.click("#f-clear");
 
 // Tema manual: o botão alterna e fica guardado no navegador.
 await p.click("#theme");

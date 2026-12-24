@@ -52,9 +52,11 @@ def deliver(services, handler):
             run_maintenance=False,
         )
         task = asyncio.create_task(w.run())
+        idle = 0  # uma leitura só pode cair entre a reserva e o início do envio
         for _ in range(300):
             await asyncio.sleep(0.02)
-            if not services.repo.has_due() and not w.in_flight:
+            idle = 0 if services.repo.has_due() or w.in_flight else idle + 1
+            if idle == 5:
                 break
         w.stop()
         await task
@@ -416,7 +418,7 @@ def test_filter_by_status_code(client, services):
     assert keys(status_code="403,500") == ["b", "a"]
     assert "a" in client.get("/v1/webhooks", params={"status_code": 403, "format": "csv"}).text
     assert client.get("/v1/webhooks", params={"status_code": "abc"}).status_code == 400
-    assert client.post("/v1/bulk/retry", params={"status_code": 403}).json() == {"updated": 1}
+    assert client.post("/v1/bulk/retry", params={"status_code": 403}).json()["updated"] == 1
 
 
 def test_bulk_reopens_expired(client, services, clock):
@@ -431,11 +433,11 @@ def test_bulk_reopens_expired(client, services, clock):
     assert client.post("/v1/bulk/retry", params={"status": "expired"}).status_code == 400
     assert client.post("/v1/bulk/retry", params={"status": "delivered"}).status_code == 400
     # Sem pedir as expiradas, o lote segue só com as pendentes, como antes.
-    assert client.post("/v1/bulk/retry", params={"status_code": 403}).json() == {"updated": 0}
+    assert client.post("/v1/bulk/retry", params={"status_code": 403}).json()["updated"] == 0
     dry = client.post("/v1/bulk/retry", params=q | {"dry_run": True}).json()
-    assert dry == {"dry_run": True, "matched": 2} and repo.get("a")["status"] == "expired"
+    assert dry["total"] == dry["matched"] == 2 and repo.get("a")["status"] == "expired"
     before = repo.get("a")["message_id"]
-    assert client.post("/v1/bulk/retry", params=q).json() == {"updated": 2}
+    assert client.post("/v1/bulk/retry", params=q).json()["updated"] == 2
     a = repo.get("a")
     assert a["status"] == "pending" and a["attempts"] == 0 and a["message_id"] == before
     assert a["expires_at"] == clock.now_ms() + 7 * DAY * 1000

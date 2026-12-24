@@ -295,9 +295,14 @@ GET /v1/webhooks?user_id=42&status=pending&include_total=true&limit=1
 | Rota | Efeito |
 |---|---|
 | `POST /v1/webhooks/{key}/retry` | `pending`: tenta agora (sem nova revisão). `expired` ou `cancelled` (inclusive abortado e exportado): **reativa** a mesma revisão com o mesmo `message_id` e prazo novo, enquanto o payload existir. `delivered`: `409` (use `/replay`). |
-| `POST /v1/bulk/retry?<filtros>&limit=10000` | Antecipa para agora todas as pendentes filtradas (ex.: `host=...` depois que um destino voltou). Devolve `{"updated": n}`. No `serve`, este e o `/retry` de uma chave também tiram o destino do recuo ([D-72](decisoes.md)): ele é testado de novo na hora. Com `status=expired` (e outro filtro), **reabre** as expiradas que ainda têm payload, com prazo novo. `dry_run=true` só conta (`{"dry_run": true, "matched": n}`). |
+| `POST /v1/bulk/retry?<filtros>&limit=10000` | Antecipa para agora todas as pendentes filtradas (ex.: `host=...` depois que um destino voltou). Devolve `{"updated": n, "paused": p, "remaining": r, "next_cursor": c}`: `paused` são as pendentes de destino pausado, que esperam ele voltar. No `serve`, este e o `/retry` de uma chave também tiram o destino do recuo ([D-72](decisoes.md)): ele é testado de novo na hora. Com `status=expired` (e outro filtro), **reabre** as expiradas que ainda têm payload, com prazo novo. `dry_run=true` só conta: `total` é quantas casam, e `matched`, quantas uma chamada com esse `limit` altera. |
 | `POST /v1/webhooks/{key}/replay` | Só para `delivered`. Reenvia a revisão entregue com **novo** `message_id` e `x-mensageiro-replay-of-revision`, para o receptor não descartar como duplicata. Uma nova revisão que chegue antes descarta o replay. |
 | `DELETE /v1/webhooks/{key}` | `pending` vira `cancelled`. Um envio já em trânsito não é desfeito, mas seu resultado é ignorado. |
+
+Uma chamada em lote altera até `limit` (padrão 10.000, máximo 100.000). Se sobrar, `remaining` diz
+quantas faltam: repita com os mesmos filtros e `cursor=<next_cursor>` até `next_cursor` vir nulo. O
+cursor não volta às que já passaram, mesmo que tenham falhado de novo. O painel faz isso sozinho.
+Vale também para [abortar](#abortar-em-lote).
 
 Todas as ações desta seção e das seguintes são registradas na [auditoria](#auditoria).
 
@@ -323,6 +328,9 @@ recusados: são calculados a cada envio.
 | `*.cliente.com.br` | Qualquer subdomínio (não o próprio `cliente.com.br`) |
 | `sistema.cliente.com.br/cliente-a/*` | Só esse trecho do caminho |
 | `https://sistema.cliente.com.br/api/webhook` | Só essa URL, com qualquer query |
+| `sistema.cliente.com.br:8443` | Só essa porta. `:443` e `:80` valem para a URL sem porta, em `https` e `http` |
+
+Um domínio com acento vale igual nas duas formas (`café.com.br` e `xn--caf-dma.com.br`).
 
 Se dois padrões alcançam a mesma URL, valem os cabeçalhos do mais específico; os dois não se
 somam. Um nome igual ao de um cabeçalho do Mensageiro o substitui: não use os `webhook-*` se o
@@ -338,6 +346,21 @@ cliente confere a assinatura.
 | `POST /v1/destinations/{id}/resume` | Retoma: as pendentes saem agora, com o prazo que restava |
 | `POST /v1/destinations/{id}/test` | Envia um POST real de teste (`{"teste": true, ...}`) e devolve código e resposta. Usa a URL do webhook mais recente, ou `{"url": "..."}`. Não entra na fila nem no histórico |
 
+Vários destinos de uma vez, com o mesmo motivo e a mesma data de retorno:
+
+```http
+POST /v1/bulk/destinations/pause
+{"ids": [3, 7], "patterns": ["api.cliente.com.br"], "reason": "manutenção", "until": 1798200000000}
+
+POST /v1/bulk/destinations/resume
+{"ids": [3, 7], "patterns": ["api.cliente.com.br"]}
+```
+
+Informe `ids`, `patterns` ou os dois, até 500 de cada. Na pausa, um padrão ainda não cadastrado é
+cadastrado sem cabeçalhos; na retomada, `404`. É tudo ou nada: se um item não existe, nenhum muda.
+A resposta traz `items`, no formato da lista. Uma URL alcançada por dois cadastros pausados só
+volta quando os dois forem retomados.
+
 Durante a pausa, o `PUT` continua respondendo `201`; a pendente aparece com `"paused": true` e
 sem `next_attempt_at` nem `expires_at`, e `/retry` nela responde `409`. Reabrir uma expirada ou
 cancelada e reenviar uma entregue funcionam, mas elas também esperam a retomada.
@@ -345,11 +368,11 @@ cancelada e reenviar uma entregue funcionam, mas elas também esperam a retomada
 ## Abortar em lote
 
 ```http
-POST /v1/bulk/abort?user_id=42&dry_run=true      → {"dry_run": true, "matched": 12}
+POST /v1/bulk/abort?user_id=42&dry_run=true      → {"dry_run": true, "matched": 12, "total": 12}
 POST /v1/bulk/abort?url_prefix=https://api.cliente.com/hooks
 Content-Type: application/json
 
-{"note": "cliente desativou a integração"}       → {"dry_run": false, "aborted": 12}
+{"note": "cliente desativou a integração"}       → {"dry_run": false, "aborted": 12, "remaining": 0, "next_cursor": null}
 ```
 
 Aceita os filtros da listagem (`user_id`, `url_prefix`, `host`, `key_prefix`, `event`,
@@ -443,17 +466,19 @@ pelo painel ou pela linha de comando: `retry`, `replay`, `cancel`, `bulk_retry`,
 `test_run`, `version_tie` (empate resolvido pelo serviço, ator `origem`, [D-46](decisoes.md)) e, da CLI (D-29), `maintenance`, `reencrypt_secrets` e `test_run`. Cada item traz `at`, `actor` (impressão digital do token, nunca o token, ou
 `cli`), `target` (chave, id ou filtros em JSON), `count` e `note`. Aceita `format=csv`.
 
-## Painel compartilhado por cliente
+## Painel compartilhado por cliente ou destino
 
-Um link único por `user_id`, sem token, para o cliente acompanhar as próprias entregas ou
-incorporar num iframe do painel interno ([D-44](decisoes.md)).
+Um link único, sem token, para acompanhar as entregas ou incorporar num iframe do painel interno:
+por `user_id` ([D-44](decisoes.md)) ou por destino ([D-84](decisoes.md)).
 
 | Rota | Token | Efeito |
 |---|---|---|
 | `POST /v1/shares/{user_id}` | completo | Cria o link; se já existe, **substitui** (o anterior para na hora). Responde `201` com `url`, `path`, `token`, `created_at` e `replaced`. O token só aparece nesta resposta. |
-| `GET /v1/shares` | qualquer | Clientes com link ativo: `user_id`, `created_at`, `created_by`, `last_used_at` (sem o token). |
+| `GET /v1/shares` | qualquer | Links ativos, sem o token. `items`: `user_id`, `created_at`, `created_by`, `last_used_at`. `destinations`: o mesmo, com `id` e `pattern` no lugar de `user_id`. |
 | `DELETE /v1/shares/{user_id}` | completo | Revoga (`204`); `404` se não há link. |
-| `GET /share/{token}` | nenhum | Página do painel do cliente (HTML). `404` com link inválido, substituído ou revogado. |
+| `POST /v1/destination-shares` | completo | O link de um destino. Corpo: `{"pattern": "sistema.cliente.com.br"}`, com os mesmos padrões de [Destinos](#destinos-cabeçalhos-adicionais-e-pausa) e sem precisar cadastrar. Mesma resposta, com `id` e `pattern`. |
+| `DELETE /v1/destination-shares/{id}` | completo | Revoga o link do destino. |
+| `GET /share/{token}` | nenhum | Página do painel (HTML). `404` com link inválido, substituído ou revogado. |
 | `GET /share/{token}/data` | nenhum | Os dados da página em JSON. |
 
 ```bash
@@ -465,19 +490,22 @@ curl -X POST -H "Authorization: Bearer $TOKEN" https://mensageiro.exemplo.com/v1
 <iframe src="https://mensageiro.exemplo.com/share/shr_...?atualizar=60" style="width:100%;height:720px;border:0"></iframe>
 ```
 
-A página mostra, para aquele `user_id` (últimas 24 h): entregues, aguardando, em retentativa,
+O link do destino mostra os pedidos de **todos os clientes** para ele, com a chave de cada um. Se a
+chave identifica o cliente, quem recebe o link vê isso. A query do padrão não aparece na página.
+
+A página mostra, para aquele cliente ou destino (últimas 24 h): entregues, aguardando, em retentativa,
 expirados, taxa de falha das tentativas, tempo até entregar (p95) e o pendente mais antigo; a
 lista "precisam de atenção" (em retentativa ou expirados) e as 50 chaves mais recentes, com
 situação, evento, tentativas, último retorno e o **host** do destino. Nunca mostra payload, URL
 completa, cabeçalhos nem secrets, e não tem ações; no último retorno, URLs aparecem sem query
 nem usuário/senha (`?***`). Atualiza sozinha a cada 60 s (`?atualizar=120` muda; mínimo 10) e
 segue o tema do sistema (`?tema=escuro` ou `?tema=claro`). Os dados ficam em cache por até 5 min
-por cliente (`MENSAGEIRO_SHARE_VIEW_CACHE_SECONDS`); revogar vale na hora. Cada IP faz até 120
+por link (`MENSAGEIRO_SHARE_VIEW_CACHE_SECONDS`); revogar vale na hora. Cada IP faz até 120
 requisições por minuto em `/share/*` (`MENSAGEIRO_SHARE_RATE_LIMIT_PER_MINUTE`), depois `429`
 com `Retry-After` ([D-48](decisoes.md)).
 
-No painel interno: filtre por `user_id` e use **Compartilhar painel deste cliente…**, ou a aba
-**Links compartilhados** (gerar, gerar de novo, revogar).
+No painel interno: filtre por `user_id`, ou por host ou URL de destino, e use **Compartilhar
+painel…**, ou a aba **Links compartilhados** (gerar, gerar de novo, revogar).
 
 - Quem pode incorporar: `MENSAGEIRO_SHARE_FRAME_ANCESTORS` (padrão `*`; ex.:
   `https://painel.cliente.com`; `'none'` proíbe iframe).
@@ -544,7 +572,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.14.1 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.15.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -749,7 +777,7 @@ as entregas aceitas e os links compartilhados. Revogue os links separadamente se
 
 - `publisher` aceita PUT, lote, validação e as consultas do leitor da aplicação.
   Não cria, lista ou revoga links (`POST /v1/shares/{user_id}`, `GET /v1/shares`,
-  `DELETE /v1/shares/{user_id}`), não executa `POST /v1/smoke` e não lê
+  `DELETE /v1/shares/{user_id}` e `/v1/destination-shares`), não executa `POST /v1/smoke` e não lê
   `GET /v1/webhooks/{key}/secret`. Essas operações retornam 403 e exigem token global
   administrativo de `MENSAGEIRO_API_TOKENS`. Também não administra aplicações ou tokens.
   O smoke padrão sem URL aceita também token global só de leitura, conforme a seção de smoke.

@@ -451,8 +451,15 @@ class Stats:
         ``status_code`` (último HTTP), ``finish_reason``, ``error_class`` (classe do último
         erro, D-74) ou ``label:<nome>``."""
         now = self.clock.now_ms()
-        conds = self.repo.filter_conditions(f, scoped=scoped)
+        # Sem filtro, a conta lê a tabela inteira de qualquer jeito. O SQLite preferia ir pelo
+        # índice da aplicação, ou do grupo, e buscava linha a linha: o dobro do tempo (D-84).
+        everything = False
+        if scoped and f.is_empty() and self.db.is_sqlite:
+            with self.db.read() as conn:
+                everything = self.repo.only_source(conn)
+        conds = [] if everything else self.repo.filter_conditions(f, scoped=scoped)
         source: Any = webhooks
+        dim: Any
         if by == "host":
             dim = webhooks.c.url_host
         elif by == "event":
@@ -482,6 +489,9 @@ class Stats:
             )
         if sort not in GROUP_SORTS:
             raise ValueError(f"sort deve ser um de {', '.join(GROUP_SORTS)}")
+
+        if everything and not by.startswith("label:"):
+            dim = func.coalesce(dim, None)  # a expressão tira o índice do grupo do plano
 
         # Subconsulta com a dimensão já calculada: o GROUP BY usa só a coluna resultante (o
         # PostgreSQL recusa agrupar por uma expressão com parâmetros repetidos).

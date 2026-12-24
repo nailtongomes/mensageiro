@@ -38,8 +38,9 @@ estava pendente quando chegou `entregue`, só `entregue` é entregue.
   (`POST /v1/webhooks:batch`) para transições em massa, com resultado por item.
 - **Campos protegidos:** `sensitive_paths` guarda valores como códigos de verificação e CPF
   cifrados e mascarados em toda leitura; o destino recebe o valor real.
-- **Painel compartilhado por cliente:** um link único por `user_id`, substituível e revogável,
-  só leitura e sem payload, para o cliente acompanhar as entregas ou incorporar num iframe.
+- **Painel compartilhado por cliente ou destino:** um link único por `user_id` ou por destino,
+  substituível e revogável, só leitura e sem payload, para acompanhar as entregas ou incorporar
+  num iframe.
 - **Diagnóstico com IA:** um link de análise por dia, público e anonimizado (opt-in), para
   colar numa IA ou rodar o `scripts/backtest.py` com os dados de produção; troca na hora e cada
   acesso fica auditado.
@@ -64,7 +65,7 @@ Demo com dados fictícios, sem rede e sem configurar nada (painel em
 `http://localhost:8080/dashboard`, token `demo`):
 
 ```bash
-docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.14.1 demo
+docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.15.0 demo
 ```
 
 Com o [`compose.yaml`](compose.yaml) de exemplo (mensageiro + receptor de demonstração):
@@ -81,7 +82,7 @@ TOKEN=$(openssl rand -hex 32)
 docker run -d --name mensageiro -p 127.0.0.1:8080:8080 \
   -e MENSAGEIRO_API_TOKENS="$TOKEN" \
   -v mensageiro-data:/data \
-  ghcr.io/nailtongomes/mensageiro:1.14.1 serve
+  ghcr.io/nailtongomes/mensageiro:1.15.0 serve
 ```
 
 A porta fica só em `127.0.0.1`. Em produção, ponha o proxy reverso na frente (os compose de

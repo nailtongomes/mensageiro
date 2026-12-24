@@ -181,7 +181,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `TEST_RETENTION_SECONDS` | `86400` | Retenção curta do `user_id` de teste: o que terminou é apagado |
 | `TEST_CANARY_INTERVAL` | `0` (desligado) | Canário: um `test://ok` a cada N segundos; use ≥ `MAINTENANCE_INTERVAL` |
 | `TEST_CANARY_MAX_SECONDS` | `120` | Alerta `canary` se o canário não for entregue nesse tempo |
-| `SHARE_VIEW_CACHE_SECONDS` | `300` | Cache da visão do link compartilhado por `user_id` |
+| `SHARE_VIEW_CACHE_SECONDS` | `300` | Cache da visão do link compartilhado, por cliente ou destino |
 | `SHARE_RATE_LIMIT_PER_MINUTE` | `120` | Requisições por IP e minuto em `/share/*` e `/analysis/*` (`0` desliga) |
 | `ANALYSIS_LINK` | `false` | Link de análise diário e anonimizado para diagnóstico ([D-74](decisoes.md)) |
 | `ANALYSIS_LINK_MAX_IPS` | `3` | IPs distintos por dia no link de análise antes do alerta `analysis_link_misuse` |
@@ -384,7 +384,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.14.1 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.15.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -553,7 +553,7 @@ Rodar antes e depois de um deploy dá uma linha de base para pegar regressão: c
 | `delivery_lag` ou vencidos aguardando crescendo | Indicadores; card Workers (em trânsito) | Destino lento ocupa vagas: veja **Destinos degradados** e o grupo `por destino`. Sem destino culpado, CPU ou disco do servidor |
 | `destination_failing:<host>` | Grupo `por classe do último erro` com filtro do host | `http_5xx`/`timeout`: o destino está fora, espere ou fale com o cliente. `dns`/`tls`: domínio ou certificado do cliente. `http_4xx`: URL ou payload; avise o cliente pelo relatório de falhas |
 | Entregas com `401` ou `403` | Filtro por código HTTP; resposta do destino no detalhe | Confirme com o cliente o nome e o valor do cabeçalho e cadastre na aba **Destinos**: as pendentes saem na hora. As que expiraram voltam com **Reenviar expirados**. Se a resposta é de um firewall, o cliente precisa liberar o IP do servidor |
-| Cliente em manutenção | Aba **Destinos** | **Pausar**: os pedidos esperam sem gastar prazo. Marque a data de retorno para não esquecer |
+| Cliente em manutenção | Aba **Destinos**, ou **Pausar destino…** com o host no filtro | **Pausar**, um ou vários: os pedidos esperam sem gastar prazo. Marque a data de retorno para não esquecer |
 | `expired_recently` | Relatório de falhas (CSV, coluna `error_class`) | Avalie e use **Tentar agora** ou `/retry` se ainda fizer sentido |
 | `disk_low` | `GET /v1/stats/summary` (`db_size_bytes`), `/data/backup` | Confira a retenção e as cópias antigas; o checkpoint do WAL roda na manutenção |
 | `ip_banned` ou `auth_failures` | Aba **Bloqueios** | Token velho em alguma integração ou varredura. Remova o banimento só se for seu |

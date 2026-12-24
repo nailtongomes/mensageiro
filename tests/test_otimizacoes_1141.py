@@ -142,7 +142,7 @@ def test_actions_answer_paused(client, services, clock):
         r = client.post(f"/v1/webhooks/{key}/{action}").json()
         assert r["paused"] is True and r["next_attempt_at"] is None, key
     q = {"status": "expired", "host": HOST}
-    assert client.post("/v1/bulk/retry", params=q).json() == {"updated": 1}
+    assert client.post("/v1/bulk/retry", params=q).json()["updated"] == 1
     assert repo.get("expirada")["paused"] is True
     assert repo.claim(10) == []
     client.post(f"/v1/destinations/{ident}/resume")
