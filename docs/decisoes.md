@@ -1006,3 +1006,35 @@ diagnóstico agrupa todas as origens e cada alteração na fila teria mais um í
 independente dos publicadores. Apenas rotas explicitamente permitidas recebem seu escopo.
 O primeiro cliente MCP é um processo STDIO opcional com SDK isolado e destino fixo.
 O [plano de supervisão](supervisao.md) registra entregas, limites e próximas etapas.
+
+## Destinos: cabeçalhos adicionais e pausa (versão 1.14.0)
+
+**D-82. O operador cadastra o destino; sem cadastro, nada muda.** Alguns clientes exigem uma
+chave combinada num cabeçalho e respondem `403` sem ela. A origem não precisa saber disso: o
+cadastro fica no Mensageiro, por aplicação (D-79), na aba **Destinos** ou em `/v1/destinations`.
+
+- **Padrão de URL com `*`.** Host (`sistema.cliente.com`), host e caminho
+  (`sistema.cliente.com/cliente-a/*`) ou URL inteira. Sem caminho, vale para o host todo. Host e
+  caminho são comparados separados: `*.cliente.com` não alcança `https://outro.com/x.cliente.com`.
+  Se dois cadastros alcançam a mesma URL, valem os cabeçalhos do mais específico (mais caracteres
+  fixos). `test://` (D-45) só entra num padrão que comece com `test://`.
+- **Até 3 cabeçalhos, somados aos do Mensageiro.** O valor cadastrado vai como está. Se o nome
+  coincide com um cabeçalho do Mensageiro, vale o cadastrado, uma vez só; um `Authorization`
+  cadastrado vale mais que o `usuario:senha@` da URL. Entram também na exportação (D-17), que
+  promete requisições prontas.
+- **Ao salvar, as pendentes alcançadas são antecipadas.** Sem isso, uma entrega recusada com `403`
+  esperaria até 6 h pela próxima tentativa para levar a chave.
+- **Os valores ficam em texto puro no banco e no painel**, por escolha do operador: é ele quem
+  combina o valor com o cliente e precisa consultá-lo. Só o token completo os lê (D-28), e a
+  auditoria (D-18) registra só os nomes. Quem tem o banco ou o backup lê os valores.
+- **Pausa manual.** Complementa D-09, que segue sem pausa *automática*. As pendentes saem da fila
+  (`next_attempt_at` e `expires_at` nulos) e o prazo que restava fica guardado: a pausa não gasta
+  prazo. Pedidos novos continuam aceitos (D-03) e são segurados. Um envio já reservado termina.
+  Ao retomar (à mão ou na data marcada), voltam com o prazo que restava, no mínimo 1 minuto.
+- **Por que guardar na linha e não filtrar na reserva:** a consulta da reserva fica igual para
+  quem não pausa nada, e milhares de pausadas não ficam na frente dela.
+- **Alertas.** Pausadas ficam fora de `stuck_pending`, `delivery_lag`, `expiring_soon`,
+  `destination_failing` e `client_failing`; `destination_paused` avisa depois de 24 h.
+  `destination_failing` diz quando a recusa é `401` ou `403`, e aponta o cadastro.
+- **Lote de expiradas.** `POST /v1/bulk/retry` aceita `status=expired`, com outro filtro (D-16).
+  Sem pedir, continua só com as pendentes.

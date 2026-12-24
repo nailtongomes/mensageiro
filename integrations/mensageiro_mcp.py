@@ -15,7 +15,7 @@ from mcp.types import ToolAnnotations
 
 server = FastMCP("Mensageiro")
 # FastMCP 1.30 não expõe version no construtor. O script também funciona fora do repo.
-server._mcp_server.version = "1.13.0"
+server._mcp_server.version = "1.14.0"
 READ_ONLY = ToolAnnotations(readOnlyHint=True)
 
 

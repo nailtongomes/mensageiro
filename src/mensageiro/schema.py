@@ -51,6 +51,23 @@ source_tokens = Table(
 )
 
 
+# Destinos (D-82): cabeçalhos adicionais e pausa por padrão de URL, em cada aplicação.
+destinations = Table(
+    "destinations",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("source_id", Integer, ForeignKey("sources.id"), nullable=False),
+    Column("pattern", String(500), nullable=False),
+    Column("headers", Text, nullable=False, server_default="[]"),  # JSON: [{name, value}]
+    Column("paused_at", BigInteger),
+    Column("paused_until", BigInteger),
+    Column("pause_reason", String(500)),
+    Column("created_at", BigInteger, nullable=False),
+    Column("updated_at", BigInteger, nullable=False),
+    UniqueConstraint("source_id", "pattern", name="uq_destination_pattern"),
+)
+
+
 # Uma linha por chave: estado atual da solicitação.
 webhooks = Table(
     "webhooks",
@@ -94,6 +111,9 @@ webhooks = Table(
     Column("compacted", Integer, nullable=False, default=0),
     # 1 = a revisão atual é um estado terminal da origem: a chave fica fechada para novos PUTs.
     Column("terminal", Integer, nullable=False, default=0),
+    # Destino pausado (D-82): prazo que restava ao parar. Enquanto preenchido, next_attempt_at e
+    # expires_at ficam NULL: a pendente sai da fila e o prazo não corre.
+    Column("paused_left_ms", BigInteger, nullable=True),
 )
 Index("ix_webhooks_due", webhooks.c.status, webhooks.c.next_attempt_at)
 Index("ix_webhooks_finished", webhooks.c.status, webhooks.c.finished_at)

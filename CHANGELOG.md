@@ -11,6 +11,35 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.14.0] - 2026-12-24
+
+Cabeçalhos adicionais e pausa por destino (D-82). Sem cadastro, os envios não mudam.
+
+### Adicionado
+
+- **Aba Destinos** e `/v1/destinations`: até 3 cabeçalhos por destino, para o cliente que exige
+  uma chave. O destino é um host ou URL, com `*` como curinga. Ao salvar, as pendentes alcançadas
+  saem na hora com os cabeçalhos.
+- **Testar destino:** envia um POST real de teste e mostra o código e a resposta.
+- **Pausar e retomar** um destino, com motivo e data de retorno opcionais. Pedidos novos seguem
+  aceitos, e o prazo de entrega não corre durante a pausa.
+- Filtro por código HTTP (`status_code=403`) na lista, no CSV, nos grupos e nas ações em lote.
+- **Reenviar expirados** em lote (`POST /v1/bulk/retry?status=expired&...`), com contagem antes
+  (`dry_run=true`).
+- Alerta `destination_paused` depois de 24 h de pausa (`ALERT_DESTINATION_PAUSED_SECONDS`).
+- `paused` em cada webhook e em `pending` do resumo.
+
+### Alterado
+
+- `destination_failing` diz quando o destino recusou a credencial (401 ou 403) e leva ao cadastro.
+- Pendentes de destino pausado ficam fora dos alertas de atraso, falha e prazo.
+
+### Atualização
+
+- Migração 0011 aditiva: tabela `destinations` e coluna `paused_left_ms` em `webhooks`. Atualize
+  API e workers juntos; um worker antigo ignora cabeçalhos e pausas.
+- Os valores dos cabeçalhos ficam em texto puro no banco e nos backups.
+
 ## [1.13.0] - 2026-12-20
 
 ### Corrigido

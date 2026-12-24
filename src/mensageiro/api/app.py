@@ -12,7 +12,7 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import resources
 from typing import Annotated, Any, Literal
 from urllib.parse import urlencode, urlsplit
@@ -42,6 +42,7 @@ from ..bans import OPEN_PATHS
 from ..crypto import is_valid_secret
 from ..csvout import to_csv
 from ..db import current_revision, head_revision
+from ..destinations import DestinationBody, PauseBody
 from ..diagnostics import markdown
 from ..errorclass import CLASSES
 from ..guard import host_problem
@@ -297,6 +298,17 @@ class PutResponse(BaseModel):
 class NoteBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     note: str | None = Field(default=None, max_length=1000)
+
+
+class DestinationTestBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # Padrão: a URL do webhook mais recente que o destino alcança.
+    url: str | None = Field(default=None, min_length=1, max_length=2048)
+
+    @field_validator("url")
+    @classmethod
+    def _url_text(cls, value: str | None) -> str | None:
+        return None if value is None else url_text(value)
 
 
 class RotateBody(BaseModel):
@@ -668,6 +680,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     )
     # Chamado pelo servidor (cli) assim que chega o SIGTERM/SIGINT, antes da espera das conexões.
     app.state.begin_shutdown = begin_shutdown_threadsafe
+    app.state.probe_transport = None  # transporte do teste de destino (os testes trocam)
 
     def recycle_blocker() -> str | None:
         """Motivo para adiar a reciclagem do processo (D-71). Com o banco fora, o processo novo
@@ -1401,6 +1414,13 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         terminal: bool | None = None,
         finished_after: int | None = None,
         finished_before: int | None = None,
+        status_code: Annotated[
+            list[str] | None,
+            Query(description="último código HTTP; repetível ou por vírgula (ex.: 401,403)"),
+        ] = None,
+        paused: Annotated[
+            bool | None, Query(description="pendentes de destino pausado (true) ou as demais")
+        ] = None,
     ) -> Filters:
         statuses = _csv_values(status)
         bad = [s for s in statuses if s not in STATUSES]
@@ -1410,6 +1430,10 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         bad = [s for s in situations if s not in SITUATIONS]
         if bad:
             raise ServiceError(f"situation inválida: {', '.join(bad)}")
+        codes = _csv_values(status_code)
+        bad = [c for c in codes if not re.fullmatch(r"[1-5][0-9]{2}", c)]
+        if bad:
+            raise ServiceError(f"status_code inválido: {', '.join(bad)}; use de 100 a 599")
         label_map: dict[str, str] = {}
         for item in label or []:
             name, sep, value = item.partition(":")
@@ -1436,6 +1460,8 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             terminal=terminal,
             finished_after=finished_after,
             finished_before=finished_before,
+            status_code=[int(c) for c in codes],
+            paused=paused,
         )
 
     @app.get("/v1/webhooks", dependencies=auth, tags=["webhooks"])
@@ -1476,14 +1502,24 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         f: Annotated[Filters, Depends(filters_dep)],
         who: Actor,
         limit: Annotated[int, Query(ge=1, le=100_000)] = 10_000,
-    ) -> dict[str, int]:
-        """Antecipa as pendentes filtradas (ex.: ``?host=api.cliente.com`` após uma queda)."""
-        if f.status and f.status != ["pending"]:
-            raise ServiceError("bulk retry só se aplica a status pending")
-        updated = repo.retry_bulk(f, limit, actor=who)
-        if updated:
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Antecipa as pendentes filtradas (ex.: ``?host=api.cliente.com`` após uma queda).
+
+        Com ``status=expired`` (ou ``pending,expired``), reabre também as expiradas filtradas
+        que ainda têm payload, com prazo novo; exige outro filtro além do status.
+        ``dry_run=true`` só conta.
+        """
+        if set(f.status) - {"pending", "expired"}:
+            raise ServiceError("bulk retry só se aplica a status pending e expired")
+        if "expired" in f.status:
+            require_scope(replace(f, status=[]), False)
+        n = repo.retry_bulk(f, limit, actor=who, dry_run=dry_run)
+        if dry_run:
+            return {"dry_run": True, "matched": n}
+        if n:
             notify_worker(retry_hosts=True)
-        return {"updated": updated}
+        return {"updated": n}
 
     @app.delete("/v1/webhooks/{key}", dependencies=admin, tags=["webhooks"])
     def cancel_webhook(key: KeyParam, who: Actor) -> dict[str, Any]:
@@ -1798,6 +1834,94 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     @app.get("/v1/reports/efficiency", dependencies=auth, tags=["relatórios"])
     def efficiency() -> dict[str, Any]:
         return applications.efficiency()
+
+    # ------------------------------------------------------------ destinos (D-82)
+    # Só token completo, inclusive a leitura: os valores dos cabeçalhos são credenciais.
+    registry = services.maintenance.destinations
+
+    @app.get("/v1/destinations", dependencies=admin, tags=["destinos"])
+    def list_destinations(response: Response) -> dict[str, Any]:
+        """Destinos cadastrados na aplicação, com quantas pendentes cada um alcança."""
+        response.headers["cache-control"] = "no-store"
+        return {"items": registry.listing()}
+
+    @app.get("/v1/destinations/preview", dependencies=admin, tags=["destinos"])
+    def preview_destination(
+        pattern: Annotated[str, Query(min_length=1, max_length=500)],
+    ) -> dict[str, Any]:
+        """Quantas pendentes, URLs e clientes o padrão alcança, sem gravar nada."""
+        return registry.preview(pattern)
+
+    @app.post("/v1/destinations", dependencies=admin, status_code=201, tags=["destinos"])
+    def create_destination(body: DestinationBody, who: Actor, response: Response) -> dict[str, Any]:
+        """Cadastra cabeçalhos adicionais para um destino (``*`` vale no host e no caminho). As
+        pendentes alcançadas são antecipadas e saem com eles (``advanced``)."""
+        response.headers["cache-control"] = "no-store"
+        data = registry.create(body, who)
+        notify_worker(retry_hosts=True)
+        return data
+
+    @app.put("/v1/destinations/{ident}", dependencies=admin, tags=["destinos"])
+    def update_destination(
+        ident: int, body: DestinationBody, who: Actor, response: Response
+    ) -> dict[str, Any]:
+        response.headers["cache-control"] = "no-store"
+        data = registry.update(ident, body, who)
+        notify_worker(retry_hosts=True)
+        return data
+
+    @app.delete("/v1/destinations/{ident}", dependencies=admin, status_code=204, tags=["destinos"])
+    def delete_destination(ident: int, who: Actor) -> Response:
+        """Remove o cadastro. Se estava pausado, as pendentes voltam para a fila."""
+        registry.delete(ident, who)
+        notify_worker()
+        return Response(status_code=204)
+
+    @app.post("/v1/destinations/{ident}/pause", dependencies=admin, tags=["destinos"])
+    def pause_destination(
+        ident: int, who: Actor, response: Response, body: PauseBody | None = None
+    ) -> dict[str, Any]:
+        """Para os envios ao destino. Pedidos novos continuam aceitos e esperam; o prazo não
+        corre. Envios já reservados terminam."""
+        response.headers["cache-control"] = "no-store"
+        return registry.pause(ident, body or PauseBody(), who)
+
+    @app.post("/v1/destinations/{ident}/resume", dependencies=admin, tags=["destinos"])
+    def resume_destination(ident: int, who: Actor, response: Response) -> dict[str, Any]:
+        response.headers["cache-control"] = "no-store"
+        data = registry.resume(ident, who)
+        notify_worker(retry_hosts=True)
+        return data
+
+    @app.post("/v1/destinations/{ident}/test", dependencies=admin, tags=["destinos"])
+    async def test_destination(
+        ident: int, who: Actor, body: DestinationTestBody | None = None
+    ) -> dict[str, Any]:
+        """Faz um envio real de teste, com os cabeçalhos do destino, e devolve a resposta. Não
+        entra na fila nem no histórico, e vale também com o destino pausado."""
+        from ..worker import Worker
+
+        url = body.url if body else None
+        if url is not None:
+            check_url(url)
+        claim = await anyio.to_thread.run_sync(registry.probe, ident, url)
+        sender = Worker(
+            repo, services.maintenance, services.metrics, transport=app.state.probe_transport
+        )
+        async with sender.http_client() as http:
+            result = await sender.send(http, claim)
+        await anyio.to_thread.run_sync(
+            repo.audit, who, "destination_test", mask_urls(claim.url), 1, result.error
+        )
+        return {
+            "url": claim.url,
+            "headers": list(claim.extra_headers),
+            "ok": result.success,
+            "status_code": result.status_code,
+            "error": result.error,
+            "response_excerpt": result.response_excerpt,
+            "duration_ms": result.duration_ms,
+        }
 
     @app.post("/v1/supervisors", dependencies=admin, status_code=201)
     def issue_supervisor(body: SupervisorSpec, who: Actor, response: Response) -> dict[str, Any]:

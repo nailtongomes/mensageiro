@@ -165,7 +165,8 @@ class Worker:
                 bad,
             )
 
-    async def run(self) -> None:
+    def http_client(self) -> httpx.AsyncClient:
+        """Cliente dos envios (também o do teste de um destino pela API, D-82)."""
         s = self.settings
         limits = httpx.Limits(
             max_connections=s.concurrency, max_keepalive_connections=s.concurrency
@@ -173,13 +174,17 @@ class Worker:
         transport = self.transport
         if transport is None and s.block_private_destinations:
             transport = GuardedTransport(limits)  # D-57: confere o IP resolvido no envio
-        async with httpx.AsyncClient(
+        return httpx.AsyncClient(
             limits=limits,
             follow_redirects=False,
             transport=transport,
             # identity: a resposta de erro fica legível no painel (gzip virava lixo e trazia NUL).
             headers={"user-agent": user_agent(s.user_agent), "accept-encoding": "identity"},
-        ) as client:
+        )
+
+    async def run(self) -> None:
+        s = self.settings
+        async with self.http_client() as client:
             writer = asyncio.create_task(self._result_writer())
             background = [asyncio.create_task(self._heartbeat_loop())]
             if self.run_maintenance:
@@ -465,7 +470,13 @@ class Worker:
             source_version=claim.source_version,
             replay_of_revision=claim.replay_of_revision,
             event=claim.event,
+            extra=claim.extra_headers,
         )
+        # Authorization cadastrado para o destino vale mais que o usuario:senha@ da URL, que o
+        # httpx aplicaria por cima (D-82).
+        auth: Any = httpx.USE_CLIENT_DEFAULT
+        if any(name.lower() == "authorization" for name in claim.extra_headers):
+            auth = httpx.Auth()
 
         started_at = self.repo.clock.now_ms()
         t0 = time.perf_counter()
@@ -478,7 +489,12 @@ class Worker:
         try:
             async with asyncio.timeout(timeout):
                 async with client.stream(
-                    "POST", claim.url, content=claim.body, headers=headers, timeout=timeout
+                    "POST",
+                    claim.url,
+                    content=claim.body,
+                    headers=headers,
+                    timeout=timeout,
+                    auth=auth,
                 ) as response:
                     status_code = response.status_code
                     response_location = response.headers.get("location")

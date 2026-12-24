@@ -184,6 +184,34 @@ await p.waitForSelector("#toast:popover-open");
 await p.click('.tabs button[data-tab="audit"]');
 await p.waitForSelector("#audit td:has-text('liberado pelo teste dos prints')");
 
+// Destinos (D-82): cadastrar com cabeçalho, testar, pausar e retomar pelo painel.
+await p.click('.tabs button[data-tab="destinations"]');
+await p.click("#d-new");
+await p.fill("#d-pattern", " 127.0.0.1 ");
+await p.locator("#d-form input").nth(1).fill("X-Api-Key");
+await p.locator("#d-form input").nth(2).fill("chave-combinada");
+await p.waitForFunction(() => /Alcança|Nenhuma/.test(document.getElementById("d-reach").textContent));
+await p.waitForTimeout(200);
+await p.screenshot({ path: `${out}/destino-cadastro.png` });
+await p.click("#d-save");
+await p.waitForSelector("#destinations td:has-text('chave-combinada')");
+await p.locator("#destinations button:has-text('Testar')").click();
+await p.click("#ask-ok");
+await p.waitForSelector("#drawer[open] dd:has-text('X-Api-Key')");
+await p.click("#drawer-close");
+await p.locator("#destinations button:has-text('Pausar')").click();
+await p.fill("#d-reason", "manutenção do cliente");
+await p.click("#d-pause");
+await p.waitForSelector("#destinations td:has-text('pausado')");
+await p.waitForTimeout(400);
+await p.evaluate(() => { document.getElementById("toast").hidePopover(); document.querySelector(".tabs").scrollIntoView({ block: "start" }); });
+await p.screenshot({ path: `${out}/destinos.png` });
+await p.locator("#destinations button:has-text('Retomar')").click();
+await p.waitForSelector("#destinations td:has-text('ativo')");
+await p.locator("#destinations button:has-text('Remover')").click();
+await p.click("#ask-ok");
+await p.waitForSelector("#destinations td:has-text('Nenhum destino cadastrado')");
+
 // Tema manual: o botão alterna e fica guardado no navegador.
 await p.click("#theme");
 const theme = await p.evaluate(() => [document.documentElement.dataset.theme, localStorage.getItem("mensageiro.tema")]);

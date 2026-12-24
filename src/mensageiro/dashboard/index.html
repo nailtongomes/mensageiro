@@ -256,6 +256,7 @@
     <div class="tabs" role="tablist">
       <button data-tab="webhooks" class="active" role="tab">Webhooks <span id="total" class="badge"></span></button>
       <button data-tab="ignored" role="tab">Ignorados <span id="ig-badge" class="badge"></span></button>
+      <button data-tab="destinations" role="tab" class="write">Destinos <span id="d-badge" class="badge"></span></button>
       <button data-tab="shares" role="tab">Links compartilhados <span id="sh-badge" class="badge"></span></button>
       <button data-tab="bans" role="tab">Bloqueios <span id="ban-badge" class="badge"></span></button>
       <button data-tab="audit" role="tab">Auditoria</button>
@@ -295,6 +296,7 @@
             </select>
             <input id="f-url" placeholder="prefixo da URL de destino" class="wide">
             <input id="f-host" placeholder="host destino">
+            <input id="f-code" placeholder="código HTTP (ex.: 403)" title="Último código HTTP; aceita vários por vírgula" inputmode="numeric">
             <input id="f-event" placeholder="evento">
             <input id="f-label" placeholder="label nome:valor">
             <select id="f-terminal" aria-label="terminal">
@@ -313,6 +315,7 @@
         <button id="a-export" class="small write" title="Baixa as requisições assinadas (NDJSON), sem mudar nada">Exportar NDJSON</button>
         <span class="sep write"></span>
         <button id="a-retry" class="small write" title="Antecipa para agora as pendentes filtradas">Tentar pendentes agora</button>
+        <button id="a-reopen" class="small write" title="Põe de volta na fila as expiradas filtradas, com prazo novo (exige filtro além da situação)">Reenviar expirados…</button>
         <button id="a-share" class="small write" title="Gera o link só leitura do painel deste cliente (exige filtro de user_id); substitui o link anterior">Compartilhar painel deste cliente…</button>
         <button id="a-abort" class="small danger write" title="Exige filtro de usuário, URL, host, chave, evento ou label">Abortar pendentes…</button>
         <button id="a-handoff" class="small danger write" title="Exporta e tira da fila: o envio passa para o processo externo">Exportar e assumir envio…</button>
@@ -355,6 +358,15 @@
         <th class="num">repetições</th><th>estado</th><th></th></tr></thead>
         <tbody id="ignored"></tbody></table></div>
       <div class="pager"><button id="i-prev">← Anterior</button><span id="i-page" class="muted"></span><button id="i-next">Próxima →</button></div>
+    </div>
+
+    <div id="tab-destinations" hidden>
+      <p class="intro">Cabeçalhos adicionais e pausa por destino. Use o host ou uma URL; <code>*</code> vale por qualquer
+        trecho (<code>*.exemplo.com</code>, <code>exemplo.com/cliente-a/*</code>). Se dois destinos alcançam a mesma URL, valem os
+        cabeçalhos do mais específico. O que não está cadastrado segue como sempre.</p>
+      <div class="toolbar"><button class="primary" id="d-new">Cadastrar destino…</button></div>
+      <div class="scroll"><table><thead><tr><th>destino</th><th>cabeçalhos</th><th>situação</th><th class="num">pendentes</th><th class="num">401/403</th><th></th></tr></thead>
+        <tbody id="destinations"></tbody></table></div>
     </div>
 
     <div id="tab-shares" hidden>
@@ -722,7 +734,7 @@ function ask({ title, text, ok = "Confirmar", danger = false, note = false }) {
 function openDrawer(title, tools, ...body) {
   $("drawer-title").textContent = title;
   $("drawer-tools").replaceChildren(...tools);
-  $("drawer-body").replaceChildren(...body);
+  $("drawer-body").replaceChildren(...body.filter((b) => b !== null));
   const d = $("drawer");
   if (!d.open) d.showModal();
   d.scrollTop = 0;
@@ -783,11 +795,12 @@ async function loadSummary() {
   $("meta").textContent = `${s.backend} · ${alive} worker(s) ativo(s)`;
   $("window").textContent = "· janela: última " + age(s.window_seconds);
   const k = (label, value, cls, onclick) => h("div", { class: "kpi " + (cls || "") + (onclick ? " click" : ""), onclick }, h("div", { class: "label" }, label), h("div", { class: "value" }, value));
-  $("kpis").replaceChildren(
+  $("kpis").replaceChildren(...[
     k("Pendentes", p.total, "", () => setList({ status: "pending" })),
     k("Em retentativa", p.retrying, p.retrying ? "warn" : "", () => setList({ situation: "retrying" })),
     k("Vencidos aguardando", p.due, p.due > 0 && (p.oldest_due_lag_seconds || 0) > 60 ? "warn" : ""),
     k("Em trânsito", p.in_flight),
+    p.paused ? k("Em destino pausado", p.paused, "warn") : null,
     k("Expiram em breve", p.expiring_soon, p.expiring_soon ? "crit" : ""),
     k("Pendente mais antigo", age(p.oldest_age_seconds)),
     k("Entregues", w.delivered, "", () => setList({ situation: "delivered", period: "86400" })),
@@ -796,7 +809,7 @@ async function loadSummary() {
     k("Taxa de falha", pct(w.failure_rate), (w.failure_rate || 0) > 0.5 ? "warn" : ""),
     k("Atraso p95 até entrega", age(w.delivery_lag_seconds.p95)),
     k("Banco", bytes(s.db_size_bytes)),
-  );
+  ].filter(Boolean));
   $("ig-badge").textContent = ig.awaiting_review || "";
   const r = s.retention_seconds;
   $("retention").textContent = `Retenção do detalhe: entregues ${days(r.delivered)}, falhas e cancelados ${days(r.failed)}, ignorados ${days(r.ignored)}, auditoria ${days(r.audit)}.`;
@@ -809,6 +822,8 @@ async function loadSummary() {
       h("b", {}, x.title), h("span", { class: "pill " + x.severity }, SEV[x.severity] || x.severity),
       x.since ? h("span", { class: "muted" }, "desde " + dt(x.since)) : null,
       x.labels && x.labels.host ? link("ver webhooks deste destino", () => setList({ host: x.labels.host, status: "pending" })) : null,
+      x.labels && x.labels.refused && manageSources ? link("cadastrar cabeçalho", () => { showTab("destinations"); return editDestination(null, x.labels.host); }) : null,
+      x.labels && x.labels.destination && manageSources && (x.labels.source_id || "1") === selectedSource ? link("ver destinos", () => showTab("destinations")) : null,
       x.labels && x.labels.user_id ? link("ver entregas deste cliente", () => setList({ user: x.labels.user_id, situation: "retrying" })) : null,
       ["ip_banned", "auth_failures"].includes(x.id) ? link("ver bloqueios", () => showTab("bans")) : null,
       x.id === "ingest_invalid" ? link("ver itens inválidos", () => { $("i-reason").value = "invalid"; showTab("ignored"); }) : null,
@@ -851,16 +866,16 @@ async function loadGroups() {
     8, "Nada aqui.");
 }
 function filterByGroup(by, value) {
-  const map = { host: "host", event: "event", status: "status", user_id: "user", situation: "situation" };
+  const map = { host: "host", event: "event", status: "status", user_id: "user", situation: "situation", status_code: "code" };
   if (by.startsWith("label:")) setList({ label: by.slice(6) + ":" + value }, true);
   else if (map[by]) setList({ [map[by]]: value === null ? "" : (by === "situation" ? value.replace(/:.*/, "") : value) }, true);
 }
 // ------------------------------------------------------------------ webhooks
 const FIELDS = { period: "f-period", status: "f-status", situation: "f-situation", user: "f-user", url: "f-url",
-  key: "f-key", event: "f-event", host: "f-host", label: "f-label", terminal: "f-terminal" };
+  key: "f-key", event: "f-event", host: "f-host", code: "f-code", label: "f-label", terminal: "f-terminal" };
 const FIELD_LABEL = { period: "período", status: "status", situation: "situação", user: "user_id", url: "URL", key: "chave",
-  event: "evento", host: "host", label: "label", terminal: "terminal" };
-const ADVANCED = ["status", "url", "event", "host", "label", "terminal"];
+  event: "evento", host: "host", code: "HTTP", label: "label", terminal: "terminal" };
+const ADVANCED = ["status", "url", "event", "host", "code", "label", "terminal"];
 // Estado na URL (#tab=...&user=42...&open=chave): links salvos e compartilháveis. Fica no fragmento,
 // que o navegador não envia ao servidor nem a logs.
 const URL_FIELDS = { ...FIELDS, gby: "g-by", gsort: "g-sort", glabel: "g-label",
@@ -905,6 +920,7 @@ function filterQuery() {
   if (v("f-key")) q.set("key_prefix", v("f-key"));
   if (v("f-event")) q.set("event", v("f-event"));
   if (v("f-host")) q.set("host", v("f-host"));
+  if (v("f-code")) q.set("status_code", v("f-code").replace(/\s/g, ""));
   if (v("f-label")) q.append("label", v("f-label"));
   if (v("f-terminal")) q.set("terminal", v("f-terminal"));
   return q;
@@ -932,10 +948,11 @@ async function loadList(reset) {
   fill($("list"), r.items, (x) => h("tr", { class: "click", onclick: () => openDetail(x.key) },
     h("td", { class: "mono" }, x.key, x.terminal ? h("span", { class: "chip", title: "estado terminal: novos PUTs diferentes são ignorados" }, "terminal") : null),
     h("td", {}, x.user_id || "—"),
-    h("td", {}, sit(x.situation), x.in_flight ? h("span", { class: "muted", title: "em trânsito agora" }, " ↗") : null),
+    h("td", {}, sit(x.situation), x.in_flight ? h("span", { class: "muted", title: "em trânsito agora" }, " ↗") : null,
+      x.paused ? h("span", { class: "chip", title: "destino pausado: espera a retomada, sem contar prazo" }, "pausado") : null),
     h("td", { class: "num" }, x.revision), h("td", { class: "num" }, x.attempts),
     h("td", {}, x.host), h("td", { class: "err", title: x.last_error || "" }, x.last_error || ""),
-    h("td", {}, x.status === "pending" ? when(x.next_attempt_at) : when(x.finished_at)), h("td", {}, when(x.updated_at))),
+    h("td", {}, x.paused ? "—" : x.status === "pending" ? when(x.next_attempt_at) : when(x.finished_at)), h("td", {}, when(x.updated_at))),
     9, "Nenhum webhook com esses filtros.");
   $("total").textContent = r.total ?? "";
   list.show(r);
@@ -949,6 +966,14 @@ on("a-retry", async () => {
   const q = filterQuery(); q.delete("status"); q.delete("situation"); q.set("status", "pending");
   const r = await post("/v1/bulk/retry?" + q);
   toast(r.updated + " pendente(s) antecipada(s)."); afterChange();
+});
+on("a-reopen", async () => {
+  const q = filterQuery(); q.delete("status"); q.delete("situation"); q.set("status", "expired");
+  const dry = await post("/v1/bulk/retry?" + q + "&dry_run=true");
+  if (!dry.matched) { toast("Nenhum expirado com conteúdo guardado nesse filtro."); return; }
+  if (!(await ask({ title: `Reenviar ${dry.matched} expirado(s)?`, text: `Filtro: ${describeFilter()}\nVoltam para a fila agora, com o mesmo webhook-id e prazo novo.`, ok: "Reenviar" }))) return;
+  const r = await post("/v1/bulk/retry?" + q);
+  toast(r.updated + " de volta à fila."); afterChange();
 });
 on("a-abort", async () => {
   const q = filterQuery(); q.delete("status"); q.delete("situation");
@@ -1002,7 +1027,7 @@ async function openDetail(key) {
   const reopen = (d.status === "expired" || d.status === "cancelled") && d.payload !== null;
   openDrawer(d.key, [copyButton(d.key, "Copiar chave")],
     h("div", { class: "row write", style: "margin-top:14px" },
-      d.status === "pending" ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST") }, "Tentar agora") : null,
+      d.status === "pending" && !d.paused ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST") }, "Tentar agora") : null,
       reopen ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST", { title: "Reativar?", text: "Mesmo webhook-id e prazo novo.", ok: "Reativar" }) }, "Reativar") : null,
       d.status === "delivered" && d.payload !== null ? h("button", { onclick: () => act(d.key, "/replay", "POST", { title: "Reenviar (replay)?", text: "Reenvia a revisão entregue com nova identidade de mensagem.", ok: "Reenviar" }) }, "Reenviar (replay)") : null,
       d.status === "pending" ? h("button", { class: "danger", onclick: () => act(d.key, "", "DELETE", { title: "Cancelar esta solicitação?", ok: "Cancelar solicitação", danger: true }) }, "Cancelar") : null),
@@ -1012,8 +1037,8 @@ async function openDetail(key) {
       field("revisão", d.revision), field("source_version", d.source_version), field("message_id", d.message_id),
       field("replay da revisão", d.replay_of_revision), field("evento", d.event), field("destino", d.url),
       field("labels", Object.entries(d.labels).map(([k, v]) => h("span", { class: "chip", style: "margin:0 4px 0 0" }, k + "=" + v))),
-      field("tentativas", d.attempts), field("próxima tentativa", d.status === "pending" ? dt(d.next_attempt_at) + " (" + when(d.next_attempt_at) + ")" : null),
-      field("expira", d.status === "pending" ? dt(d.expires_at) + " (" + when(d.expires_at) + ")" : null),
+      field("tentativas", d.attempts), field("próxima tentativa", d.paused ? "destino pausado" : d.status === "pending" ? dt(d.next_attempt_at) + " (" + when(d.next_attempt_at) + ")" : null),
+      field("expira", d.paused ? "prazo parado até retomar o destino" : d.status === "pending" ? dt(d.expires_at) + " (" + when(d.expires_at) + ")" : null),
       field("último status HTTP", d.last_status_code), field("último erro", d.last_error),
       field("revisão criada", dt(d.revision_created_at)), field("criado", dt(d.created_at)), field("finalizado", dt(d.finished_at)),
       field("política", h("code", {}, JSON.stringify(d.delivery)))),
@@ -1166,6 +1191,96 @@ on("a-share", () => {
   return createShare(u);
 });
 on("s-form", (e) => { e.preventDefault(); return createShare($("s-user").value.trim()); }, "submit");
+// ------------------------------------------------------------------ destinos (D-82)
+async function loadDestinations() {
+  const { items } = await api("/v1/destinations", { signal: fresh("destinations") });
+  $("d-badge").textContent = items.length || "";
+  fill($("destinations"), items, (x) => h("tr", {},
+    h("td", { class: "mono" }, x.pattern),
+    h("td", {}, x.headers.length ? x.headers.map((e) => h("div", { class: "mono", style: "max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap", title: e.name + ": " + e.value }, e.name + ": " + e.value)) : "—"),
+    h("td", {}, h("span", { class: "sit " + (x.paused ? "warning" : "ok") }, x.paused ? "pausado" : "ativo"),
+      x.paused ? h("div", { class: "muted" }, when(x.paused_at), x.paused_until ? " · volta em " + dt(x.paused_until) : "", x.pause_reason ? " · " + x.pause_reason : "") : null),
+    h("td", { class: "num" }, x.pending), h("td", { class: "num " + (x.refused_pending ? "critical" : "") }, x.refused_pending),
+    h("td", { class: "actions-cell" },
+      h("button", { class: "small", onclick: () => editDestination(x) }, "Editar"), " ",
+      h("button", { class: "small", onclick: () => testDestination(x) }, "Testar"), " ",
+      x.paused ? h("button", { class: "small primary", onclick: () => resumeDestination(x) }, "Retomar") : h("button", { class: "small", onclick: () => pauseDestination(x) }, "Pausar"), " ",
+      h("button", { class: "small danger", onclick: () => removeDestination(x) }, "Remover"))),
+    6, "Nenhum destino cadastrado: todos os envios seguem com os cabeçalhos padrão.");
+}
+const MAX_HEADERS = 3;
+function reachText(r) {
+  return r.pending ? `Alcança ${r.pending} pendente(s) em ${r.urls} URL(s), de ${r.users} cliente(s); ${r.refused_pending} com 401 ou 403.`
+    : "Nenhuma pendente agora; vale para os próximos envios.";
+}
+function editDestination(x, host) {
+  const pattern = h("input", { id: "d-pattern", class: "wide", placeholder: "sistema.exemplo.com", maxlength: 500, required: true, "aria-label": "destino" });
+  pattern.value = x ? x.pattern : host || "";
+  const reach = h("p", { class: "muted", id: "d-reach", "aria-live": "polite" });
+  const preview = async () => {
+    if (!pattern.value.trim()) { reach.textContent = ""; return; }
+    try { reach.textContent = reachText(await api("/v1/destinations/preview?" + new URLSearchParams({ pattern: pattern.value }), { signal: fresh("d-preview") })); }
+    catch (e) { if (e.name !== "AbortError") reach.textContent = e.message; }
+  };
+  pattern.addEventListener("change", preview);
+  const rows = Array.from({ length: MAX_HEADERS }, (_, i) => {
+    const e = x?.headers[i];
+    const name = h("input", { placeholder: "nome (ex.: X-Api-Key)", maxlength: 100, "aria-label": `cabeçalho ${i + 1}: nome` });
+    const value = h("input", { class: "wide", placeholder: "valor", maxlength: 4000, autocomplete: "off", "aria-label": `cabeçalho ${i + 1}: valor` });
+    name.value = e?.name || ""; value.value = e?.value || "";
+    return { name, value };
+  });
+  const save = async (ev) => {
+    ev.preventDefault();
+    const used = rows.map((r) => ({ name: r.name.value.trim(), value: r.value.value.trim() })).filter((r) => r.name || r.value);
+    if (used.some((r) => !r.name || !r.value)) throw new Error("preencha nome e valor de cada cabeçalho");
+    const r = await api("/v1/destinations" + (x ? "/" + x.id : ""), { method: x ? "PUT" : "POST",
+      headers: { "content-type": "application/json" }, body: JSON.stringify({ pattern: pattern.value, headers: used }) });
+    closeDrawer(); toast("Destino salvo." + (r.advanced ? ` ${r.advanced} pendente(s) saindo agora com os cabeçalhos.` : ""));
+    loadDestinations().catch(showError); afterChange();
+  };
+  openDrawer(x ? "Editar destino" : "Cadastrar destino", [],
+    h("form", { id: "d-form", onsubmit: save },
+      h("p", { class: "intro" }, "Host ou URL. Use * por qualquer trecho."),
+      h("div", { class: "filters" }, pattern), reach,
+      h("h3", {}, "Cabeçalhos adicionais"),
+      h("p", { class: "intro" }, "Até 3, somados aos que o Mensageiro já envia. As pendentes deste destino saem na hora com eles."),
+      ...rows.map((r) => h("div", { class: "filters" }, r.name, r.value)),
+      h("button", { class: "primary", id: "d-save" }, "Salvar")));
+  pattern.focus(); preview();
+}
+on("d-new", () => editDestination(null));
+async function testDestination(x) {
+  if (!(await ask({ title: "Enviar um teste?", text: `${x.pattern}\nO destino recebe um POST real de teste, na URL do webhook mais recente, com os cabeçalhos cadastrados.`, ok: "Enviar teste" }))) return;
+  const r = await post(`/v1/destinations/${x.id}/test`);
+  openDrawer("Teste do destino", [],
+    h("dl", {}, field("resultado", h("span", { class: "sit " + (r.ok ? "ok" : "critical") }, r.ok ? "aceito" : "recusado")),
+      field("código HTTP", r.status_code), field("erro", r.error), field("URL", r.url),
+      field("cabeçalhos adicionais", r.headers.join(", ")), field("tempo", r.duration_ms + " ms")),
+    r.response_excerpt ? h("h3", {}, "Resposta do destino") : null, r.response_excerpt ? h("pre", { class: "excerpt" }, r.response_excerpt) : null);
+}
+function pauseDestination(x) {
+  const until = h("input", { type: "datetime-local", id: "d-until", "aria-label": "retomar em" });
+  const reason = h("input", { class: "wide", id: "d-reason", maxlength: 500, placeholder: "motivo (opcional)", "aria-label": "motivo" });
+  const save = async (ev) => {
+    ev.preventDefault();
+    await post(`/v1/destinations/${x.id}/pause`, { reason: reason.value.trim() || null, until: until.value ? new Date(until.value).getTime() : null });
+    closeDrawer(); toast("Destino pausado."); loadDestinations().catch(showError); afterChange();
+  };
+  openDrawer("Pausar " + x.pattern, [], h("form", { onsubmit: save },
+    h("p", { class: "intro" }, `${x.pending} pendente(s) param agora. Pedidos novos continuam aceitos e esperam na fila; o prazo de entrega não corre durante a pausa.`),
+    h("div", { class: "filters" }, reason, h("label", {}, "Retomar sozinho em (opcional) ", until)),
+    h("button", { class: "primary", id: "d-pause" }, "Pausar destino")));
+}
+async function resumeDestination(x) {
+  await post(`/v1/destinations/${x.id}/resume`);
+  toast("Destino retomado."); loadDestinations().catch(showError); afterChange();
+}
+async function removeDestination(x) {
+  if (!(await ask({ title: "Remover este destino?", text: `${x.pattern}\nOs próximos envios saem sem os cabeçalhos dele` + (x.paused ? ", e a pausa termina." : "."), ok: "Remover", danger: true }))) return;
+  await raw("/v1/destinations/" + x.id, { method: "DELETE" });
+  toast("Destino removido."); loadDestinations().catch(showError); afterChange();
+}
 // ------------------------------------------------------------------ bloqueios (D-51)
 async function loadBans() {
   const r = await api("/v1/bans", { signal: fresh("bans") });
@@ -1210,13 +1325,14 @@ async function loadAudit(reset) {
 }
 on("u-csv", () => downloadCsv("/v1/audit?format=csv&limit=5000", "auditoria"));
 // ------------------------------------------------------------------ abas e ciclo
-const TABS = ["webhooks", "ignored", "shares", "bans", "audit"];
+const TABS = ["webhooks", "ignored", "destinations", "shares", "bans", "audit"];
 function showTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === name); b.setAttribute("aria-selected", b.dataset.tab === name);
   });
   TABS.forEach((t) => $("tab-" + t).hidden = t !== name);
   if (name === "ignored") loadIgnored(true).catch(showError);
+  if (name === "destinations") loadDestinations().catch(showError);
   if (name === "shares") loadShares().catch(showError);
   if (name === "bans") loadBans().catch(showError);
   if (name === "audit") loadAudit(true).catch(showError);
@@ -1314,9 +1430,10 @@ async function start() {
     document.body.classList.toggle("readonly", !me.can_write); $("role").hidden = me.can_write;
     api("/v1/info").then((i) => { $("demo").hidden = !i.demo; $("version").textContent = "v" + i.version; $("version").title = "horários em " + TZ; }).catch(() => {});
     loadBans().catch(() => {});
+    if (manageSources) loadDestinations().catch(() => {});
   } catch (e) { return showLogin(e.message === "401" ? "Token inválido." : e.message); }
   await refresh(); await loadList(true).catch(showError);
-  showTab(TABS.includes(state.tab) ? state.tab : "webhooks");
+  showTab(TABS.includes(state.tab) && (manageSources || state.tab !== "destinations") ? state.tab : "webhooks");
   if (state.open) openDetail(state.open).catch(showError);
   if (timer) clearInterval(timer);
   // Aba escondida não consulta (cada consulta agrega o banco); ao voltar, atualiza uma vez.

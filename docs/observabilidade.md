@@ -14,14 +14,16 @@ externos (Grafana, Metabase, Uptime Kuma, planilhas) sem depender do `/dashboard
   qualquer label, ordenável e com a opção "só com problemas". Os grupos respeitam os filtros da
   lista; clicar num grupo filtra a lista.
 - Aba **Webhooks**: lista paginada (25 por página, com total) e filtros por período, status,
-  situação, `user_id`, prefixo de URL, chave, evento, host, label e flag terminal. Para o
+  situação, `user_id`, prefixo de URL, chave, evento, host, código HTTP, label e flag terminal. Para o
   filtro atual: baixar CSV, relatório de falhas dos últimos 7 dias em CSV, tentar pendentes
-  agora, abortar pendentes (conta antes e pede uma nota), exportar NDJSON e exportar assumindo o
+  agora, reenviar expirados, abortar pendentes (conta antes e pede uma nota), exportar NDJSON e exportar assumindo o
   envio.
 - Detalhe por chave: payload (campos protegidos aparecem como `***`, D-36), tentativas (código, erro, trecho da resposta), revisões (com a
   marca de terminal) e botões de tentar agora, reativar (expirado/cancelado), replay e cancelar.
 - Aba **Ignorados**: pedidos não aplicados, com motivo, detalhe e repetições; liberar (falso
   positivo) ou descartar um a um ou todos os do filtro (conta antes e pede uma nota); CSV.
+- Aba **Destinos** (token completo): cabeçalhos adicionais por destino, teste de envio, pausar e
+  retomar ([D-82](decisoes.md)).
 - Aba **Bloqueios**: IPs banidos por token inválido, com tentativas, última rota e user agent;
   remover o banimento ([D-51](decisoes.md)). Os itens inválidos da rota de ingestão aparecem em
   **Ignorados** com o motivo "inválido (rota de ingestão)".
@@ -124,7 +126,8 @@ Kuma procurando `"status":"ok"`).
 | `expired_recently` | crítico | Alguma expirou sem confirmação nas últimas 24h | — |
 | `undecryptable` | crítico | Entregas encerradas (`expired:undecryptable`) nas últimas 24 h porque o secret não decifra com `MENSAGEIRO_ENCRYPTION_KEYS`: chave removida ou trocada. Restaure a chave e use `/retry` ([D-63](decisoes.md)) | — |
 | `failure_rate` | aviso | Mais de 50% de falhas na janela (com mínimo de 20 tentativas) | `ALERT_FAILURE_RATE`, `ALERT_FAILURE_WINDOW_SECONDS` |
-| `destination_failing:<host>` | aviso | Destino com pendentes que já falharam 3+ vezes | `ALERT_DESTINATION_MIN_ATTEMPTS` |
+| `destination_failing:<host>` | aviso | Destino com pendentes que já falharam 3+ vezes. Se a resposta é 401 ou 403, o título diz que o destino recusou a credencial | `ALERT_DESTINATION_MIN_ATTEMPTS` |
+| `destination_paused:<id>` | aviso | Destino pausado há mais de 24 h ([D-82](decisoes.md)) | `ALERT_DESTINATION_PAUSED_SECONDS` |
 | `client_failing:<user_id>` | aviso | Cliente com 5+ entregas falhando há mais de 30 min; a mensagem aponta o relatório de falhas com o texto pronto ([D-48](decisoes.md)) | `ALERT_CLIENT_FAILING_MIN`, `ALERT_CLIENT_FAILING_SECONDS` |
 | `canary` | crítico | O canário `test://ok` não foi entregue a tempo (só com `TEST_CANARY_INTERVAL`) | `TEST_CANARY_MAX_SECONDS` (120) |
 | `auth_failures` | aviso | IP errou o token nas últimas 24 h e está em observação, ainda sem banimento; corrija o token na origem, dispense ou bana à mão na aba Bloqueios ([D-58](decisoes.md)). Em memória, por processo da API | `AUTH_BAN_WINDOW_SECONDS` |

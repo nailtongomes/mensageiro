@@ -194,7 +194,16 @@ class Stats:
                         func.min(case((due, webhooks.c.next_attempt_at), else_=None)).label(
                             "oldest_due"
                         ),
-                        func.min(webhooks.c.revision_created_at).label("oldest_pending"),
+                        func.count(webhooks.c.paused_left_ms).label("paused"),
+                        func.min(
+                            case(
+                                (
+                                    webhooks.c.paused_left_ms.is_(None),
+                                    webhooks.c.revision_created_at,
+                                ),
+                                else_=None,
+                            )
+                        ).label("oldest_pending"),
                         func.sum(
                             case(
                                 (
@@ -334,7 +343,12 @@ class Stats:
                 "due": int(p["due"] or 0),
                 "in_flight": int(p["in_flight"] or 0),
                 "retrying": int(p["failing"] or 0),
-                "scheduled": by_status[PENDING] - int(p["due"] or 0) - int(p["in_flight"] or 0),
+                # Destino pausado (D-82): espera a retomada, fora das outras contas.
+                "paused": int(p["paused"] or 0),
+                "scheduled": by_status[PENDING]
+                - int(p["due"] or 0)
+                - int(p["in_flight"] or 0)
+                - int(p["paused"] or 0),
                 "expiring_soon": int(p["expiring_soon"] or 0),
                 "oldest_age_seconds": (now - p["oldest_pending"]) / 1000
                 if p["oldest_pending"]
@@ -449,6 +463,7 @@ class Stats:
                 webhooks.c.revision_created_at,
                 webhooks.c.finished_at,
                 webhooks.c.last_error,
+                webhooks.c.paused_left_ms,
                 dim.label("g"),
             )
             .select_from(source)
@@ -465,7 +480,15 @@ class Stats:
             "expired": func.sum(case((t.status == EXPIRED, 1), else_=0)),
             "cancelled": func.sum(case((t.status == CANCELLED, 1), else_=0)),
             "failing": func.sum(case((pending & (t.attempts > 0), 1), else_=0)),
-            "stuck": func.sum(case((pending & (t.revision_created_at <= stuck_ms), 1), else_=0)),
+            "stuck": func.sum(
+                case(
+                    (
+                        pending & t.paused_left_ms.is_(None) & (t.revision_created_at <= stuck_ms),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
             "max_attempts": func.max(case((pending, t.attempts), else_=0)),
             "oldest_pending": func.min(case((pending, t.revision_created_at), else_=None)),
             "last_error": func.max(case((pending, t.last_error), else_=None)),

@@ -252,6 +252,8 @@ class Settings(BaseSettings):
     # Alerta por cliente: N ou mais entregas do mesmo user_id falhando há mais de X segundos.
     alert_client_failing_min: int = Field(default=5, ge=1)
     alert_client_failing_seconds: int = Field(default=1_800, ge=60)
+    # Destino pausado há mais de N segundos (D-82), para ninguém esquecer.
+    alert_destination_paused_seconds: int = Field(default=86_400, ge=0)
 
     # --- Estabilidade da API, alertas e partida (1.3.0) ----------------------
     # Um alerta só é dado como resolvido (e notificado "resolvido") depois de N segundos sem

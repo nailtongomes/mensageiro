@@ -18,7 +18,16 @@ from .backup import AutoBackup
 from .diagnostics import Diagnostics
 from .hashing import canary_key, mask_urls
 from .repository import EXPIRED, PENDING, UNDECRYPTABLE, Filters
-from .schema import alert_state, attempts, audit_log, incidents, source_tokens, sources, webhooks
+from .schema import (
+    alert_state,
+    attempts,
+    audit_log,
+    destinations,
+    incidents,
+    source_tokens,
+    sources,
+    webhooks,
+)
 from .stats import Stats, TtlCache
 from .texts import plural
 from .upkeep import config_warnings, disk_status
@@ -261,28 +270,43 @@ class Alerts:
 
         groups = self.stats.groups(
             "host",
-            Filters(status=[PENDING], exclude_user_id=excluded),
+            Filters(status=[PENDING], exclude_user_id=excluded, paused=False),
             limit=20,
             sort="failing",
             only_problems=True,
             scoped=False,
         )
-        for g in groups["items"]:
-            if g["max_attempts"] < s.alert_destination_min_attempts:
-                continue
+        failing = [
+            g for g in groups["items"] if g["max_attempts"] >= s.alert_destination_min_attempts
+        ]
+        refused = self._refused([g["group"] for g in failing], excluded)
+        for g in failing:
+            host = g["group"]
+            message = (
+                plural(g["failing"], "webhook pendente", "webhooks pendentes")
+                + f" com falha para {host} "
+                f"(até {g['max_attempts']} tentativas). Último erro: {g['sample_error']}"
+            )
+            labels = {"host": str(host)}
+            n = refused.get(host, 0)
+            if n:
+                message += (
+                    f". {plural(n, 'recebeu', 'receberam')} 401 ou 403: confira com o cliente se "
+                    "ele exige uma chave no cabeçalho e cadastre em Destinos"
+                )
+                labels["refused"] = str(n)
             alerts.append(
                 Alert(
-                    f"destination_failing:{g['group']}",
+                    f"destination_failing:{host}",
                     "warning",
-                    f"Destino falhando: {g['group']}",
-                    plural(g["failing"], "webhook pendente", "webhooks pendentes")
-                    + f" com falha para {g['group']} "
-                    f"(até {g['max_attempts']} tentativas). Último erro: {g['sample_error']}",
+                    f"Destino recusou a credencial: {host}" if n else f"Destino falhando: {host}",
+                    message,
                     value=g["failing"],
                     threshold=0,
-                    labels={"host": str(g["group"])},
+                    labels=labels,
                 )
             )
+        alerts += self.paused_alerts(now)
 
         alerts += self.client_alerts(now, excluded)
         alerts += self.canary_alerts(now)
@@ -587,13 +611,61 @@ class Alerts:
         alerts.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.id))
         return alerts
 
+    def _refused(self, hosts: list[str], excluded: str | None) -> dict[str, int]:
+        """Pendentes por destino cuja última resposta foi 401 ou 403, com tentativas repetidas."""
+        if not hosts:
+            return {}
+        conds = [
+            webhooks.c.status == PENDING,
+            webhooks.c.url_host.in_(hosts),
+            webhooks.c.last_status_code.in_((401, 403)),
+            webhooks.c.attempts >= self.settings.alert_destination_min_attempts,
+            webhooks.c.paused_left_ms.is_(None),
+        ]
+        if excluded:
+            conds.append(not_user(excluded))
+        with self.db.read() as conn:
+            rows = conn.execute(
+                select(webhooks.c.url_host, func.count())
+                .where(*conds)
+                .group_by(webhooks.c.url_host)
+            )
+            return {host: int(n) for host, n in rows}
+
+    def paused_alerts(self, now: int) -> list[Alert]:
+        """Pausa longa (D-82): aviso para ninguém esquecer o destino parado."""
+        limit = now - self.settings.alert_destination_paused_seconds * 1000
+        with self.db.read() as conn:
+            rows = conn.execute(
+                select(destinations).where(
+                    destinations.c.paused_at <= limit,
+                    or_(destinations.c.paused_until.is_(None), destinations.c.paused_until > now),
+                )
+            ).all()
+        return [
+            Alert(
+                f"destination_paused:{r.id}",
+                "warning",
+                f"Destino pausado: {r.pattern}",
+                f"Pausado há {(now - r.paused_at) / 3_600_000:.0f} h"
+                + (f" ({r.pause_reason})" if r.pause_reason else "")
+                + ". Os envios esperam a retomada na aba Destinos.",
+                threshold=self.settings.alert_destination_paused_seconds,
+                labels={"destination": str(r.id)}
+                | ({"source_id": str(r.source_id)} if r.source_id != 1 else {}),
+            )
+            for r in rows
+        ]
+
     def _count_stuck(self, now: int) -> int:
         limit = now - self.settings.alert_stuck_pending_seconds * 1000
         with self.db.read() as conn:
             return int(
                 conn.execute(
                     select(func.count()).where(
-                        webhooks.c.status == PENDING, webhooks.c.revision_created_at <= limit
+                        webhooks.c.status == PENDING,
+                        webhooks.c.revision_created_at <= limit,
+                        webhooks.c.paused_left_ms.is_(None),
                     )
                 ).scalar_one()
             )
@@ -660,6 +732,7 @@ class Alerts:
         conds = [
             webhooks.c.status == PENDING,
             webhooks.c.attempts > 0,
+            webhooks.c.paused_left_ms.is_(None),  # D-82: pausa não é falha do cliente
             webhooks.c.revision_created_at <= limit,
             webhooks.c.user_id.is_not(None),
         ]

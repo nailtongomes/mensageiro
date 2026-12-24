@@ -40,6 +40,7 @@ from .clock import Clock
 from .config import Settings
 from .crypto import SecretBox, generate_secret, new_message_id, new_token
 from .db import Database
+from .destination_rules import load_rules
 from .errorclass import error_class
 from .hashing import content_hash, encode_payload, normalize_url, url_host
 from .headers import delivery_headers
@@ -176,6 +177,8 @@ class Claim:
     expires_at: int | None
     event: str | None
     lease_expires_at: int = 0
+    # Cabeçalhos adicionais cadastrados para o destino (D-82).
+    extra_headers: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -224,6 +227,8 @@ class Filters:
     terminal: bool | None = None
     finished_after: int | None = None
     finished_before: int | None = None
+    status_code: list[int] = field(default_factory=list)
+    paused: bool | None = None
     # Interno (alertas): tira um user_id das contas, ex.: o de teste (D-45).
     exclude_user_id: str | None = None
 
@@ -353,6 +358,7 @@ _NEW_REVISION_COLUMNS = (
     "secret_enc",
     "user_id",
     "terminal",
+    "paused_left_ms",
 )
 _UPDATE_NEW_REVISION = (
     update(webhooks)
@@ -383,6 +389,7 @@ PUBLIC_COLUMNS = [
         "policy",
         "content_hash",
         "sensitive_enc",
+        "paused_left_ms",
     }
 ]
 
@@ -699,6 +706,7 @@ class Repository:
             "finish_reason": None,
             "compacted": 0,
             "terminal": terminal,
+            "paused_left_ms": None,  # destino pausado: a reserva segura a revisão nova de novo
         }
         values["event"] = req.event if req.event is not None else row["event"]
         values["user_id"] = req.user_id if req.user_id is not None else row["user_id"]
@@ -977,7 +985,8 @@ class Repository:
         claims: list[Claim],
         policies: dict[str | None, Policy],
     ) -> int:
-        """Uma busca da reserva: acrescenta em ``claims`` e devolve quantas não decifraram."""
+        """Uma busca da reserva: acrescenta em ``claims`` e devolve quantas saíram da fila sem
+        virar envio (não decifram, ou o destino está pausado)."""
         rows = (
             conn.execute(
                 select(*_CLAIM_COLUMNS)
@@ -991,7 +1000,12 @@ class Repository:
         )
         params = []
         broken: list[Any] = []
+        held: list[int] = []
+        rules = load_rules(conn, now) if rows else None
         for row in rows:
+            if rules is not None and rules.paused(row["source_id"], row["url"]):
+                held.append(row["id"])  # D-82: sai da fila até o destino ser retomado
+                continue
             try:
                 secrets_ = [self.box.decrypt(row["secret_enc"])]
                 if row["secret_prev_enc"] and (row["secret_prev_until"] or 0) > now:
@@ -1034,14 +1048,17 @@ class Repository:
                     expires_at=row["expires_at"],
                     event=row["event"],
                     lease_expires_at=lease,
+                    extra_headers=rules.headers(row["source_id"], row["url"]) if rules else {},
                 )
             )
+        if held:
+            hold(conn, held, now)
         if broken:
             self._finish_undecryptable(conn, broken, now)
         if params:
             # Na mesma transação: a busca seguinte já não vê estas como livres.
             conn.execute(_CLAIM_LEASE, params)
-        return len(broken)
+        return len(broken) + len(held)
 
     def _finish_undecryptable(self, conn: Connection, rows: list[Any], now: int) -> None:
         """Encerra revisões que não decifram (linhas já travadas pela reserva)."""
@@ -1286,6 +1303,8 @@ class Repository:
             now = self.clock.now_ms()
             row = self._load_for_update(conn, key)
             if row["status"] == PENDING:
+                if row["paused_left_ms"] is not None:
+                    raise Conflict("destino pausado; retome o destino para enviar", key=key)
                 conn.execute(
                     update(webhooks)
                     .where(webhooks.c.id == row["id"])
@@ -1303,6 +1322,7 @@ class Repository:
                         attempts=0,
                         next_attempt_at=now,
                         expires_at=now + policy.ttl_seconds * 1000,
+                        paused_left_ms=None,
                         finished_at=None,
                         finish_reason=None,
                         updated_at=now,
@@ -1363,15 +1383,30 @@ class Repository:
             self._audit(conn, actor, "replay", key, 1, None, now)
         return self.get(key)
 
-    def retry_bulk(self, f: Filters, limit: int, actor: str | None = None) -> int:
-        """Antecipa para agora as pendentes que casam com os filtros (ex.: destino voltou)."""
-        with self.db.write() as conn:
+    def retry_bulk(
+        self, f: Filters, limit: int, actor: str | None = None, dry_run: bool = False
+    ) -> int:
+        """Antecipa para agora as pendentes que casam com os filtros (ex.: destino voltou). Com
+        ``status=expired`` no filtro, reabre as expiradas que ainda têm payload, como o
+        ``/retry`` de cada uma: mesmo ``message_id``, tentativas zeradas e prazo novo."""
+        statuses = f.status or [PENDING]
+        total = 0
+        if PENDING in statuses:
+            total += self._advance_pending(f, limit, actor, dry_run)
+        if EXPIRED in statuses and total < limit:
+            total += self._reopen_expired(f, limit - total, actor, dry_run)
+        return total
+
+    def _advance_pending(self, f: Filters, limit: int, actor: str | None, dry_run: bool) -> int:
+        with self.db.read() if dry_run else self.db.write() as conn:
             now = self.clock.now_ms()
             conds = [
                 *self.filter_conditions(f),
                 webhooks.c.status == PENDING,
                 webhooks.c.next_attempt_at > now,
             ]
+            if dry_run:
+                return self._count(conn, conds, limit)
             ids = select(webhooks.c.id).where(*conds).limit(limit).scalar_subquery()
             updated = int(
                 conn.execute(
@@ -1383,6 +1418,68 @@ class Repository:
             if updated:
                 self._audit(conn, actor, "bulk_retry", filters_json(f), updated, None, now)
             return updated
+
+    def _count(self, conn: Connection, conds: list[Any], limit: int) -> int:
+        ids = select(webhooks.c.id).where(*conds).limit(limit).subquery()
+        return int(conn.execute(select(func.count()).select_from(ids)).scalar_one())
+
+    def _reopen_expired(self, f: Filters, limit: int, actor: str | None, dry_run: bool) -> int:
+        conds = [
+            *self.filter_conditions(f),
+            webhooks.c.status == EXPIRED,
+            webhooks.c.payload.is_not(None),
+        ]
+        if dry_run:
+            with self.db.read() as conn:
+                return self._count(conn, conds, limit)
+        total = 0
+        batch = self.settings.prune_batch
+        while total < limit:
+            with self.db.write() as conn:
+                now = self.clock.now_ms()
+                rows = conn.execute(
+                    select(webhooks.c.id, webhooks.c.message_id, webhooks.c.policy)
+                    .where(*conds)
+                    .limit(min(batch, limit - total))
+                    .with_for_update(skip_locked=True)
+                ).all()
+                # O prazo novo depende da política de cada uma; quase todas usam a mesma.
+                by_policy: dict[str | None, list[int]] = {}
+                for row in rows:
+                    by_policy.setdefault(row.policy, []).append(row.id)
+                for policy_json, ids in by_policy.items():
+                    ttl = resolve(policy_json, self.settings).ttl_seconds
+                    conn.execute(
+                        update(webhooks)
+                        .where(webhooks.c.id.in_(ids))
+                        .values(
+                            status=PENDING,
+                            attempts=0,
+                            next_attempt_at=now,
+                            expires_at=now + ttl * 1000,
+                            paused_left_ms=None,
+                            finished_at=None,
+                            finish_reason=None,
+                            updated_at=now,
+                        )
+                    )
+                if rows:
+                    conn.execute(
+                        update(revisions)
+                        .where(
+                            revisions.c.webhook_id.in_([r.id for r in rows]),
+                            revisions.c.message_id.in_([r.message_id for r in rows]),
+                        )
+                        .values(outcome=None)
+                    )
+            total += len(rows)
+            if len(rows) < batch:
+                break
+        if total:
+            with self.db.write() as conn:
+                now = self.clock.now_ms()
+                self._audit(conn, actor, "bulk_reopen", filters_json(f), total, None, now)
+        return total
 
     def cancel(self, key: str, actor: str | None = None) -> dict[str, Any]:
         with self.db.write() as conn:
@@ -1535,6 +1632,8 @@ class Repository:
             "replay_of_revision": row["replay_of_revision"],
             "attempts": row["attempts"],
             "in_flight": in_flight,
+            # Destino pausado (D-82): sem próxima tentativa nem prazo até retomar.
+            "paused": row["status"] == PENDING and row["paused_left_ms"] is not None,
             "next_attempt_at": row["next_attempt_at"],
             "expires_at": row["expires_at"],
             "last_attempt_at": row["last_attempt_at"],
@@ -1610,6 +1709,11 @@ class Repository:
             conds.append(webhooks.c.finished_at >= f.finished_after)
         if f.finished_before is not None:
             conds.append(webhooks.c.finished_at < f.finished_before)
+        if f.status_code:
+            conds.append(webhooks.c.last_status_code.in_(f.status_code))
+        if f.paused is not None:
+            held = and_(webhooks.c.status == PENDING, webhooks.c.paused_left_ms.is_not(None))
+            conds.append(held if f.paused else not_(held))
         return conds
 
     def list(
@@ -1622,7 +1726,7 @@ class Repository:
         with self.db.read() as conn:
             rows = (
                 conn.execute(
-                    select(*PUBLIC_COLUMNS, webhooks.c.lease_token)
+                    select(*PUBLIC_COLUMNS, webhooks.c.lease_token, webhooks.c.paused_left_ms)
                     .where(*page_conds)
                     .order_by(webhooks.c.id.desc())
                     .limit(limit + 1)
@@ -1816,6 +1920,7 @@ class Repository:
             )
             has_more = len(rows) > limit
             rows = rows[:limit]
+            rules = load_rules(conn, now)
             if handoff and rows:
                 ids = [r["id"] for r in rows]
                 conn.execute(
@@ -1874,6 +1979,7 @@ class Repository:
                     source_version=r["source_version"],
                     replay_of_revision=r["replay_of_revision"],
                     event=r["event"],
+                    extra=rules.headers(r["source_id"], r["url"]),
                 ),
                 "body": payload,
                 "success_status_codes": resolve(r["policy"], self.settings).success_status_codes,
@@ -2162,7 +2268,30 @@ _CLAIM_COLUMNS = (
     webhooks.c.replay_of_revision,
     webhooks.c.expires_at,
     webhooks.c.event,
+    webhooks.c.source_id,
 )
+
+
+def hold(conn: Connection, ids: list[int], now: int) -> int:
+    """Tira da fila pendentes de um destino pausado (D-82) guardando o prazo que restava. O
+    mínimo de 1 min garante uma tentativa ao retomar. Com um envio em voo, nada muda."""
+    left = webhooks.c.expires_at - now
+    result = conn.execute(
+        update(webhooks)
+        .where(
+            webhooks.c.id.in_(ids),
+            webhooks.c.status == PENDING,
+            or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now),
+        )
+        .values(
+            paused_left_ms=func.coalesce(
+                webhooks.c.paused_left_ms, case((left > 60_000, left), else_=60_000)
+            ),
+            next_attempt_at=None,
+            expires_at=None,
+        )
+    )
+    return int(result.rowcount or 0)
 
 
 def _due_conditions(

@@ -18,6 +18,7 @@ from sqlalchemy import and_, delete, insert, or_, select, text, update
 from . import __version__
 from .backup import AutoBackup
 from .db import MAINTENANCE_LOCK_ID
+from .destinations import Destinations
 from .hashing import canary_key
 from .repository import CANCELLED, DELIVERED, EXPIRED, PENDING, PutRequest, Repository
 from .schema import attempts, audit_log, ignored, incidents, labels, revisions, webhooks, workers
@@ -41,6 +42,7 @@ class Maintenance:
         self.settings = repo.settings
         self.clock = repo.clock
         self._last_sqlite_maintenance = 0
+        self.destinations = Destinations(repo)
         self.backup = AutoBackup(self.db.sqlite_path(), self.settings, self.clock)
 
     # ------------------------------------------------------------ Heartbeat
@@ -97,7 +99,9 @@ class Maintenance:
         with self.leader() as is_leader:
             if not is_leader:
                 return {"skipped": True}
-            result: dict[str, Any] = {"expired": self.expire_due()}
+            # Antes de expirar: o prazo de um destino pausado não corre (D-82).
+            result: dict[str, Any] = {"destinations": self.destinations.tick()}
+            result["expired"] = self.expire_due()
             result["canary"] = self.canary()
             result.update(self.prune())
             if self.db.is_sqlite:

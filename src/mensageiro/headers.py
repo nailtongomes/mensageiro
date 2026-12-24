@@ -21,6 +21,7 @@ def delivery_headers(
     source_version: int | None,
     replay_of_revision: int | None,
     event: str | None,
+    extra: dict[str, str] | None = None,
 ) -> dict[str, str]:
     headers = {
         "content-type": "application/json",
@@ -40,4 +41,9 @@ def delivery_headers(
         # Cabeçalho HTTP só leva ASCII. O PUT já recusa (D-60); pedidos antigos com acento saem
         # com o evento em percent-encoding em vez de falhar em todas as tentativas.
         headers["x-mensageiro-event"] = event if event.isascii() else quote(event, safe=_SAFE)
+    if extra:
+        # Cadastrados para o destino (D-82). Nome repetido: vale o que o operador cadastrou, uma
+        # vez só (nomes de cabeçalho não diferenciam maiúsculas).
+        names = {name.lower() for name in extra}
+        headers = {k: v for k, v in headers.items() if k not in names} | extra
     return headers
