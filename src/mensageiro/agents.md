@@ -13,6 +13,8 @@ cuja versão mais recente substitui a pendente. Use chaves distintas para evento
 - A credencial define a aplicação. Não envie a origem no corpo ou em cabeçalhos de publicação.
   `publisher` permite publicação e consulta. `reader` permite consulta. Ambos ficam na própria
   aplicação. `GET /v1/reports/efficiency` mede recuperação e tentativas extras em 24 horas.
+- Não peça nem copie secrets de assinatura (`whsec_`) para conversas, logs ou código. Quem opera o
+  serviço gera o secret do destino e o entrega ao cliente por um link de uso único.
 - `publisher` recebe 403 em shares (criar, listar e revogar), smoke e leitura de secret.
   Use token global administrativo nessas operações. O smoke padrão sem URL também aceita
   token global só de leitura. `can_write` em whoami significa administração global;
@@ -41,6 +43,8 @@ Envie o mesmo corpo em `PUT /v1/webhooks/42:123`. `200`/`201` confirmam gravaç�
 `GET /v1/webhooks/42:123` para acompanhar a entrega. `status=ignored` exige ler `reason`.
 O receptor deduplica por `webhook-id`, verifica a assinatura Standard Webhooks e ignora versões
 antigas. Uma entrega pode se repetir se o processo cair depois do envio.
+Para escrever o código que valida a assinatura, leia `GET /assinatura.md` (público, com exemplos).
+Leia `warnings` na resposta: o pedido foi aceito, mas algo dele não valeu.
 
 ## Analisar produção
 

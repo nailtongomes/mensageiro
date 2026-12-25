@@ -62,6 +62,11 @@ destinations = Table(
     Column("paused_at", BigInteger),
     Column("paused_until", BigInteger),
     Column("pause_reason", String(500)),
+    # Secret de assinatura do destino (D-85), somado ao de cada chave. NULL: só o da chave.
+    Column("secret_enc", Text),
+    Column("secret_set_at", BigInteger),
+    Column("secret_prev_enc", Text),
+    Column("secret_prev_until", BigInteger),
     Column("created_at", BigInteger, nullable=False),
     Column("updated_at", BigInteger, nullable=False),
     UniqueConstraint("source_id", "pattern", name="uq_destination_pattern"),
@@ -236,6 +241,18 @@ share_links = Table(
 )
 
 # Link de painel compartilhado por destino (D-84): um ativo por padrão; só o hash do token.
+# Link de uso único que entrega ao cliente o secret do destino (D-85). Só o hash do token.
+secret_links = Table(
+    "secret_links",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("destination_id", Integer, ForeignKey("destinations.id"), nullable=False, unique=True),
+    Column("token_hash", String(64), nullable=False, unique=True),
+    Column("created_at", BigInteger, nullable=False),
+    Column("created_by", String(64), nullable=False),
+    Column("expires_at", BigInteger, nullable=False),
+    Column("used_at", BigInteger, nullable=True),
+)
 destination_shares = Table(
     "destination_shares",
     metadata,

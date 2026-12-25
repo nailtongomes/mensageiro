@@ -119,6 +119,8 @@
   .filters input { width: 160px; }
   .filters input.wide { width: 240px; }
   .filters input[type="checkbox"], label.check input { width: auto; min-height: 0; padding: 0; accent-color: var(--accent); }
+  textarea { display: block; width: 100%; margin-bottom: 8px; padding: 8px 10px; resize: vertical; color: var(--text); background: var(--panel);
+             border: 1px solid var(--line); border-radius: 8px; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   .more { display: contents; }
   .more > summary { list-style: none; color: var(--muted); }
   .more > summary::-webkit-details-marker { display: none; }
@@ -370,15 +372,15 @@
     </div>
 
     <div id="tab-destinations" hidden>
-      <p class="intro">Cabeçalhos adicionais e pausa por destino. Use o host ou uma URL; <code>*</code> vale por qualquer
-        trecho (<code>*.exemplo.com</code>, <code>exemplo.com/cliente-a/*</code>). Se dois destinos alcançam a mesma URL, valem os
+      <p class="intro">Assinatura, cabeçalhos adicionais e pausa por destino. Use o host ou uma URL; <code>*</code> vale por qualquer
+        trecho (<code>*.exemplo.com</code>, <code>exemplo.com/cliente-a/*</code>). Se dois destinos alcançam a mesma URL, valem a assinatura e os
         cabeçalhos do mais específico. O que não está cadastrado segue como sempre.</p>
       <div class="toolbar"><button class="primary" id="d-new">Cadastrar destino…</button>
         <span class="sep"></span>
         <button class="small" id="d-pause-many" disabled>Pausar selecionados…</button>
         <button class="small" id="d-resume-many" disabled>Retomar selecionados</button>
         <span class="muted" id="d-selected" aria-live="polite"></span></div>
-      <div class="scroll"><table><thead><tr><th><input type="checkbox" id="d-all" aria-label="selecionar todos os destinos"></th><th>destino</th><th>cabeçalhos</th><th>situação</th><th class="num">pendentes</th><th class="num">401/403</th><th></th></tr></thead>
+      <div class="scroll"><table><thead><tr><th><input type="checkbox" id="d-all" aria-label="selecionar todos os destinos"></th><th>destino</th><th>assinatura</th><th>cabeçalhos</th><th>situação</th><th class="num">pendentes</th><th class="num">401/403</th><th></th></tr></thead>
         <tbody id="destinations"></tbody></table></div>
     </div>
 
@@ -665,7 +667,7 @@ function sourceDetails(s) {
     h("pre", {}, `await fetch("${url}", {method:"PUT", headers:{Authorization:"Bearer "+token, "Content-Type":"application/json"}, body:JSON.stringify(${payload})})`),
     h("pre", {}, `requests.put("${url}", headers={"Authorization":"Bearer "+token}, json=${payload}, timeout=10)`));
 }
-$("drawer").addEventListener("close", () => { if ($("issued")) $("drawer-body").replaceChildren(); });
+$("drawer").addEventListener("close", () => { if ($("issued") || $("g-secret")) $("drawer-body").replaceChildren(); });
 
 // Um prazo também cobre o corpo JSON. Cancelamento de consulta substituída é silencioso.
 async function request(path, opts, read) {
@@ -1306,6 +1308,7 @@ async function loadDestinations() {
     h("td", {}, h("input", { type: "checkbox", value: x.id, "aria-label": "selecionar " + x.pattern,
       onchange: (e) => { if (e.target.checked) selected.add(x.id); else selected.delete(x.id); showSelected(); } })),
     h("td", { class: "mono" }, x.pattern),
+    h("td", {}, h("button", { class: "small", "aria-label": "assinatura de " + x.pattern, onclick: () => signature(x.id) }, x.signed ? "Ativa…" : "Configurar…")),
     h("td", {}, x.headers.length ? x.headers.map((e) => h("div", { class: "mono", style: "max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap", title: e.name + ": " + e.value }, e.name + ": " + e.value)) : "—"),
     h("td", {}, h("span", { class: "sit " + (x.paused ? "warning" : "ok") }, x.paused ? "pausado" : "ativo"),
       x.paused ? h("div", { class: "muted" }, when(x.paused_at), x.paused_until ? " · volta em " + dt(x.paused_until) : "", x.pause_reason ? " · " + x.pause_reason : "") : null),
@@ -1317,7 +1320,7 @@ async function loadDestinations() {
         : h("button", { class: "small", onclick: () => pauseDestinations({ ids: [x.id] }, "Pausar " + x.pattern, x.pending) }, "Pausar"), " ",
       h("button", { class: "small", onclick: () => shareDestination(x.pattern) }, "Compartilhar"), " ",
       h("button", { class: "small danger", onclick: () => removeDestination(x) }, "Remover"))),
-    7, "Nenhum destino cadastrado: todos os envios seguem com os cabeçalhos padrão.");
+    8, "Nenhum destino cadastrado: todos os envios seguem com os cabeçalhos padrão.");
   showSelected();
 }
 const MAX_HEADERS = 3;
@@ -1393,8 +1396,76 @@ async function resumeDestinations(ids, pattern) {
     + (held ? ` ${held} pendente(s) seguem paradas por outro cadastro: veja a aba Destinos.` : ""));
   selected.clear(); loadDestinations().catch(showError); afterChange();
 }
+// ------------------------------------------------------------------ secret do destino (D-85)
+async function signature(ident, link) {
+  const s = await api(`/v1/destinations/${ident}/secret`), path = `/v1/destinations/${ident}/secret`;
+  const back = () => { loadDestinations().catch(showError); return signature(ident); };
+  const own = h("input", { class: "wide", id: "g-own", autocomplete: "off", spellcheck: "false", placeholder: "whsec_…", "aria-label": "secret existente" });
+  const useOwn = h("details", {}, h("summary", {}, "Usar um secret que o cliente já tem"),
+    h("form", { class: "filters", onsubmit: async (ev) => { ev.preventDefault(); await post(path, { secret: own.value.trim() }); toast("Secret salvo."); await back(); } },
+      own, h("button", {}, "Salvar")));
+  own.required = true;
+  const guide = h("button", { class: "small", onclick: async () => {
+    const text = await (await raw("/assinatura.md")).text();
+    if (!navigator.clipboard) throw new Error("cópia indisponível aqui (exige HTTPS); abra a página de instruções");
+    await navigator.clipboard.writeText(text); toast("Instruções copiadas.");
+  } }, "Copiar instruções");
+  const page = h("a", { href: "/assinatura", target: "_blank", rel: "noreferrer" }, "abrir a página");
+  if (!s.secret) {
+    openDrawer("Assinatura de " + s.pattern, [],
+      h("p", { class: "intro" }, "Gera um secret único para este destino. O cliente o usa para conferir que os webhooks vieram de você."),
+      h("p", { class: "muted" }, "Vale para todos os envios que o destino alcança, inclusive os pendentes. A assinatura atual continua indo junto: quem já confere não precisa mudar nada."),
+      h("p", {}, h("button", { class: "primary", id: "g-create", onclick: async () => { await post(path); toast("Secret gerado. Envie ao cliente."); await back(); } }, "Gerar secret")), useOwn,
+      h("h3", {}, "Instruções para o cliente"), h("div", { class: "row" }, guide, page));
+    return;
+  }
+  const value = h("pre", { id: "g-secret" }, "whsec_" + "•".repeat(24));
+  const show = h("button", { class: "small", id: "g-show", onclick: () => {
+    const hidden = show.textContent === "Mostrar";
+    value.textContent = hidden ? s.secret : "whsec_" + "•".repeat(24); show.textContent = hidden ? "Ocultar" : "Mostrar";
+  } }, "Mostrar");
+  const state = !s.link ? "Nenhum link gerado."
+    : s.link.used_at ? `Aberto pelo cliente em ${dt(s.link.used_at)}. Se ele diz que não abriu, troque o secret.`
+    : s.link.expires_at < Date.now() ? `Venceu em ${dt(s.link.expires_at)} sem ser aberto.`
+    : `Ainda não aberto. Vence em ${dt(s.link.expires_at)}.`;
+  const headers = h("textarea", { id: "g-headers", rows: 4, required: true, spellcheck: "false", placeholder: "webhook-id: msg_…\nwebhook-timestamp: 17…\nwebhook-signature: v1,…", "aria-label": "cabeçalhos recebidos" });
+  const body = h("textarea", { id: "g-body", rows: 4, required: true, spellcheck: "false", placeholder: "corpo recebido, sem alterar nada", "aria-label": "corpo recebido" });
+  const computed = h("input", { id: "g-computed", style: "flex:1;min-width:220px", autocomplete: "off", spellcheck: "false", placeholder: "assinatura que o código do cliente calculou (opcional)", "aria-label": "assinatura calculada pelo cliente" });
+  const result = h("div", { id: "g-result", "aria-live": "polite" });
+  const check = async (ev) => {
+    ev.preventDefault();
+    const r = await post(path + "/check", { headers: headers.value, body: body.value, computed: computed.value || null });
+    result.replaceChildren(h("p", {}, h("span", { class: "sit " + (r.ok ? "ok" : "critical") }, r.ok ? "a assinatura confere" : "não confere")),
+      h("ul", {}, ...r.notes.map((n) => h("li", {}, n.message))));
+  };
+  const rotate = async () => {
+    if (!(await ask({ title: "Trocar o secret?", text: `${s.pattern}\nDurante a carência (24 horas por padrão), os envios levam as duas assinaturas, a nova e a antiga, para o cliente trocar sem perder nada. O link anterior deixa de valer.`, ok: "Trocar" }))) return;
+    await post(path); toast("Secret trocado. Envie o novo ao cliente."); await back();
+  };
+  const off = async () => {
+    if (!(await ask({ title: "Desativar a assinatura deste destino?", text: `${s.pattern}\nO cliente que confere com este secret passa a recusar os próximos envios.`, ok: "Desativar", danger: true }))) return;
+    await raw(path, { method: "DELETE" }); toast("Assinatura do destino desativada."); await back();
+  };
+  openDrawer("Assinatura de " + s.pattern, [],
+    h("h3", {}, "1. Enviar ao cliente"),
+    h("p", { class: "muted" }, "O link mostra o secret uma única vez, com as instruções e exemplos de código. " + state),
+    link ? h("div", {}, h("pre", { id: "issued" }, link.url), h("div", { class: "row" }, copyButton(link.url, "Copiar link"),
+      h("span", { class: "muted" }, `Copie agora: ele não aparece de novo. Vence em ${dt(link.expires_at)}.`))) : null,
+    h("div", { class: "row", style: "margin-top:8px" },
+      h("button", { class: link ? "small" : "primary", id: "g-link", onclick: async () => {
+        if (s.link && !s.link.used_at && !(await ask({ title: "Gerar outro link?", text: "O anterior deixa de funcionar.", ok: "Gerar" }))) return;
+        await signature(ident, await post(path + "/link")); } }, "Gerar link de uso único"), guide, page),
+    h("h3", {}, "2. Secret"), value,
+    h("div", { class: "row" }, show, copyButton(s.secret), h("span", { class: "muted" }, "desde " + dt(s.since))),
+    s.previous ? h("p", { class: "muted", id: "g-previous" }, `O secret anterior ainda assina junto até ${dt(s.previous.valid_until)}.`) : null,
+    h("h3", {}, "3. Conferir uma assinatura"),
+    h("p", { class: "muted" }, "O cliente diz que não bate? Cole o que ele recebeu. Nada fica gravado."),
+    h("form", { id: "g-check", onsubmit: check }, headers, body, h("div", { class: "filters" }, computed, h("button", {}, "Conferir"))), result,
+    h("h3", {}, "Trocar ou desativar"),
+    h("div", { class: "row" }, h("button", { class: "small", id: "g-rotate", onclick: rotate }, "Trocar secret…"), h("button", { class: "small danger", id: "g-off", onclick: off }, "Desativar…")), useOwn);
+}
 async function removeDestination(x) {
-  if (!(await ask({ title: "Remover este destino?", text: `${x.pattern}\nOs próximos envios saem sem os cabeçalhos dele` + (x.paused ? ", e a pausa termina." : "."), ok: "Remover", danger: true }))) return;
+  if (!(await ask({ title: "Remover este destino?", text: `${x.pattern}\nOs próximos envios saem sem os cabeçalhos` + (x.signed ? " nem a assinatura dele: o cliente que confere com este secret passa a recusar" : " dele") + (x.paused ? ", e a pausa termina." : "."), ok: "Remover", danger: true }))) return;
   await raw("/v1/destinations/" + x.id, { method: "DELETE" });
   toast("Destino removido."); loadDestinations().catch(showError); afterChange();
 }

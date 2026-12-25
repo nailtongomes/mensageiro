@@ -236,7 +236,8 @@ validar e normalizar a URL (ex.: `http://` → `https://`) ao cadastrar o pedido
 **D-41. Secret por cliente fica com a origem.** Para migrar os clientes do `verify_code` no corpo
 para a assinatura Standard Webhooks, a origem guarda um `whsec_` por cliente e o envia em todo
 PUT (`secret`); o serviço não ganha uma tabela de secrets por `user_id` agora. Enquanto a migração
-não acontece, `verify_code` segue no payload como campo protegido (D-36).
+não acontece, `verify_code` segue no payload como campo protegido (D-36). *A D-85 acrescenta um
+secret por destino, guardado aqui; mandar o `secret` no PUT continua valendo.*
 
 **D-42. Vagas de envio valem para o HTTP, não para a gravação do resultado.** `CONCURRENCY` e
 `PER_HOST_CONCURRENCY` contam envios HTTP em andamento. A entrega solta as duas vagas assim que a
@@ -1086,3 +1087,32 @@ cadastro fica no Mensageiro, por aplicação (D-79), na aba **Destinos** ou em `
   mesmos; excluir as compactadas seria mais rápido e mudaria os totais.
 - **Link de análise em fluxo.** O resumo (D-74) lê o período linha a linha e guarda só as contas. A
   resposta não muda.
+
+**D-85. O destino pode ter um secret de assinatura próprio (versão 1.16.0).** Substitui a parte da
+D-41 que deixava o secret por cliente só com a origem: sem um `secret` no PUT, cada chave tem o seu,
+e o cliente não tinha um valor único para validar.
+
+- **Soma, não substitui.** O envio leva uma assinatura por secret, a do destino primeiro. Quem já
+  valida pelo secret da chave continua validando. Sem secret no destino, nada muda.
+- **Aplicado na reserva**, como os cabeçalhos da D-82: vale para as pendentes e para a próxima
+  tentativa. Usa o cadastro mais específico **que tem secret**; um cadastro só com cabeçalhos ou
+  pausa não esconde o secret de um mais geral.
+- **Troca com carência** (`SECRET_ROTATION_GRACE_SECONDS`, 1 dia): os dois assinam juntos. Gerar ou
+  trocar não antecipa as pendentes: o cliente ainda precisa configurar o lado dele.
+- **Se o secret do destino não decifra**, o envio sai com a assinatura da chave e o erro vai para o
+  log. Expirar a fila inteira do destino (D-63) seria pior: quem confere recusa e recebe de novo.
+- **Cabeçalho cadastrado `webhook-*` e secret não convivem** no mesmo cadastro: o cabeçalho
+  invalidaria a assinatura.
+- **Link de uso único para entregar o secret.** Um ativo por destino, de 1 a 168 horas (padrão 72),
+  só o hash do token no banco. O token vai no fragmento da URL, que o navegador não envia: não fica
+  em log de proxy nem de servidor. O secret só sai num `POST` do botão, então a prévia de um
+  aplicativo de mensagens não gasta o link. Trocar ou desativar o secret derruba o link. A abertura
+  vai para a auditoria com o IP; se o cliente diz que não abriu, o secret deve ser trocado.
+- **Conferência sem gravar nada.** Testa os erros conhecidos e diz qual foi. Pelo link, só depois de
+  aberto e até ele vencer.
+- **Só o token administrativo** lê, gera ou troca o secret. Leitura, publicação, supervisão e o link
+  de análise não alcançam. A lista de destinos diz apenas se há assinatura (`signed`).
+- **`warnings` na resposta de publicação.** Conteúdo repetido segue sem trocar o `secret`, como
+  antes, mas agora a resposta diz isso.
+- **Chave simétrica.** Assinatura com chave pública dispensaria entregar um segredo, mas poucas
+  bibliotecas Standard Webhooks a validam hoje. Fica para quando houver suporte.

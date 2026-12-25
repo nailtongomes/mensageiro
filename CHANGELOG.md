@@ -11,6 +11,30 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.16.0] - 2026-12-25
+
+Assinatura por destino: um secret único para o cliente validar os webhooks (D-85). Tem uma
+migração (colunas e tabela novas, instantânea), aplicada ao iniciar.
+
+### Adicionado
+
+- **Secret de assinatura por destino**, na aba Destinos: gerar, copiar, trocar e desativar. Vale
+  para todos os envios que o destino alcança, inclusive os pendentes, sem mudar a aplicação de
+  origem. A assinatura de cada chave continua indo junto: quem já valida não muda nada.
+- **Link de uso único para o cliente**, com o secret, as instruções e exemplos em Python, Node.js e
+  PHP. As instruções também ficam públicas em `/assinatura` e `/assinatura.md`.
+- **Conferir uma assinatura:** cole os cabeçalhos e o corpo recebidos, e a tela diz o que está
+  errado (JSON reformatado, secret usado como texto, resultado em hexadecimal, relógio fora da
+  hora...). O operador usa no painel; o cliente, na página do link.
+- `warnings` na resposta do `PUT`, do lote e da ingestão: avisa quando o `secret` enviado foi
+  ignorado porque o conteúdo não mudou. Antes isso acontecia em silêncio.
+- `signed` nos itens de `GET /v1/destinations` e `signature_guide` em `/v1/info`.
+
+### Alterado
+
+- O teste de destino e a exportação com `include_secret` usam o secret do destino, se houver.
+- `mensageiro reencrypt-secrets` inclui os secrets dos destinos.
+
 ## [1.15.0] - 2026-12-24
 
 Link compartilhado e pausa em lote por destino, otimizações e correções (D-84). Tem uma migração

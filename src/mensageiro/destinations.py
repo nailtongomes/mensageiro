@@ -26,8 +26,9 @@ from .hashing import encode_payload, normalize_url, url_host
 from .headers import FRAMING_HEADERS
 from .policy import resolve
 from .repository import PENDING, Claim, Conflict, NotFound, Repository, ServiceError, hold
-from .schema import destinations, webhooks
+from .schema import destinations, secret_links, webhooks
 from .scope import source_id
+from .signing import Signing, check_header_names
 
 log = logging.getLogger(__name__)
 
@@ -121,6 +122,7 @@ class Destinations:
         self.repo = repo
         self.db = repo.db
         self.clock = repo.clock
+        self.signing = Signing(self)
         self._synced: tuple[Any, int] | None = None  # cadastros e hora da última conferência
 
     # ------------------------------------------------------------ Consulta
@@ -194,6 +196,7 @@ class Destinations:
             "id": row["id"],
             "pattern": row["pattern"],
             "headers": json.loads(row["headers"]),
+            "signed": row["secret_enc"] is not None,  # o valor só sai em /secret (D-85)
             "paused": paused,
             "paused_at": row["paused_at"] if paused else None,
             "paused_until": row["paused_until"] if paused else None,
@@ -251,6 +254,8 @@ class Destinations:
             now = self.clock.now_ms()
             row = self._load(conn, ident)
             self._check_free(conn, row["source_id"], body.pattern, ident)
+            if row["secret_enc"] is not None:
+                check_header_names(h.name for h in body.headers)
             conn.execute(
                 update(destinations)
                 .where(destinations.c.id == ident)
@@ -277,6 +282,7 @@ class Destinations:
     def delete(self, ident: int, actor: str) -> None:
         with self.db.write() as conn:
             row = self._load(conn, ident)
+            conn.execute(delete(secret_links).where(secret_links.c.destination_id == ident))
             conn.execute(delete(destinations).where(destinations.c.id == ident))
             now = self.clock.now_ms()
             self.repo._audit(conn, actor, "destination_delete", row["pattern"], 1, None, now)
@@ -518,7 +524,7 @@ class Destinations:
     def probe(self, ident: int, url: str | None) -> Claim:
         """Monta um envio de teste (não gravado) para a URL, com os cabeçalhos do cadastro. Sem
         ``url``, usa a do webhook mais recente que o padrão alcança; a assinatura usa o secret
-        desse webhook, para o destino que confere ``webhook-signature``."""
+        do destino, se houver, e o desse webhook, para quem confere ``webhook-signature``."""
         with self.db.read() as conn:
             now = self.clock.now_ms()
             row = self._load(conn, ident)
@@ -548,7 +554,11 @@ class Destinations:
             url=target,
             url_host=url_host(target),
             body=encode_payload(body).encode(),
-            secrets=[self._secret(found.secret_enc if found else None)],
+            secrets=self.repo._with_destination(
+                rules.secrets_enc(row["source_id"], target),
+                [self._secret(found.secret_enc if found else None)],
+                {},
+            ),
             attempts=0,
             policy=resolve(None, self.repo.settings),
             source_version=None,

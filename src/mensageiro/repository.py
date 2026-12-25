@@ -159,6 +159,7 @@ class PutResult:
     ignored: bool = False
     reason: str | None = None
     ignored_id: int | None = None
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -679,7 +680,14 @@ class Repository:
                     .values(**changes, updated_at=now)
                 )
             return PutResult(
-                req.key, row["revision"], row["status"], False, False, sv, row["message_id"]
+                req.key,
+                row["revision"],
+                row["status"],
+                False,
+                False,
+                sv,
+                row["message_id"],
+                warnings=self._secret_warning(req, row),
             )
 
         if (
@@ -1038,14 +1046,13 @@ class Repository:
         broken: list[Any] = []
         held: list[int] = []
         rules = load_rules(conn, now) if rows else None
+        opened: dict[tuple[str, ...], list[str]] = {}
         for row in rows:
             if rules is not None and rules.paused(row["source_id"], row["url"]):
                 held.append(row["id"])  # D-82: sai da fila até o destino ser retomado
                 continue
             try:
-                secrets_ = [self.box.decrypt(row["secret_enc"])]
-                if row["secret_prev_enc"] and (row["secret_prev_until"] or 0) > now:
-                    secrets_.append(self.box.decrypt(row["secret_prev_enc"]))
+                secrets_ = self._row_secrets(row, now)
                 body = self._reveal(row["payload"] or "{}", row["sensitive_enc"]).encode()
             except Exception as exc:
                 # Só o tipo do erro vai para o log: nunca o conteúdo cifrado nem o secret.
@@ -1060,6 +1067,9 @@ class Repository:
                 )
                 broken.append(row)
                 continue
+            if rules is not None:
+                shared = rules.secrets_enc(row["source_id"], row["url"])
+                secrets_ = self._with_destination(shared, secrets_, opened)
             policy = policies.get(row["policy"])
             if policy is None:
                 policy = policies[row["policy"]] = resolve(row["policy"], self.settings)
@@ -1095,6 +1105,46 @@ class Repository:
             # Na mesma transação: a busca seguinte já não vê estas como livres.
             conn.execute(_CLAIM_LEASE, params)
         return len(broken) + len(held)
+
+    def _secret_warning(self, req: PutRequest, row: Any) -> list[str]:
+        """Conteúdo repetido não troca o secret da chave; em silêncio, a origem só
+        descobria quando o cliente recusava a assinatura (D-85)."""
+        if req.secret is None:
+            return []
+        try:
+            if self.box.decrypt(row["secret_enc"]) == req.secret:
+                return []
+        except RuntimeError:
+            return []
+        return [
+            "secret ignorado: o conteúdo não mudou, e a chave mantém o secret anterior. Para "
+            "trocar, use POST /v1/webhooks/{key}/secret/rotate."
+        ]
+
+    def _row_secrets(self, row: Any, now: int) -> list[str]:
+        """Secret da chave e, na carência da troca, o anterior."""
+        out = [self.box.decrypt(row["secret_enc"])]
+        if row["secret_prev_enc"] and (row["secret_prev_until"] or 0) > now:
+            out.append(self.box.decrypt(row["secret_prev_enc"]))
+        return out
+
+    def _with_destination(
+        self, shared: tuple[str, ...], own: list[str], opened: dict[tuple[str, ...], list[str]]
+    ) -> list[str]:
+        """Soma os secrets do destino (D-85) aos da chave: vai uma assinatura por secret, e quem
+        já validava pelo da chave continua validando. ``opened`` evita decifrar o mesmo secret a
+        cada linha."""
+        if not shared:
+            return own
+        if shared not in opened:
+            try:
+                opened[shared] = [self.box.decrypt(s) for s in shared]
+            except RuntimeError as exc:
+                # Sem a chave de criptografia certa: o envio sai só com a assinatura da chave, e
+                # quem confere a do destino recusa e recebe de novo depois do conserto.
+                log.error("secret do destino não decifra (%s); envio sem ele", type(exc).__name__)
+                opened[shared] = []
+        return list(dict.fromkeys([*opened[shared], *own]))
 
     def _finish_undecryptable(self, conn: Connection, rows: list[Any], now: int) -> None:
         """Encerra revisões que não decifram (linhas já travadas pela reserva)."""
@@ -1972,7 +2022,8 @@ class Repository:
 
         Cada item traz URL, corpo e cabeçalhos Standard Webhooks assinados agora (o receptor
         costuma aceitar alguns minutos de diferença no ``webhook-timestamp``); com
-        ``include_secret`` traz também o secret, para o processo externo reassinar.
+        ``include_secret`` traz também o secret (o do destino, se houver), para o processo
+        externo reassinar.
 
         ``handoff`` transfere a responsabilidade: as pendentes e expiradas exportadas viram
         ``cancelled`` com ``finish_reason=exported`` na mesma transação, e o worker não as envia
@@ -2025,10 +2076,10 @@ class Repository:
                 )
         timestamp = int(time.time())
         items = []
+        opened: dict[tuple[str, ...], list[str]] = {}
         for r in rows:
-            secrets_ = [self.box.decrypt(r["secret_enc"])]
-            if r["secret_prev_enc"] and (r["secret_prev_until"] or 0) > now:
-                secrets_.append(self.box.decrypt(r["secret_prev_enc"]))
+            shared = rules.secrets_enc(r["source_id"], r["url"])
+            secrets_ = self._with_destination(shared, self._row_secrets(r, now), opened)
             payload = self._reveal(r["payload"], r["sensitive_enc"])
             body = payload.encode()
             item: dict[str, Any] = {

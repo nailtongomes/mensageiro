@@ -200,9 +200,17 @@ class Rule:
     headers: tuple[tuple[str, str], ...]
     paused_at: int | None
     paused_until: int | None
+    secrets_enc: tuple[str, ...] = ()  # o atual e, na carência, o anterior (D-85)
 
     def paused(self, now: int) -> bool:
         return self.paused_at is not None and (self.paused_until is None or self.paused_until > now)
+
+
+def _valid_secrets(row: Mapping[str, Any], now: int) -> tuple[str, ...]:
+    if not row["secret_enc"]:
+        return ()
+    previous = row["secret_prev_enc"] if (row["secret_prev_until"] or 0) > now else None
+    return (row["secret_enc"], previous) if previous else (row["secret_enc"],)
 
 
 class Rules:
@@ -217,12 +225,14 @@ class Rules:
                 headers=tuple((h["name"], h["value"]) for h in json.loads(r["headers"])),
                 paused_at=r["paused_at"],
                 paused_until=r["paused_until"],
+                secrets_enc=_valid_secrets(r, now),
             )
             for r in rows
         ]
         # O mais específico primeiro; no empate, o mais antigo.
         self.items.sort(key=lambda r: (-matcher(r.pattern).weight, r.id))
         self._with_headers = [r for r in self.items if r.headers]
+        self._with_secret = [r for r in self.items if r.secrets_enc]
         self._paused = [r for r in self.items if r.paused(now)]
 
     @property
@@ -246,6 +256,14 @@ class Rules:
         rule = self.header_rule(source, url)
         return dict(rule.headers) if rule else {}
 
+    def secrets_enc(self, source: int, url: str) -> tuple[str, ...]:
+        """Secrets (cifrados) do cadastro mais específico que tem um. Um cadastro só com
+        cabeçalhos ou pausa não esconde o secret de um mais geral."""
+        for rule in self._with_secret:
+            if rule.source_id == source and matcher(rule.pattern).matches(url):
+                return rule.secrets_enc
+        return ()
+
     def paused(self, source: int, url: str) -> bool:
         """Qualquer cadastro pausado que alcance a URL segura o envio."""
         return any(r.source_id == source and matcher(r.pattern).matches(url) for r in self._paused)
@@ -254,7 +272,11 @@ class Rules:
 NO_RULES = Rules([], 0)
 _PAUSED = select(destinations).where(destinations.c.paused_at.is_not(None))
 _ACTIVE = select(destinations).where(
-    or_(destinations.c.headers != "[]", destinations.c.paused_at.is_not(None))
+    or_(
+        destinations.c.headers != "[]",
+        destinations.c.paused_at.is_not(None),
+        destinations.c.secret_enc.is_not(None),
+    )
 )
 
 
