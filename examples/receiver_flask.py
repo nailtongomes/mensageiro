@@ -11,7 +11,8 @@ from flask import Flask, abort, request
 from standardwebhooks.webhooks import Webhook, WebhookVerificationError
 
 app = Flask(__name__)
-# Secret da chave (GET /v1/webhooks/{key}/secret) ou o seu, enviado no campo "secret" do PUT.
+# Secret do destino (painel, aba Destinos), o da chave (GET /v1/webhooks/{key}/secret) ou o seu,
+# enviado no campo "secret" do PUT.
 SECRET = os.environ["WEBHOOK_SECRET"]
 
 seen_messages: set[str] = set()  # em produção: tabela com índice único / TTL

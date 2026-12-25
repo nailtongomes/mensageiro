@@ -11,8 +11,9 @@ Estados intermediários ainda não enviados são descartados de propósito: se `
 estava pendente quando chegou `entregue`, só `entregue` é entregue.
 
 - Python + FastAPI, SQLite (padrão) ou PostgreSQL, sem Redis nem broker.
-- Assinatura [Standard Webhooks](https://www.standardwebhooks.com/) com secret por chave,
-  guardado criptografado.
+- Assinatura [Standard Webhooks](https://www.standardwebhooks.com/) com secret por chave
+  e, se quiser, [um por destino](docs/api.md#secret-por-destino), entregue ao cliente por um link
+  de uso único. Guardados criptografados.
 - Retentativas persistentes com backoff e variação aleatória, TTL e política ajustável por chave.
 - Painel em `/dashboard`, estatísticas com filtros e agrupamentos, alertas em `/v1/alerts`,
   métricas Prometheus em `/metrics`.
@@ -65,7 +66,7 @@ Demo com dados fictícios, sem rede e sem configurar nada (painel em
 `http://localhost:8080/dashboard`, token `demo`):
 
 ```bash
-docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.15.0 demo
+docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.16.0 demo
 ```
 
 Com o [`compose.yaml`](compose.yaml) de exemplo (mensageiro + receptor de demonstração):
@@ -82,7 +83,7 @@ TOKEN=$(openssl rand -hex 32)
 docker run -d --name mensageiro -p 127.0.0.1:8080:8080 \
   -e MENSAGEIRO_API_TOKENS="$TOKEN" \
   -v mensageiro-data:/data \
-  ghcr.io/nailtongomes/mensageiro:1.15.0 serve
+  ghcr.io/nailtongomes/mensageiro:1.16.0 serve
 ```
 
 A porta fica só em `127.0.0.1`. Em produção, ponha o proxy reverso na frente (os compose de

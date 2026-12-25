@@ -110,7 +110,7 @@ destinos `test://` sob o `user_id` de teste. Ele não depende do código do Flas
 própria imagem:
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.15.0 adequacy \
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.16.0 adequacy \
   --url https://mensageiro.exemplo.com --token "$MENSAGEIRO_TOKEN" \
   --ingest-token "$MENSAGEIRO_INGEST_TOKEN"
 ```
@@ -351,8 +351,9 @@ Duas formas de fechar:
 - **Pelo menos uma vez**: os clientes atuais não deduplicam por `webhook-id`; a entrega
   ordenada evita estados fora de ordem, e `data.updated_at` permite ignorar versões antigas.
 - **Assinatura**: os envios saem assinados (Standard Webhooks) além do `verify_code` no corpo.
-  Para migrar os clientes para a assinatura, guarde um `whsec_` por cliente no FlaskHub e mande
-  em todo PUT (`secret`) ([D-41](decisoes.md)).
+  Para migrar um cliente, gere o secret do destino dele na aba Destinos e mande o link de uso único:
+  não é preciso mudar o FlaskHub ([D-85](decisoes.md)). Se dois clientes usam a mesma URL, guarde
+  um `whsec_` por cliente no FlaskHub e mande em todo PUT (`secret`) ([D-41](decisoes.md)).
 
 ## Painel do cliente no FlaskHub
 

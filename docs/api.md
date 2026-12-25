@@ -91,7 +91,7 @@ mesma chave não é aplicado e responde `200`:
 ```json
 {"key": "42:123", "revision": 3, "status": "ignored", "changed": false,
  "source_version": 5, "message_id": "msg_...", "spooled": false,
- "ignored": true, "reason": "terminal", "ignored_id": 17}
+ "ignored": true, "reason": "terminal", "ignored_id": 17, "warnings": []}
 ```
 
 - Vale com a revisão terminal ainda pendente ou já entregue, e com qualquer `source_version`
@@ -217,7 +217,7 @@ completo. A resposta é `200` com um resultado por item, na ordem enviada:
  "results": [
   {"index": 0, "status_code": 201, "key": "42:123", "revision": 1, "status": "pending",
    "changed": true, "source_version": 8, "message_id": "msg_...", "spooled": false,
-   "ignored": false, "reason": null, "ignored_id": null},
+   "ignored": false, "reason": null, "ignored_id": null, "warnings": []},
   {"index": 1, "status_code": 409, "key": "42:124", "error": "conflict",
    "message": "source_version menor que a atual", "current_source_version": 5},
   {"index": 2, "status_code": 422, "key": "42:125", "error": "validation_error",
@@ -334,7 +334,8 @@ Um domínio com acento vale igual nas duas formas (`café.com.br` e `xn--caf-dma
 
 Se dois padrões alcançam a mesma URL, valem os cabeçalhos do mais específico; os dois não se
 somam. Um nome igual ao de um cabeçalho do Mensageiro o substitui: não use os `webhook-*` se o
-cliente confere a assinatura.
+cliente confere a assinatura. O destino também pode ter um
+[secret de assinatura](#secret-por-destino); `signed` diz se tem.
 
 | Rota | Efeito |
 |---|---|
@@ -462,7 +463,9 @@ sem payload, URL nem detalhes internos. Com `format=csv`, uma linha por item.
 `GET /v1/audit?limit=50&cursor=&action=&actor=` lista as ações administrativas feitas pela API,
 pelo painel ou pela linha de comando: `retry`, `replay`, `cancel`, `bulk_retry`, `bulk_abort`,
 `export_with_secret`, `export_handoff`, `release_ignored`, `dismiss_ignored`,
-`bulk_release_ignored`, `bulk_dismiss_ignored`, `share_create`, `share_replace`, `share_revoke`,
+`bulk_release_ignored`, `bulk_dismiss_ignored`, `destination_secret_create`,
+`destination_secret_rotate`, `destination_secret_delete`, `secret_link_create`,
+`secret_link_revoke`, `secret_link_open` (ator `link`, com o IP), `share_create`, `share_replace`, `share_revoke`,
 `test_run`, `version_tie` (empate resolvido pelo serviço, ator `origem`, [D-46](decisoes.md)) e, da CLI (D-29), `maintenance`, `reencrypt_secrets` e `test_run`. Cada item traz `at`, `actor` (impressão digital do token, nunca o token, ou
 `cli`), `target` (chave, id ou filtros em JSON), `count` e `note`. Aceita `format=csv`.
 
@@ -572,7 +575,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.15.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.16.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -675,6 +678,33 @@ conexão vem de loopback ou rede privada (o proxy); de IP público, vale o IP da
 Secrets são cifrados em repouso (Fernet, chave em `MENSAGEIRO_ENCRYPTION_KEYS`) e nunca
 aparecem em listagens nem em logs. Sobrescrever o payload preserva o secret.
 
+Um `PUT` com o mesmo conteúdo e outro `secret` não troca o secret: a resposta traz o aviso em
+`warnings`. Use a rota de rotação.
+
+### Secret por destino
+
+Um secret único para o cliente validar todos os webhooks que recebe ([D-85](decisoes.md)). No
+painel: aba **Destinos**, coluna **assinatura**. Pela API, com token completo:
+
+| Rota | Efeito |
+|---|---|
+| `POST /v1/destinations/{id}/secret` | Gera ou troca. Corpo opcional `{"secret": "whsec_...", "grace_seconds": 86400}`; na troca, o anterior assina junto pela carência |
+| `GET /v1/destinations/{id}/secret` | `secret` (`null` se não há), `since`, `previous` e `link` (`created_at`, `expires_at`, `used_at`) |
+| `DELETE /v1/destinations/{id}/secret` | Desativa: os próximos envios saem só com a assinatura da chave |
+| `POST /v1/destinations/{id}/secret/link` | Link que mostra o secret **uma vez**, com instruções. Corpo opcional `{"hours": 72}` (1 a 168). Responde `url` e `expires_at`; substitui o anterior |
+| `DELETE /v1/destinations/{id}/secret/link` | Revoga o link |
+| `POST /v1/destinations/{id}/secret/check` | Confere um envio: `{"headers": "...", "body": "...", "computed": null}`. Responde `ok` e `notes` (`code` e `message`). Nada é gravado |
+
+- Vale para todos os envios que o padrão alcança, inclusive os pendentes. A assinatura da chave
+  continua indo junto: `webhook-signature` passa a ter mais de uma, separadas por espaço, e o
+  receptor aceita se **qualquer uma** conferir. As bibliotecas Standard Webhooks já fazem isso.
+- `headers` aceita linhas `nome: valor`, JSON ou um comando curl. `computed` é a assinatura que o
+  código do cliente calculou: a resposta diz qual foi o erro de conta.
+- As instruções para o cliente, com exemplos em Python, Node.js e PHP, são públicas e não têm
+  segredos: `/assinatura` (página) e `/assinatura.md`.
+- O link funciona no endereço de `MENSAGEIRO_PUBLIC_URL`. O proxy precisa liberar `/assinatura`,
+  `/assinatura.md`, `/assinatura/abrir` e `/assinatura/conferir`.
+
 ## Entrega
 
 - Método `POST`, corpo = `payload` em JSON compacto (ordem das chaves preservada).
@@ -692,7 +722,7 @@ aparecem em listagens nem em logs. Sobrescrever o payload preserva o secret.
 |---|---|
 | `webhook-id` | Estável entre tentativas da mesma revisão; novo a cada revisão e a cada replay |
 | `webhook-timestamp` | Segundos Unix, renovado a cada tentativa |
-| `webhook-signature` | `v1,<base64 HMAC-SHA256>` de `"{id}.{timestamp}.{corpo}"`, renovada a cada tentativa |
+| `webhook-signature` | `v1,<base64 HMAC-SHA256>` de `"{id}.{timestamp}.{corpo}"`, renovada a cada tentativa. Uma por secret válido, separadas por espaço |
 | `x-mensageiro-key` | A chave |
 | `x-mensageiro-revision` | Revisão enviada |
 | `x-mensageiro-source-version` | `source_version` da revisão, se houver |
@@ -703,7 +733,8 @@ aparecem em listagens nem em logs. Sobrescrever o payload preserva o secret.
 
 ### O que o receptor deve fazer
 
-1. Verificar a assinatura com qualquer biblioteca Standard Webhooks.
+1. Verificar a assinatura com qualquer biblioteca Standard Webhooks, ou com os exemplos de
+   `/assinatura`.
 2. Deduplicar por `webhook-id` (retentativas repetem o mesmo id).
 3. Ignorar `x-mensageiro-source-version` menor que a já aplicada. Com a entrega ordenada
    ([D-47](decisoes.md)), a revisão nova só sai depois que a tentativa da anterior termina; mas,

@@ -445,7 +445,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "reencrypt-secrets":
         from sqlalchemy import select, update
 
-        from .schema import ignored, webhooks
+        from .schema import destinations, ignored, webhooks
         from .services import build_services
 
         services = build_services(settings)
@@ -472,6 +472,17 @@ def main(argv: list[str] | None = None) -> None:
                         secret_prev_enc=again(prev),
                         sensitive_enc=again(sens),
                     )
+                )
+                count += 1
+            for did, cur, prev in conn.execute(
+                select(
+                    destinations.c.id, destinations.c.secret_enc, destinations.c.secret_prev_enc
+                ).where(destinations.c.secret_enc.is_not(None))
+            ).all():
+                conn.execute(
+                    update(destinations)
+                    .where(destinations.c.id == did)
+                    .values(secret_enc=again(cur), secret_prev_enc=again(prev))
                 )
                 count += 1
             # Pedidos ignorados guardam o secret opcional e os campos protegidos do pedido.

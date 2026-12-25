@@ -293,6 +293,8 @@ class PutResponse(BaseModel):
     ignored: bool = False
     reason: str | None = None
     ignored_id: int | None = None
+    # Aplicado, mas algo do pedido não valeu (ex.: secret novo com conteúdo repetido, D-85).
+    warnings: list[str] = Field(default_factory=list)
 
 
 class NoteBody(BaseModel):
@@ -327,6 +329,31 @@ class RotateBody(BaseModel):
         if value is not None and not is_valid_secret(value):
             raise ValueError("secret deve ter o formato whsec_<base64 de 24 a 64 bytes>")
         return value
+
+
+class SecretLinkBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    hours: int = Field(default=72, ge=1, le=168, description="validade do link, em horas")
+
+
+class LinkTokenBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    token: str = Field(min_length=1, max_length=128)
+
+
+class SignatureCheckBody(BaseModel):
+    """O que chegou num envio, como texto. Nada é gravado."""
+
+    model_config = ConfigDict(extra="forbid")
+    headers: str = Field(max_length=20_000, description="cabeçalhos, em linhas, JSON ou curl")
+    body: str = Field(description="corpo exatamente como chegou")
+    computed: str | None = Field(
+        default=None, max_length=1_000, description="assinatura que o código do cliente calculou"
+    )
+
+
+class LinkCheckBody(LinkTokenBody, SignatureCheckBody):
+    pass
 
 
 class _BodyTooLarge(Exception):
@@ -1122,6 +1149,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             ignored=outcome.ignored,
             reason=outcome.reason,
             ignored_id=outcome.ignored_id,
+            warnings=outcome.warnings,
         )
 
     async def ingest(items: list[tuple[PutRequest, int]]) -> list[Outcome]:
@@ -1965,6 +1993,73 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             "duration_ms": result.duration_ms,
         }
 
+    # ------------------------------------------------------------ secret do destino (D-85)
+    signing = registry.signing
+
+    @app.get("/v1/destinations/{ident}/secret", dependencies=admin, tags=["secrets"])
+    def get_destination_secret(ident: int, response: Response) -> dict[str, Any]:
+        """Secret de assinatura do destino (``null`` se não há), o anterior enquanto valer e o
+        estado do link de uso único."""
+        response.headers["cache-control"] = "no-store"
+        return signing.get(ident)
+
+    @app.post("/v1/destinations/{ident}/secret", dependencies=admin, tags=["secrets"])
+    def set_destination_secret(
+        ident: int, who: Actor, response: Response, body: RotateBody | None = None
+    ) -> dict[str, Any]:
+        """Cria o secret do destino, ou o troca. Todos os envios que o padrão alcança, inclusive
+        os pendentes, passam a levar também esta assinatura."""
+        response.headers["cache-control"] = "no-store"
+        body = body or RotateBody()
+        grace = body.grace_seconds
+        if grace is None:
+            grace = settings.secret_rotation_grace_seconds
+        return signing.set(ident, body.secret, grace, who)
+
+    @app.delete(
+        "/v1/destinations/{ident}/secret", dependencies=admin, status_code=204, tags=["secrets"]
+    )
+    def delete_destination_secret(ident: int, who: Actor) -> Response:
+        """Os próximos envios saem só com a assinatura de cada chave."""
+        signing.remove(ident, who)
+        return Response(status_code=204)
+
+    @app.post(
+        "/v1/destinations/{ident}/secret/link",
+        dependencies=admin,
+        status_code=201,
+        tags=["secrets"],
+    )
+    def create_secret_link(
+        ident: int,
+        who: Actor,
+        request: Request,
+        response: Response,
+        body: SecretLinkBody | None = None,
+    ) -> dict[str, Any]:
+        """Link que mostra o secret ao cliente **uma única vez**, com as instruções. Substitui o
+        anterior."""
+        response.headers["cache-control"] = "no-store"
+        data = signing.create_link(ident, (body or SecretLinkBody()).hours, who)
+        base = settings.public_url or str(request.base_url).rstrip("/")
+        # No fragmento: o navegador não o envia, então não fica em log de proxy nem de servidor.
+        return {**data, "url": f"{base}/assinatura#{data['token']}"}
+
+    @app.delete(
+        "/v1/destinations/{ident}/secret/link",
+        dependencies=admin,
+        status_code=204,
+        tags=["secrets"],
+    )
+    def revoke_secret_link(ident: int, who: Actor) -> Response:
+        signing.revoke_link(ident, who)
+        return Response(status_code=204)
+
+    @app.post("/v1/destinations/{ident}/secret/check", dependencies=admin, tags=["secrets"])
+    def check_destination_signature(ident: int, body: SignatureCheckBody) -> dict[str, Any]:
+        """Confere a assinatura de um envio e diz o que está errado. Nada é gravado."""
+        return signing.check(ident, body.headers, body.body, body.computed)
+
     @app.post("/v1/supervisors", dependencies=admin, status_code=201)
     def issue_supervisor(body: SupervisorSpec, who: Actor, response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
@@ -2319,6 +2414,43 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         shares.revoke_destination(ident, who)
         return Response(status_code=204)
 
+    # ------------------------------------------------------------ assinatura: página do cliente
+    signing_html = (
+        resources.files("mensageiro")
+        .joinpath("dashboard/assinatura.html")
+        .read_text(encoding="utf-8")
+    )
+    signing_guide = resources.files("mensageiro").joinpath("assinatura.md").read_text("utf-8")
+
+    @app.get("/assinatura.md", include_in_schema=False)
+    def signature_guide() -> PlainTextResponse:
+        return PlainTextResponse(signing_guide, media_type="text/markdown")
+
+    @app.get("/assinatura", include_in_schema=False)
+    def signature_page() -> HTMLResponse:
+        """Instruções e, com o token no fragmento, o secret do destino."""
+        return HTMLResponse(
+            signing_html,
+            headers={
+                **share_headers,
+                "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                "script-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; "
+                "frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            },
+        )
+
+    @app.post("/assinatura/abrir", include_in_schema=False, dependencies=share_limited)
+    def open_secret_link(
+        body: LinkTokenBody, request: Request, response: Response
+    ) -> dict[str, Any]:
+        response.headers.update(share_headers)
+        return signing.open_link(body.token, f"IP {bans.ip_of(request.scope)}")
+
+    @app.post("/assinatura/conferir", include_in_schema=False, dependencies=share_limited)
+    def check_by_link(body: LinkCheckBody, response: Response) -> dict[str, Any]:
+        response.headers.update(share_headers)
+        return signing.check_by_token(body.token, body.headers, body.body, body.computed)
+
     @app.get("/share/{token}", include_in_schema=False, dependencies=share_limited)
     def share_page(token: str) -> HTMLResponse:
         if shares.resolve(token) is None:
@@ -2547,6 +2679,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return {
             "version": __version__,
             "agent_guide": "/agents.md",
+            "signature_guide": "/assinatura.md",
             "diagnosis": "/v1/reports/diagnosis",
             "applications": {
                 "identity": "token",

@@ -59,6 +59,7 @@ def test_put_is_spooled_when_database_fails_and_consolidated_later(client, servi
         "ignored": False,
         "reason": None,
         "ignored_id": None,
+        "warnings": [],
     }
     assert client.get("/v1/webhooks/order:1").status_code == 404
     assert client.get("/v1/spool").json()["pending"] == 1

@@ -182,7 +182,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `TEST_CANARY_INTERVAL` | `0` (desligado) | Canário: um `test://ok` a cada N segundos; use ≥ `MAINTENANCE_INTERVAL` |
 | `TEST_CANARY_MAX_SECONDS` | `120` | Alerta `canary` se o canário não for entregue nesse tempo |
 | `SHARE_VIEW_CACHE_SECONDS` | `300` | Cache da visão do link compartilhado, por cliente ou destino |
-| `SHARE_RATE_LIMIT_PER_MINUTE` | `120` | Requisições por IP e minuto em `/share/*` e `/analysis/*` (`0` desliga) |
+| `SHARE_RATE_LIMIT_PER_MINUTE` | `120` | Requisições por IP e minuto em `/share/*`, `/analysis/*` e `/assinatura/*` (`0` desliga) |
 | `ANALYSIS_LINK` | `false` | Link de análise diário e anonimizado para diagnóstico ([D-74](decisoes.md)) |
 | `ANALYSIS_LINK_MAX_IPS` | `3` | IPs distintos por dia no link de análise antes do alerta `analysis_link_misuse` |
 | `ANALYSIS_CACHE_SECONDS` | `600` | Cache do resumo do link de análise |
@@ -384,7 +384,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.15.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.16.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
