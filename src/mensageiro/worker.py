@@ -398,24 +398,22 @@ class Worker:
             result = await self.send(client, claim)
         finally:
             self._send_done(claim.url_host)
-        if not (self.settings.test_destinations and is_test_url(claim.url)):
-            # Antes de enfileirar o resultado: a chave ainda está reservada e o reagendamento do
-            # destino (D-72) não a alcança; ela segue a própria agenda. Só falha faz espera aqui.
-            await self._observe_host(claim, result)
-        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-        self._results.append((claim, result, future))
-        self._results_ready.set()
+        # Antes de qualquer espera: daqui até a gravação, a reserva não pode pegar esta entrega
+        # de novo, nem que o prazo dela vença.
         self._unrecorded[claim.id] += 1
         try:
-            outcome = await future
-        except Exception:
-            # A reserva expira sozinha e a entrega é tentada de novo (at-least-once).
-            log.exception("falha ao registrar resultado de %s", claim.key)
-            return
+            outcome = await self._settle(claim, result)
         finally:
             self._unrecorded[claim.id] -= 1
             if self._unrecorded[claim.id] <= 0:
                 del self._unrecorded[claim.id]
+        # Só depois de gravar: antecipar a fila do destino que voltou (D-86) espera o banco, e o
+        # resultado de uma entrega já confirmada não pode esperar por isso.
+        now = self.repo.clock.now_ms()
+        if self.hosts.take_recovery(claim.url_host, now):
+            await self._advance_host(claim.url_host)
+        if outcome is None:
+            return
         self.metrics.deliveries.labels(outcome=outcome).inc()
         self.metrics.delivery_duration.observe(result.duration_ms / 1000)
         self.attempts_recorded += 1
@@ -434,6 +432,22 @@ class Worker:
                 result.error or result.status_code,
             )
 
+    async def _settle(self, claim: Claim, result: AttemptResult) -> str | None:
+        """Atualiza a saúde do destino e espera a gravação do resultado. ``None``: não gravou."""
+        if not (self.settings.test_destinations and is_test_url(claim.url)):
+            # Antes de enfileirar o resultado: a chave ainda está reservada e o reagendamento do
+            # destino (D-72) não a alcança; ela segue a própria agenda. Só falha faz espera aqui.
+            await self._observe_host(claim, result)
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self._results.append((claim, result, future))
+        self._results_ready.set()
+        try:
+            return await future
+        except Exception:
+            # A reserva expira sozinha e a entrega é tentada de novo (at-least-once).
+            log.exception("falha ao registrar resultado de %s", claim.key)
+            return None
+
     async def _observe_host(self, claim: Claim, result: AttemptResult) -> None:
         """Atualiza a saúde do destino (D-72). Degradado: as pendentes dele vão para o fim do
         recuo no banco, para não ficarem na frente das outras (nem depois de reiniciar)."""
@@ -443,8 +457,6 @@ class Worker:
         )
         self.metrics.degraded_hosts.set(self.hosts.degraded_total)
         if until is None:
-            if self.hosts.take_recovery(claim.url_host, now):
-                await self._advance_host(claim.url_host)
             return
         try:
             await self._db(self.repo.defer_host, claim.url_host, until)

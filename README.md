@@ -54,7 +54,9 @@ estava pendente quando chegou `entregue`, só `entregue` é entregue.
 - **Seguro por padrão:** destino em rede interna é recusado (SSRF, conferido de novo no envio);
   token errado deixa o IP em observação e só bane no limite (ou à mão); `410` encerra a entrega.
 - Backup automático do SQLite (diário, com as 7 últimas cópias e uma cópia antes de cada
-  migration) e `mensageiro backup <arquivo>` para uma cópia conferida na hora.
+  migration), `mensageiro backup <arquivo>` para uma cópia conferida na hora e `mensageiro restore`.
+- **Recuperação automática:** processo morto ou travado é trocado, disco cheio não exige reinício e a
+  fila de um destino sai assim que ele volta. Testado no CI com falhas reais.
 - Cada PR recebe um relatório de desempenho (base × PR) e segurança; a `main` guarda o
   histórico no branch `metrics`.
 
@@ -66,7 +68,7 @@ Demo com dados fictícios, sem rede e sem configurar nada (painel em
 `http://localhost:8080/dashboard`, token `demo`):
 
 ```bash
-docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.16.0 demo
+docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.17.0 demo
 ```
 
 Com o [`compose.yaml`](compose.yaml) de exemplo (mensageiro + receptor de demonstração):
@@ -83,7 +85,7 @@ TOKEN=$(openssl rand -hex 32)
 docker run -d --name mensageiro -p 127.0.0.1:8080:8080 \
   -e MENSAGEIRO_API_TOKENS="$TOKEN" \
   -v mensageiro-data:/data \
-  ghcr.io/nailtongomes/mensageiro:1.16.0 serve
+  ghcr.io/nailtongomes/mensageiro:1.17.0 serve
 ```
 
 A porta fica só em `127.0.0.1`. Em produção, ponha o proxy reverso na frente (os compose de

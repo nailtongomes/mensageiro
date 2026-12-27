@@ -30,6 +30,12 @@ recusado (`422`), assim como `url` com espaço ou caractere de controle (`\r`, `
 não chega inteiro em `HTTP_BODY_TIMEOUT_SECONDS` (30 s) responde `408 request_timeout`
 ([D-70](decisoes.md)). Texto com surrogate solto (`\ud800`) responde `400` com mensagem clara.
 
+**Parâmetro que não existe** ([D-86](decisoes.md)): nas ações em lote (`/v1/bulk/*`,
+`/v1/export/handoff`, `/v1/ignored/release` e `dismiss`) a chamada é recusada com `400` e nada é
+feito: `parâmetro desconhecido: dryrun (quis dizer dry_run?); nada foi feito`. Nas listagens e no
+export a resposta vem normal, com o aviso em `warnings`, ou no cabeçalho `x-mensageiro-aviso` em CSV
+e NDJSON.
+
 Timestamps são inteiros em **milissegundos desde a época (UTC)**. A documentação interativa
 fica em `/docs` (OpenAPI). Em **Authorize**, cole apenas o token, sem o prefixo
 `Bearer`. O Swagger UI envia o cabeçalho nas operações protegidas. Use **Logout**
@@ -261,6 +267,20 @@ envio em andamento.
 `situation` resume status e motivo para filtrar e agrupar: `pending` (aguardando o primeiro
 envio), `retrying` (pendente com falha), `paused` (pendente de destino pausado), `delivered`, `expired:ttl`, `expired:max_attempts`,
 `expired:gone`, `cancelled`, `aborted` e `exported`.
+
+`explanation` diz numa frase por que o pedido ainda não chegou, ou como terminou
+([D-86](decisoes.md)):
+
+```json
+{"code": "destination_failing",
+ "text": "O destino api.cliente.com está falhando há 12 min; próximo teste em 40 s. Quando ele voltar, os pedidos que esperam saem em seguida."}
+```
+
+`code` é estável; o `text` pode mudar de redação. Pendente: `queued`, `queued_late`, `scheduled`,
+`sending`, `retrying`, `destination_failing`, `destination_paused` e `worker_down`. Encerrado:
+`delivered`, `expired`, `max_attempts`, `gone`, `undecryptable`, `cancelled`, `aborted` e `exported`.
+`destination_failing` só aparece quando a API roda junto do worker (`serve`); separados, o mesmo
+pedido aparece como `retrying` ou `queued_late`.
 
 ## Listar com filtros
 

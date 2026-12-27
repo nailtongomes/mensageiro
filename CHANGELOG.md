@@ -11,6 +11,46 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.17.0] - 2026-12-27
+
+Recuperação automática e menos atrito (D-86). Sem migração.
+
+**Atenção:** as ações em lote (`/v1/bulk/*`, `/v1/export/handoff`, `/v1/ignored/release` e `dismiss`)
+agora respondem `400` a um parâmetro que não existe. Antes ele era ignorado, e `dryrun=true` executava
+a ação de verdade.
+
+### Adicionado
+
+- **Vigia do processo:** se o serviço trava, o supervisor registra onde ele parou e sobe outro. Ajuste
+  em `MENSAGEIRO_WATCHDOG_SECONDS` (30; `0` desliga).
+- **`mensageiro restore`:** confere o último backup, mostra o que seria restaurado e, com `--sim`,
+  troca o banco SQLite guardando o atual.
+- **Situação do pedido numa frase**, no topo do detalhe no painel e em `explanation` na API: por que
+  ainda não chegou, desde quando o destino falha, quando é a próxima tentativa.
+- Alertas `database_corrupt` e `maintenance_failed`, e o aviso `unknown_variable` para variável
+  `MENSAGEIRO_` com nome errado.
+- `warnings` nas consultas com parâmetro desconhecido.
+- Testes com falhas reais no CI: processo morto, processo travado, disco cheio, banco corrompido e
+  destino fora do ar.
+
+### Alterado
+
+- **Destino que volta puxa a fila:** os pedidos que esperavam até 6 h pela próxima tentativa saem em
+  seguida, no máximo 10 por segundo.
+- Resposta `200` com corpo lento não segura mais a vaga de envio até o tempo limite.
+- Erros dizem o que fazer: `POST` no lugar de `PUT`, chave com barra, falta de `Content-Type`, token
+  sem `Bearer`, e valores aceitos em `status`, `situation`, `reason` e `kinds`.
+- Configuração inválida, banco corrompido e porta ocupada aparecem em uma frase, sem traceback.
+- `postgres://` é aceito em `MENSAGEIRO_DATABASE_URL`.
+
+### Corrigido
+
+- O spool volta sozinho depois de um disco cheio ou de um arquivo danificado; antes, os pedidos
+  recebiam `500` até reiniciar.
+- Uma falha na limpeza não impede mais o backup, os alertas e o resto da manutenção.
+- Se a tarefa que grava os resultados morre, o worker reinicia; antes, ele seguia enviando sem gravar.
+- `503` traz `Retry-After` também nas rotas que não são de publicação.
+
 ## [1.16.0] - 2026-12-25
 
 Assinatura por destino: um secret único para o cliente validar os webhooks (D-85). Tem uma

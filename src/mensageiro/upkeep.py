@@ -58,7 +58,15 @@ def _weak(token: str) -> bool:
 
 PREFIX = "MENSAGEIRO_"
 # Não são da configuração do serviço: clientes, testes e o supervisor (recycle).
-OTHER_VARIABLES = ("TOKEN", "URL", "LISTEN_FD", "WATCH_FD", "RESTART_REASON")
+OTHER_VARIABLES = (
+    "TOKEN",
+    "INGEST_TOKEN",
+    "SUPERVISOR_TOKEN",
+    "URL",
+    "LISTEN_FD",
+    "WATCH_FD",
+    "RESTART_REASON",
+)
 
 
 @lru_cache(maxsize=8)

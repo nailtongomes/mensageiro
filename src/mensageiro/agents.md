@@ -40,7 +40,8 @@ curl -X POST "$BASE/v1/webhooks/42:123/validate" \
 
 Envie o mesmo corpo em `PUT /v1/webhooks/42:123`. `200`/`201` confirmam gravação no banco;
 `202` confirma gravação durável no spool e deve ser tratado como aceito. Consulte
-`GET /v1/webhooks/42:123` para acompanhar a entrega. `status=ignored` exige ler `reason`.
+`GET /v1/webhooks/42:123` para acompanhar a entrega: `explanation.code` e `explanation.text` dizem
+por que ainda não chegou. `status=ignored` exige ler `reason`.
 O receptor deduplica por `webhook-id`, verifica a assinatura Standard Webhooks e ignora versões
 antigas. Uma entrega pode se repetir se o processo cair depois do envio.
 Para escrever o código que valida a assinatura, leia `GET /assinatura.md` (público, com exemplos).
@@ -65,7 +66,8 @@ Em `429` ou `503`, respeite o recuo. Evite repetir erros de autenticação, que 
 Em lotes, verifique o resultado de cada item mesmo quando a resposta HTTP for 200.
 
 Antes de operações em lote, use filtros explícitos e `dry_run=true` nas rotas que oferecem essa
-opção. Retry e replay podem gerar envios reais. Faça ações administrativas somente dentro da
+opção. Um parâmetro com nome errado é recusado com 400 nas ações em lote, sem executar nada; nas
+consultas ele é ignorado e aparece em `warnings`. Retry e replay podem gerar envios reais. Faça ações administrativas somente dentro da
 autorização do operador. O serviço registra essas ações na auditoria.
 
 ## Diagnóstico preventivo

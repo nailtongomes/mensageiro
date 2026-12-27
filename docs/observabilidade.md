@@ -137,8 +137,10 @@ Kuma procurando `"status":"ok"`).
 | `db_size` | aviso | Banco acima de 5 GiB | `ALERT_DB_SIZE_BYTES` |
 | `disk_low` | aviso/crítico | Menos de 10% livre no volume de `DATA_DIR` (crítico abaixo de 5%) ([D-55](decisoes.md)) | `ALERT_DISK_FREE_PERCENT` |
 | `backup_failed` | aviso | A última tentativa de backup automático do SQLite falhou; nova tentativa em até 1 h ([D-54](decisoes.md)) | — |
+| `maintenance_failed` | aviso | Um passo da manutenção (limpeza, backup, alertas...) está falhando; a mensagem diz qual ([D-86](decisoes.md)) | — |
 | `backup_stale` | crítico | Sem backup automático bom há mais de 2 intervalos | `BACKUP_INTERVAL_SECONDS` |
-| `config_warning` | aviso | Configuração que quebra algo em silêncio (token fraco, chave só no volume, `PUBLIC_URL` ou `CLIENT_IP_HEADER` faltando, backup desligado, destinos internos liberados); `labels.codes` lista os códigos ([D-55](decisoes.md)) | `CONFIG_WARNINGS_IGNORE` |
+| `config_warning` | aviso | Configuração que quebra algo em silêncio (token fraco, chave só no volume, `PUBLIC_URL` ou `CLIENT_IP_HEADER` faltando, backup desligado, destinos internos liberados, variável com nome errado); `labels.codes` lista os códigos ([D-55](decisoes.md)) | `CONFIG_WARNINGS_IGNORE` |
+| `database_corrupt` | crítico | O SQLite acusou corrupção, numa consulta ou na conferência do backup; a mensagem traz o último backup bom e o comando `mensageiro restore` ([D-86](decisoes.md)) | — |
 | `database_unavailable` | crítico | O banco principal não respondeu; pedidos novos vão para o spool | — |
 | `spool_backlog` | aviso/crítico | Pedidos no spool local há mais de 60s (crítico com 600s) | `ALERT_SPOOL_AGE_SECONDS` |
 | `spool_ignored` | aviso | Pedidos aceitos pelo spool (202) que viraram ignorados na consolidação nas últimas 24h (versão antiga ou obsoletos); revise em `GET /v1/ignored` | — |

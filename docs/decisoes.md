@@ -1116,3 +1116,38 @@ e o cliente não tinha um valor único para validar.
   antes, mas agora a resposta diz isso.
 - **Chave simétrica.** Assinatura com chave pública dispensaria entregar um segredo, mas poucas
   bibliotecas Standard Webhooks a validam hoje. Fica para quando houver suporte.
+
+**D-86. O serviço se recupera sozinho do que dá para recuperar, e diz o que fazer no resto (versão
+1.17.0).** Cada item saiu de uma falha provocada na 1.16.0 e tem um teste; matar, travar, encher o
+disco, corromper o banco e derrubar o destino rodam no CI contra o processo de verdade.
+
+- **Vigia do processo.** A D-71 já repunha o processo que morre; o que travava ficava no ar sem
+  atender. Agora o filho manda um sinal de vida ao supervisor, e depois de `WATCHDOG_SECONDS` (30 s)
+  em silêncio ele é trocado. As pilhas das threads vão antes para o log, e a troca, para a auditoria
+  (`process_restart`). O silêncio é contado em conferências, não pelo relógio: uma máquina suspensa
+  não derruba o serviço ao voltar. A partida não conta, porque uma migração pode demorar.
+- **Destino que volta puxa a própria fila.** Complementa a D-72. O recuo de cada chave vai até 6 h, e
+  o destino podia estar no ar há horas com pedidos esperando. A primeira resposta normal antecipa as
+  que falharam por culpa do servidor (sem resposta, `5xx` ou `429`), a no máximo 10 por segundo, para
+  não derrubar quem acabou de voltar. As recusadas com `4xx` seguem a própria agenda. Um destino que
+  oscila espera de 5 min a 6 h entre uma antecipação e outra.
+- **Depois de confirmada, a entrega não espera nada antes de ser gravada.** A antecipação só acontece
+  depois da gravação do resultado: qualquer espera entre as duas abre espaço para reenviar.
+- **Spool sem reinício.** Depois de um disco cheio ou de um arquivo danificado, o spool reabre
+  sozinho; o arquivo danificado é guardado ao lado, nunca apagado. O que não pôde ser gravado recebe
+  `503` com `Retry-After`, nunca `500`.
+- **Manutenção em passos independentes.** Um passo que falha não impede os outros: antes, um erro na
+  limpeza deixava o serviço sem backup. O alerta `maintenance_failed` diz qual passo falhou.
+- **Banco corrompido é avisado, não consertado.** `mensageiro restore` confere a cópia, mostra o que
+  seria restaurado e só troca com `--sim`; o banco atual é guardado. Restaurar descarta o que
+  aconteceu depois da cópia, e essa escolha é de quem opera. Ele recusa com o serviço no ar.
+- **O corpo da resposta não segura a vaga.** O código HTTP decide o resultado. O trecho guardado para
+  diagnóstico espera até 1 s no sucesso e 3 s na falha.
+- **Parâmetro desconhecido em ação em lote é recusado (`400`).** `dryrun=true` era ignorado e
+  abortava de verdade. Muda o comportamento para quem já mandava um parâmetro inútil: a D-53 permite,
+  porque a chamada fazia algo diferente do pedido. As consultas respondem como antes e avisam em
+  `warnings` (ou no cabeçalho `x-mensageiro-aviso`, em CSV e NDJSON).
+- **`explanation` no detalhe do pedido.** Uma frase para pessoas e um `code` estável para programas.
+  Nunca repete o texto que veio do destino: ele é dado de terceiro.
+- **Erro de configuração em uma frase, sem traceback.** Um defeito do próprio código continua com
+  traceback, porque aí ele é útil. Valor de chave ou senha nunca aparece na mensagem.
