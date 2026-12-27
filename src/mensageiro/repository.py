@@ -43,10 +43,11 @@ from .crypto import SecretBox, generate_secret, new_message_id, new_token
 from .db import Database
 from .destination_rules import NO_RULES, Rules, load_rules
 from .errorclass import error_class
+from .explain import explain
 from .hashing import content_hash, encode_payload, normalize_url, url_host
 from .headers import delivery_headers
 from .policy import DeliveryOverrides, Policy, backoff_seconds, resolve
-from .schema import attempts, audit_log, ignored, labels, revisions, sources, webhooks
+from .schema import attempts, audit_log, ignored, labels, revisions, sources, webhooks, workers
 from .scope import source_id
 from .sensitive import dumps_values, merge, split
 
@@ -1768,6 +1769,30 @@ class Repository:
             for r in revision_rows
         ]
         return data
+
+    def explanation(
+        self, d: dict[str, Any], degraded: list[dict[str, Any]] | None = None
+    ) -> dict[str, str]:
+        """Por que o pedido ainda não chegou, ou como terminou, numa frase (D-86). ``degraded``:
+        os destinos com falha seguida, quando este processo roda o worker."""
+        pause = None
+        alive = True
+        if d["status"] == PENDING:
+            now = self.clock.now_ms()
+            stale = now - self.settings.alert_worker_stale_seconds * 1000
+            with self.db.read() as conn:
+                if d["paused"]:
+                    rule = load_rules(conn, now, only_paused=True).pause_rule(
+                        source_id.get(), d["url"]
+                    )
+                    if rule is not None:
+                        pause = {"reason": rule.pause_reason, "until": rule.paused_until}
+                last = conn.execute(select(func.max(workers.c.heartbeat_at))).scalar()
+                alive = last is not None and last >= stale
+        state = next((h for h in degraded or () if h["host"] == d["host"]), None)
+        return explain(
+            d, self.clock.now_ms(), host_state=state, pause=pause, worker_alive=bool(alive)
+        )
 
     def _public(self, row: Any, label_map: dict[str, str], now: int) -> dict[str, Any]:
         in_flight = bool(row["lease_token"]) and (row["lease_expires_at"] or 0) > now

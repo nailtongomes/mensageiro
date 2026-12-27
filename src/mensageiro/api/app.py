@@ -34,6 +34,7 @@ from pydantic import (
 )
 from sqlalchemy.exc import DataError, SQLAlchemyError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import Match
 
 from .. import __version__
 from ..analysis import EVENT_KINDS, MAX_DAYS, PAGE_DEFAULT, PAGE_MAX
@@ -80,7 +81,17 @@ from ..supervision import (
 from ..testrun import check_test_url, is_test_url, run_id, scenario_requests
 from ..testrun import summary as test_run_summary
 from ..versions import parse_source_version
-from .errors import http_message, recovery, translate, validation_message
+from .errors import (
+    header_text,
+    http_message,
+    not_allowed_action,
+    not_found_action,
+    recovery,
+    translate,
+    unknown_parameters,
+    validation_message,
+    wrong_content_type,
+)
 
 log = logging.getLogger(__name__)
 
@@ -771,6 +782,19 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             guidance["next_action"] = (
                 "Use uma credencial de supervisão global sem seletor de aplicação."
             )
+        path = request.scope["path"]
+        matched = request.scope.get("endpoint") is not None
+        if exc.status_code == 404:
+            guidance["next_action"] = not_found_action(path, matched)
+        if exc.status_code == 405:
+            methods = {
+                m
+                for route in app.router.routes
+                if route.matches(request.scope)[0] is not Match.NONE
+                for m in getattr(route, "methods", None) or ()
+            }
+            allowed = sorted(methods - {"HEAD", "OPTIONS"})
+            guidance["next_action"] = not_allowed_action(request.method, path, allowed)
         if exc.status_code == 404 and request.scope.get("endpoint") is issue_supervisor:
             guidance["next_action"] = (
                 "Consulte GET /v1/sources e use o source_id de uma aplicação ativa."
@@ -792,7 +816,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         )
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+    async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
         # Mesmo formato dos outros erros, em português; "detail" continua com a lista do
         # FastAPI (D-53), com o "msg" de cada item traduzido (D-75).
         errors = exc.errors()
@@ -800,7 +824,8 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             {
                 "error": "validation_error",
                 **recovery(422),
-                "message": validation_message(errors),
+                "message": wrong_content_type(errors, request.headers.get("content-type", ""))
+                or validation_message(errors),
                 "detail": jsonable_encoder(translate(errors)),
             },
             status_code=422,
@@ -875,6 +900,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             return "read"
         return ""
 
+    def missing_token(authorization: str | None) -> str:
+        if authorization:
+            return "falta o prefixo Bearer; envie o cabeçalho Authorization: Bearer <token>"
+        return "token ausente"
+
     supervisors_api = Supervisors(repo)
     applications = Applications(repo)
     readable = {
@@ -916,7 +946,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     async def token_role(authorization: str | None, request: Request) -> str:
         role = match_role(authorization)
         if role is None:
-            raise HTTPException(401, "token ausente", headers={"WWW-Authenticate": "Bearer"})
+            raise HTTPException(
+                401, missing_token(authorization), headers={"WWW-Authenticate": "Bearer"}
+            )
         selected = request.headers.get("x-mensageiro-source-id")
         endpoint = request.scope["endpoint"].__name__
         if role:
@@ -1019,8 +1051,44 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 "Use um cliente separado com token global administrativo.",
             )
 
+    accepted_params: dict[Any, frozenset[str]] = {}
+
+    def query_problem(request: Request) -> str | None:
+        if not request.scope.get("query_string"):
+            return None
+        route = request.scope["route"]
+        names = accepted_params.get(route.endpoint)
+        if names is None:
+            found: set[str] = set()
+            queue = [route.dependant]
+            while queue:
+                dependant = queue.pop()
+                found.update(p.alias for p in dependant.query_params)
+                queue.extend(dependant.dependencies)
+            names = accepted_params[route.endpoint] = frozenset(found)
+        return unknown_parameters(request.query_params.keys(), names)
+
+    async def only_known_params(request: Request) -> None:
+        """Ação em lote (D-86): um parâmetro com o nome errado era ignorado, e ``dryrun=true``
+        executava de verdade. Aqui a ação não roda."""
+        problem = query_problem(request)
+        if problem:
+            raise ServiceError(f"{problem}; nada foi feito")
+
+    def with_warnings(request: Request, data: Any) -> Any:
+        """Consulta: responde como sempre e avisa do parâmetro que não teve efeito."""
+        problem = query_problem(request)
+        if problem:
+            text = f"{problem}; ignorado"
+            if isinstance(data, Response):
+                data.headers["x-mensageiro-aviso"] = header_text(text)
+            else:
+                return {**data, "warnings": [text]}
+        return data
+
     auth = [Depends(require_token)]
     admin = [Depends(require_admin)]
+    bulk = [*admin, Depends(only_known_params)]
 
     def actor_of(authorization: str | None) -> str:
         """Quem fez a ação: impressão digital do token (nunca o token)."""
@@ -1426,7 +1494,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
     def get_webhook(
         key: KeyParam, attempts: Annotated[int, Query(ge=0, le=100)] = 20
     ) -> dict[str, Any]:
-        return repo.get(key, attempt_limit=attempts)
+        data = repo.get(key, attempt_limit=attempts)
+        worker = state["worker"]
+        degraded = None if worker is None else worker.hosts.snapshot()
+        # Logo depois da identificação: é o que quem abre o pedido quer saber (D-86).
+        return {**data, "explanation": repo.explanation(data, degraded)}
 
     def filters_dep(
         status: Annotated[list[str] | None, Query()] = None,
@@ -1468,11 +1540,11 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         statuses = _csv_values(status)
         bad = [s for s in statuses if s not in STATUSES]
         if bad:
-            raise ServiceError(f"status inválido: {', '.join(bad)}")
+            raise ServiceError(f"status inválido: {', '.join(bad)}; use {', '.join(STATUSES)}")
         situations = _csv_values(situation)
         bad = [s for s in situations if s not in SITUATIONS]
         if bad:
-            raise ServiceError(f"situation inválida: {', '.join(bad)}")
+            raise ServiceError(f"situation inválida: {', '.join(bad)}; use {', '.join(SITUATIONS)}")
         codes = _csv_values(status_code)
         bad = [c for c in codes if not re.fullmatch(r"[1-5][0-9]{2}", c)]
         if bad:
@@ -1509,6 +1581,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     @app.get("/v1/webhooks", dependencies=auth, tags=["webhooks"])
     def list_webhooks(
+        request: Request,
         f: Annotated[Filters, Depends(filters_dep)],
         limit: Annotated[int, Query(ge=1, le=CSV_PAGE_MAX)] = 50,
         cursor: str | None = None,
@@ -1525,8 +1598,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             include_total=include_total,
         )
         if format == "csv":
-            return csv_response(data["items"], "webhooks.csv", sep, data["next_cursor"])
-        return data
+            table = csv_response(data["items"], "webhooks.csv", sep, data["next_cursor"])
+            return with_warnings(request, table)
+        return with_warnings(request, data)
 
     @app.post("/v1/webhooks/{key}/retry", dependencies=admin, tags=["webhooks"])
     def retry_webhook(key: KeyParam, who: Actor) -> dict[str, Any]:
@@ -1540,7 +1614,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         notify_worker(retry_hosts=True, host=data.get("host"))
         return data
 
-    @app.post("/v1/bulk/retry", dependencies=admin, tags=["webhooks"])
+    @app.post("/v1/bulk/retry", dependencies=bulk, tags=["webhooks"])
     def bulk_retry(
         f: Annotated[Filters, Depends(filters_dep)],
         who: Actor,
@@ -1583,7 +1657,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 "informe ao menos um filtro (ex.: user_id, url_prefix, host) ou all=true"
             )
 
-    @app.post("/v1/bulk/abort", dependencies=admin, tags=["administração"])
+    @app.post("/v1/bulk/abort", dependencies=bulk, tags=["administração"])
     def bulk_abort(
         f: Annotated[Filters, Depends(filters_dep)],
         who: Actor,
@@ -1624,6 +1698,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     @app.get("/v1/export", dependencies=admin, tags=["administração"])
     def export(
+        request: Request,
         f: Annotated[Filters, Depends(filters_dep)],
         who: Actor,
         format: Annotated[str, Query(pattern="^(ndjson|json)$")] = "ndjson",
@@ -1639,9 +1714,10 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         data = repo.export(
             f, limit, cursor=_cursor(cursor), include_secret=include_secret, actor=who
         )
-        return export_response(data, format)
+        response: Response = with_warnings(request, export_response(data, format))
+        return response
 
-    @app.post("/v1/export/handoff", dependencies=admin, tags=["administração"])
+    @app.post("/v1/export/handoff", dependencies=bulk, tags=["administração"])
     def export_handoff(
         f: Annotated[Filters, Depends(filters_dep)],
         who: Actor,
@@ -1676,9 +1752,13 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         statuses = _csv_values(status)
         reasons = _csv_values(reason)
         if bad := [x for x in statuses if x not in IGNORED_STATUSES]:
-            raise ServiceError(f"status inválido: {', '.join(bad)}")
+            raise ServiceError(
+                f"status inválido: {', '.join(bad)}; use {', '.join(IGNORED_STATUSES)}"
+            )
         if bad := [x for x in reasons if x not in IGNORED_REASONS]:
-            raise ServiceError(f"reason inválido: {', '.join(bad)}")
+            raise ServiceError(
+                f"reason inválido: {', '.join(bad)}; use {', '.join(IGNORED_REASONS)}"
+            )
         params = {
             "status": statuses,
             "reason": reasons,
@@ -1694,6 +1774,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     @app.get("/v1/ignored", dependencies=auth, tags=["ignorados"])
     def list_ignored(
+        request: Request,
         scope: Annotated[IgnoredScope, Depends(ignored_conds)],
         limit: Annotated[int, Query(ge=1, le=CSV_PAGE_MAX)] = 50,
         cursor: str | None = None,
@@ -1708,8 +1789,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             include_total=include_total,
         )
         if format == "csv":
-            return csv_response(data["items"], "ignorados.csv", sep, data["next_cursor"])
-        return data
+            table = csv_response(data["items"], "ignorados.csv", sep, data["next_cursor"])
+            return with_warnings(request, table)
+        return with_warnings(request, data)
 
     def resolve_ignored_bulk(
         action: str,
@@ -1737,7 +1819,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             dry_run=dry_run,
         )
 
-    @app.post("/v1/ignored/release", dependencies=admin, tags=["ignorados"])
+    @app.post("/v1/ignored/release", dependencies=bulk, tags=["ignorados"])
     def release_ignored_bulk(
         scope: Annotated[IgnoredScope, Depends(ignored_conds)],
         who: Actor,
@@ -1753,7 +1835,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             notify_worker()
         return data
 
-    @app.post("/v1/ignored/dismiss", dependencies=admin, tags=["ignorados"])
+    @app.post("/v1/ignored/dismiss", dependencies=bulk, tags=["ignorados"])
     def dismiss_ignored_bulk(
         scope: Annotated[IgnoredScope, Depends(ignored_conds)],
         who: Actor,
@@ -1809,7 +1891,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         ``format=csv`` devolve uma linha por item."""
         chosen = _csv_values(kinds) or ["expired", "ignored"]
         if bad := [k for k in chosen if k not in REPORT_KINDS]:
-            raise ServiceError(f"kinds inválido: {', '.join(bad)}")
+            raise ServiceError(f"kinds inválido: {', '.join(bad)}; use {', '.join(REPORT_KINDS)}")
         data = services.stats.failures_report(
             since,
             until,
@@ -1955,7 +2037,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         notify_worker(retry_hosts=True)
         return data
 
-    @app.post("/v1/bulk/destinations/pause", dependencies=admin, tags=["destinos"])
+    @app.post("/v1/bulk/destinations/pause", dependencies=bulk, tags=["destinos"])
     def bulk_pause_destinations(
         body: BulkPauseBody, who: Actor, response: Response
     ) -> dict[str, Any]:
@@ -1964,7 +2046,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         response.headers["cache-control"] = "no-store"
         return {"items": registry.pause_many(body.ids, body.patterns, body, who)}
 
-    @app.post("/v1/bulk/destinations/resume", dependencies=admin, tags=["destinos"])
+    @app.post("/v1/bulk/destinations/resume", dependencies=bulk, tags=["destinos"])
     def bulk_resume_destinations(
         body: BulkDestinationsBody, who: Actor, response: Response
     ) -> dict[str, Any]:
@@ -2227,6 +2309,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
 
     @app.get("/v1/stats/groups", dependencies=auth, tags=["observabilidade"])
     def stats_groups(
+        request: Request,
         f: Annotated[Filters, Depends(filters_dep)],
         by: Annotated[
             str,
@@ -2239,7 +2322,9 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         only_problems: bool = False,
         limit: Annotated[int, Query(ge=1, le=500)] = 50,
     ) -> dict[str, Any]:
-        return services.stats.groups(by, f, limit=limit, sort=sort, only_problems=only_problems)
+        data = services.stats.groups(by, f, limit=limit, sort=sort, only_problems=only_problems)
+        out: dict[str, Any] = with_warnings(request, data)
+        return out
 
     @app.get("/v1/alerts", dependencies=auth, tags=["observabilidade"])
     def list_alerts() -> dict[str, Any]:

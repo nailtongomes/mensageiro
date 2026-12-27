@@ -8,6 +8,8 @@ formato: o ``422`` ganha ``error`` e ``message`` e mantém ``detail`` com a list
 
 from __future__ import annotations
 
+import difflib
+import unicodedata
 from collections.abc import Iterable, Mapping
 from http import HTTPStatus
 from typing import Any
@@ -86,6 +88,8 @@ _JSON_ERRORS = {
     "Invalid \\escape": "escape inválido",
 }
 
+KEY_FORMAT = "formato inválido; use letras, números, ponto, hífen, _ e : (sem barra nem espaço)"
+
 _PLACES = {"query": "parâmetro", "path": "caminho", "header": "cabeçalho", "cookie": "cookie"}
 
 
@@ -115,6 +119,8 @@ def _ctx(error: Mapping[str, Any]) -> dict[str, Any]:
 def error_text(error: Mapping[str, Any]) -> str:
     """Texto em português de um erro do pydantic."""
     kind = str(error.get("type") or "")
+    if kind == "string_pattern_mismatch" and tuple(error.get("loc") or ())[-1:] == ("key",):
+        return KEY_FORMAT
     if kind in ("value_error", "assertion_error"):
         # Validação do próprio mensageiro: o texto já é nosso, sem o prefixo do pydantic.
         msg = str(error.get("msg") or "")
@@ -173,12 +179,68 @@ def validation_message(errors: Iterable[Mapping[str, Any]], limit: int = 5) -> s
     return "; ".join(parts) or HTTP_MESSAGES[422]
 
 
+LINK_PATHS = ("/share/", "/analysis/", "/assinatura")
+
+
+def not_found_action(path: str, matched: bool) -> str:
+    """O que conferir num 404, conforme o que foi pedido (D-86)."""
+    if path.startswith(LINK_PATHS):
+        return "Confira a validade do link: ele pode ter sido trocado ou revogado."
+    if matched:
+        return str(recovery(404)["next_action"])
+    if path.startswith("/v1/webhooks/") and "/" in path.removeprefix("/v1/webhooks/").strip("/"):
+        return "A chave não aceita barra (/), nem como %2F: troque por : ou hífen."
+    return "Essa rota não existe. A lista completa está em /docs."
+
+
+def not_allowed_action(method: str, path: str, allowed: list[str]) -> str:
+    """O método que a rota aceita, num 405."""
+    if method == "POST" and (path == "/v1/webhooks" or path.startswith("/v1/webhooks/")):
+        return "Para criar ou substituir um webhook, use PUT /v1/webhooks/{chave}."
+    return f"Esta rota aceita {' ou '.join(allowed)}." if allowed else "Confira o método."
+
+
+def wrong_content_type(errors: Iterable[Mapping[str, Any]], content_type: str) -> str | None:
+    """O corpo é JSON, mas veio sem o cabeçalho que diz isso (``curl -d`` manda outro)."""
+    if "json" in content_type.lower():
+        return None
+    if not any(tuple(e.get("loc") or ()) == ("body",) for e in errors):
+        return None
+    got = f"recebido: {content_type.split(';')[0][:60]}" if content_type else "não veio nenhum"
+    return f"corpo: falta o cabeçalho Content-Type: application/json ({got})"
+
+
+def unknown_parameters(given: Iterable[str], accepted: Iterable[str]) -> str | None:
+    """``"parâmetro desconhecido: dryrun (quis dizer dry_run?)"``, ou ``None``."""
+    names = sorted(accepted)
+    plain = {n.replace("_", ""): n for n in names}
+    parts = []
+    for name in dict.fromkeys(given):
+        if name in names:
+            continue
+        flat = name.lower().replace("_", "").replace("-", "")
+        close = [plain[flat]] if flat in plain else difflib.get_close_matches(name, names, n=1)
+        shown = name[:60]
+        parts.append(f"{shown} (quis dizer {close[0]}?)" if close else shown)
+    if not parts:
+        return None
+    label = "parâmetro desconhecido" if len(parts) == 1 else "parâmetros desconhecidos"
+    return f"{label}: {', '.join(parts)}"
+
+
+def header_text(text: str) -> str:
+    """Texto para um cabeçalho: sem acentos e só ASCII imprimível. O nome do parâmetro vem de
+    fora, e uma quebra de linha nele viraria outro cabeçalho."""
+    plain = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    return "".join(c for c in plain if c.isprintable())
+
+
 def recovery(status: int) -> dict[str, object]:
     """Orientação aditiva; retryable refere-se a repetir a mesma requisição à API."""
     instructions = {
         401: "Confira o token e o cabeçalho Authorization antes de repetir.",
         403: "Use uma credencial com permissão para esta operação.",
-        404: "Confira a rota e a validade do link compartilhado.",
+        404: "Confira o identificador e a aplicação (X-Mensageiro-Source-Id).",
         409: "Leia a versão atual e reconcilie o estado antes de reenviar.",
         429: "Aguarde o Retry-After antes de repetir com recuo.",
         503: "Aguarde o Retry-After, quando presente, e repita com recuo.",
