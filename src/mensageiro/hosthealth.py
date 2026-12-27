@@ -45,6 +45,10 @@ IDLE_FORGET_MS = 3_600_000
 RECOVERY_WAIT_MS = 300_000
 RECOVERY_WAIT_MAX_MS = 6 * 3_600_000
 
+# Fila grande de um destino fora do ar (D-87): espalhada por no máximo este tempo, o mesmo teto
+# da espera entre as tentativas de uma chave.
+SPREAD_MAX_MS = 6 * 3_600_000
+
 
 @dataclass
 class _Failing:
@@ -203,6 +207,12 @@ class HostHealth:
                 delay / 1000,
             )
         return state.until
+
+    def outage_ms(self, host: str, now: int) -> int:
+        """Há quanto tempo o destino falha, até ``SPREAD_MAX_MS``: por quanto tempo a fila dele
+        pode ser espalhada (D-87)."""
+        state = self._failing.get(host)
+        return 0 if state is None else min(max(0, now - state.since), SPREAD_MAX_MS)
 
     def take_recovery(self, host: str, now: int) -> bool:
         """``host`` voltou e é hora de antecipar as entregas dele? Cedo demais desde a última

@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 
 from sqlalchemy import (
     Connection,
+    Select,
     and_,
     bindparam,
     case,
@@ -33,6 +34,7 @@ from sqlalchemy import (
     not_,
     or_,
     select,
+    union_all,
     update,
 )
 from sqlalchemy.exc import IntegrityError
@@ -257,6 +259,27 @@ def _escape_like(value: str) -> str:
 
 # Ritmo das entregas antecipadas quando um destino volta (D-86), por destino.
 RECOVERY_PER_SECOND = 10
+# Fila grande: sobe o ritmo para tudo voltar neste prazo. Quem limita os envios de fato é
+# PER_HOST_CONCURRENCY.
+RECOVERY_WINDOW_SECONDS = 600
+# Fila de um destino fora do ar acima disto é espalhada no tempo, em vez de reagendada inteira a
+# cada falha (D-87).
+SPREAD_ABOVE = 500
+# Linhas por transação ao reagendar a fila de um destino: o lock de escrita não fica preso.
+RESCHEDULE_BATCH = 5_000
+# Vencidas dos destinos pulados a partir das quais a reserva procura destino por destino.
+CROWDED_ABOVE = 200
+# O texto, e não um parâmetro: só assim o banco sabe que pode usar o índice parcial.
+_QUEUED: Any = literal_column("'pending'")
+
+
+# Pendentes que esperam pelo destino: nunca tentadas, ou a última falha foi do servidor dele.
+_HOST_FAILED = or_(
+    webhooks.c.attempts == 0,
+    webhooks.c.last_status_code.is_(None),
+    webhooks.c.last_status_code >= 500,
+    webhooks.c.last_status_code == 429,
+)
 
 
 def situation_of(
@@ -994,6 +1017,7 @@ class Repository:
         with self.db.write(timed=True) as conn:
             now = self.clock.now_ms()
             conds = _due_conditions(now, exclude_hosts, exclude_ids)
+            crowded = self._crowded(conn, now, exclude_hosts)
             claims: list[Claim] = []
             # Política resolvida uma vez por texto de sobrescrita nesta reserva: quase todas as
             # linhas usam o padrão ou umas poucas sobrescritas. Vale só para esta chamada; a
@@ -1002,7 +1026,14 @@ class Repository:
             # Linhas que não decifram saem do caminho (expired) e a busca continua, até
             # completar o lote: milhares delas não podem segurar as boas um lote por ciclo.
             for _ in range(10):
-                broken = self._claim_round(conn, conds, limit - len(claims), now, claims, policies)
+                left = limit - len(claims)
+                found = None
+                if crowded:
+                    hosts = self._hosts_due(conn, now, exclude_hosts, exclude_ids, left)
+                    found = self._first_due(conn, now, hosts, exclude_ids, left)
+                    if not found:
+                        break
+                broken = self._claim_round(conn, conds, left, now, claims, policies, found)
                 if not broken or len(claims) >= limit:
                     break
             return claims
@@ -1018,12 +1049,98 @@ class Repository:
         era isso a cada ``POLL_INTERVAL`` para nada."""
         with self.db.read() as conn:
             now = self.clock.now_ms()
+            if self._crowded(conn, now, exclude_hosts):
+                return bool(self._hosts_due(conn, now, exclude_hosts, exclude_ids, 1))
             row = conn.execute(
                 select(webhooks.c.id)
                 .where(*_due_conditions(now, exclude_hosts, exclude_ids))
                 .limit(1)
             ).first()
             return row is not None
+
+    def _crowded(self, conn: Connection, now: int, exclude_hosts: set[str] | None) -> bool:
+        """Os destinos pulados têm tantas vencidas que passar por elas sai mais caro que
+        procurar destino por destino (D-87)? Lê no máximo ``CROWDED_ABOVE`` entradas do índice."""
+        if not exclude_hosts:
+            return False
+        found = conn.execute(
+            _by_queue(select(webhooks.c.id))
+            .where(
+                webhooks.c.status == _QUEUED,
+                webhooks.c.url_host.in_(sorted(exclude_hosts)),
+                webhooks.c.next_attempt_at <= now,
+            )
+            .limit(1)
+            .offset(CROWDED_ABOVE)
+        ).first()
+        return found is not None
+
+    def _hosts_due(
+        self,
+        conn: Connection,
+        now: int,
+        exclude_hosts: set[str] | None,
+        exclude_ids: set[int] | None,
+        limit: int,
+    ) -> list[str]:
+        """Destinos com entrega para reservar agora, o da mais antiga primeiro. Salta de um
+        destino para o seguinte no índice: o custo é o número de destinos, não o da fila."""
+        queue = select(webhooks.c.url_host).where(webhooks.c.status == _QUEUED)
+        queue = _by_queue(queue).order_by(webhooks.c.url_host).limit(1)
+        hosts = select(queue.scalar_subquery().label("host")).cte("hosts", recursive=True)
+        following = queue.where(webhooks.c.url_host > hosts.c.host).scalar_subquery()
+        hosts = hosts.union_all(select(following).where(hosts.c.host.is_not(None)))
+        oldest = (
+            _by_queue(select(webhooks.c.next_attempt_at))
+            .where(
+                *_due_conditions(now, None, exclude_ids, _QUEUED),
+                webhooks.c.url_host == hosts.c.host,
+            )
+            .order_by(webhooks.c.next_attempt_at)
+            .limit(1)
+            .scalar_subquery()
+        )
+        found = (
+            select(hosts.c.host, oldest.label("oldest"))
+            .where(hosts.c.host.is_not(None), hosts.c.host.not_in(sorted(exclude_hosts or ())))
+            .subquery()
+        )
+        return list(
+            conn.execute(
+                select(found.c.host)
+                .where(found.c.oldest.is_not(None))
+                .order_by(found.c.oldest)
+                .limit(limit)
+            ).scalars()
+        )
+
+    def _first_due(
+        self,
+        conn: Connection,
+        now: int,
+        hosts: list[str],
+        exclude_ids: set[int] | None,
+        limit: int,
+    ) -> list[int]:
+        """Ids das ``limit`` entregas mais antigas desses destinos."""
+        if not hosts:
+            return []
+        parts = []
+        for host in hosts:
+            part = (
+                _by_queue(select(webhooks.c.id, webhooks.c.next_attempt_at))
+                .where(
+                    *_due_conditions(now, None, exclude_ids, _QUEUED),
+                    webhooks.c.url_host == host,
+                )
+                .order_by(webhooks.c.next_attempt_at)
+                .limit(limit)
+                .subquery()
+            )
+            parts.append(select(part.c.id, part.c.next_attempt_at))
+        found = union_all(*parts).subquery()
+        query = select(found.c.id).order_by(found.c.next_attempt_at).limit(limit)
+        return list(conn.execute(query).scalars())
 
     def _claim_round(
         self,
@@ -1033,13 +1150,16 @@ class Repository:
         now: int,
         claims: list[Claim],
         policies: dict[str | None, Policy],
+        found: list[int] | None = None,
     ) -> int:
         """Uma busca da reserva: acrescenta em ``claims`` e devolve quantas saíram da fila sem
-        virar envio (não decifram, ou o destino está pausado)."""
+        virar envio (não decifram, ou o destino está pausado). ``found``: os ids já escolhidos
+        destino por destino; os que outro worker pegou no meio contam para buscar de novo."""
+        only = [] if found is None else [webhooks.c.id.in_(found)]
         rows = (
             conn.execute(
                 select(*_CLAIM_COLUMNS)
-                .where(*conds)
+                .where(*conds, *only)
                 .order_by(webhooks.c.next_attempt_at)
                 .limit(limit)
                 .with_for_update(skip_locked=True)
@@ -1109,7 +1229,8 @@ class Repository:
         if params:
             # Na mesma transação: a busca seguinte já não vê estas como livres.
             conn.execute(_CLAIM_LEASE, params)
-        return len(broken) + len(held)
+        taken = 0 if found is None else len(found) - len(rows)
+        return len(broken) + len(held) + taken
 
     def _secret_warning(self, req: PutRequest, row: Any) -> list[str]:
         """Conteúdo repetido não troca o secret da chave; em silêncio, a origem só
@@ -1343,72 +1464,93 @@ class Repository:
                 [{"r_id": c.id, "r_token": c.lease_token} for c in ordered],
             )
 
-    def defer_host(self, host: str, until: int) -> int:
+    def defer_host(self, host: str, until: int, outage_ms: int = 0) -> int:
         """Destino degradado (D-72): as pendentes dele que venceriam antes de ``until`` passam
         para ``until`` (ou para o fim do prazo, se vier antes), sem gastar tentativa. As
-        reservadas ficam como estão. Devolve quantas mudaram."""
-        with self.db.write(timed=True) as conn:
-            now = self.clock.now_ms()
-            result = conn.execute(
-                update(webhooks)
-                .where(
-                    webhooks.c.url_host == host,
-                    webhooks.c.status == PENDING,
-                    webhooks.c.next_attempt_at < until,
-                    or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now),
-                )
-                .values(
-                    next_attempt_at=case(
-                        (
-                            and_(
-                                webhooks.c.expires_at.is_not(None),
-                                webhooks.c.expires_at < until,
-                            ),
-                            webhooks.c.expires_at,
-                        ),
-                        else_=until,
-                    )
-                )
-            )
-            return int(result.rowcount or 0)
+        reservadas ficam como estão. Devolve quantas mudaram.
+
+        Fila grande (D-87): as que ``advance_host`` traz de volta são espalhadas de ``until`` até
+        ``outage_ms`` depois, o tempo que o destino já está fora. A falha seguinte só alcança as
+        que venceram nesse meio-tempo; antes, cada uma regravava a fila inteira."""
+        now = self.clock.now_ms()
+        due = [
+            webhooks.c.url_host == host,
+            webhooks.c.status == _QUEUED,
+            webhooks.c.next_attempt_at < until,
+            or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now),
+            # Já no fim do prazo: não há para onde adiar.
+            or_(
+                webhooks.c.expires_at.is_(None),
+                webhooks.c.expires_at >= until,
+                webhooks.c.next_attempt_at < webhooks.c.expires_at,
+            ),
+        ]
+        target: Any = until
+        if outage_ms > 0:
+            with self.db.read() as conn:
+                query = _by_queue(select(webhooks.c.id)).where(*due).limit(1).offset(SPREAD_ABOVE)
+                large = conn.execute(query).first() is not None
+            if large:
+                spread = until + (webhooks.c.id * 7919) % outage_ms
+                fits = or_(webhooks.c.expires_at.is_(None), webhooks.c.expires_at > spread)
+                target = case((and_(_HOST_FAILED, fits), spread), else_=until)
+        when = case(
+            (
+                and_(webhooks.c.expires_at.is_not(None), webhooks.c.expires_at < until),
+                webhooks.c.expires_at,
+            ),
+            else_=target,
+        )
+        return self._reschedule(due, when)
 
     def advance_host(self, host: str) -> int:
-        """O destino voltou (D-86): antecipa as pendentes cuja última falha foi do servidor dele
-        (sem resposta, ``5xx`` ou ``429``), espalhadas a ``RECOVERY_PER_SECOND`` por segundo. As
-        recusadas por outro motivo (``404``, ``401``...) seguem a própria agenda. Devolve quantas
-        mudaram."""
+        """O destino voltou (D-86): antecipa as pendentes que esperavam por ele. As nunca
+        tentadas, que só ``defer_host`` adia, saem já. As que falharam por culpa do servidor (sem
+        resposta, ``5xx`` ou ``429``) saem espalhadas a ``RECOVERY_PER_SECOND`` por segundo, ou
+        mais, para caber em ``RECOVERY_WINDOW_SECONDS``. As recusadas por outro motivo (``404``,
+        ``401``...) seguem a própria agenda. Devolve quantas mudaram."""
         now = self.clock.now_ms()
         waiting = [
             webhooks.c.url_host == host,
-            webhooks.c.status == PENDING,
-            webhooks.c.attempts > 0,
+            webhooks.c.status == _QUEUED,
             webhooks.c.paused_left_ms.is_(None),
             webhooks.c.next_attempt_at > now,
-            or_(
-                webhooks.c.last_status_code.is_(None),
-                webhooks.c.last_status_code >= 500,
-                webhooks.c.last_status_code == 429,
-            ),
+            _HOST_FAILED,
         ]
         with self.db.read() as conn:
             total = self._count(conn, waiting)
+            tried = self._count(conn, [*waiting, webhooks.c.attempts > 0]) if total else 0
         if not total:
             return 0
         # Um instante por linha, sem ler a fila inteira: o id embaralhado cai em algum ponto do
         # intervalo que o ritmo pede.
-        span = max(1, total * 1000 // RECOVERY_PER_SECOND)
-        when = now + (webhooks.c.id * 7919) % span
-        with self.db.write(timed=True) as conn:
-            result = conn.execute(
-                update(webhooks)
-                .where(
-                    *waiting,
-                    webhooks.c.next_attempt_at > when,
-                    or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now),
+        span = max(1, min(tried * 1000 // RECOVERY_PER_SECOND, RECOVERY_WINDOW_SECONDS * 1000))
+        when = case((webhooks.c.attempts == 0, now), else_=now + (webhooks.c.id * 7919) % span)
+        free = or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now)
+        return self._reschedule([*waiting, webhooks.c.next_attempt_at > when, free], when)
+
+    def _reschedule(self, conds: list[Any], when: Any) -> int:
+        """Muda ``next_attempt_at`` das pendentes em ``conds``, em transações curtas. A mudança
+        precisa tirar a linha de ``conds``: é o que faz o laço terminar."""
+        changed = 0
+        while True:
+            with self.db.write(timed=True) as conn:
+                # SKIP LOCKED: a que está sendo gravada por outro (PUT, resultado) fica como está.
+                ids = list(
+                    conn.execute(
+                        _by_queue(select(webhooks.c.id))
+                        .where(*conds)
+                        .limit(RESCHEDULE_BATCH)
+                        .with_for_update(skip_locked=True)
+                    ).scalars()
                 )
-                .values(next_attempt_at=when)
-            )
-            return int(result.rowcount or 0)
+                if ids:
+                    conn.execute(
+                        update(webhooks).where(webhooks.c.id.in_(ids)).values(next_attempt_at=when)
+                    )
+            changed += len(ids)
+            if len(ids) < RESCHEDULE_BATCH:
+                return changed
 
     # ------------------------------------------------------------ Operações
     def _load_for_update(self, conn: Connection, key: str) -> Any:
@@ -2485,12 +2627,18 @@ def hold(conn: Connection, ids: list[int], now: int) -> int:
     return int(result.rowcount or 0)
 
 
+def _by_queue(query: Select[Any]) -> Select[Any]:
+    """Lê ``webhooks`` pela fila por destino. No SQLite, por ordem expressa: sem estatísticas
+    (banco novo) ele empata com ``ix_webhooks_due``, que passa pela fila inteira."""
+    return query.with_hint(webhooks, "INDEXED BY ix_webhooks_queue", "sqlite")
+
+
 def _due_conditions(
-    now: int, exclude_hosts: set[str] | None, exclude_ids: set[int] | None
+    now: int, exclude_hosts: set[str] | None, exclude_ids: set[int] | None, status: Any = PENDING
 ) -> list[Any]:
     """Entregas que a reserva pode pegar agora (``ix_webhooks_due``)."""
     conds = [
-        webhooks.c.status == PENDING,
+        webhooks.c.status == status,
         webhooks.c.next_attempt_at <= now,
         or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now),
         or_(webhooks.c.expires_at.is_(None), webhooks.c.expires_at > now),

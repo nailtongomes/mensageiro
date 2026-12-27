@@ -199,7 +199,7 @@ class Applications:
 
     def overview(self, admin: bool, only: int | None = None) -> list[dict[str, Any]]:
         with self.db.read() as conn:
-            items = {
+            items: dict[int, dict[str, Any]] = {
                 r.id: dict(r._mapping, tokens=[])
                 for r in conn.execute(
                     select(sources).where(*([] if only is None else [sources.c.id == only]))

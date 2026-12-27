@@ -599,6 +599,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                     await asyncio.to_thread(services.spool.close, SPOOL_CLOSE_SECONDS)
                 except Exception:
                     log.exception("desligamento: falha ao fechar o spool")
+            await asyncio.to_thread(services.db.fold_wal)
 
     async def supervise_worker() -> None:
         """Roda o worker do ``serve`` e o reinicia se ele cair.

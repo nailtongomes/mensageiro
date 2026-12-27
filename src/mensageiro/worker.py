@@ -459,7 +459,8 @@ class Worker:
         if until is None:
             return
         try:
-            await self._db(self.repo.defer_host, claim.url_host, until)
+            outage = self.hosts.outage_ms(claim.url_host, now)
+            await self._db(self.repo.defer_host, claim.url_host, until, outage)
         except Exception as exc:  # só adianta: sem ele, a reserva pula o destino em memória
             log.warning("falha ao reagendar as entregas de %s: %s", claim.url_host, exc)
 
