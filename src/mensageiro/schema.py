@@ -16,6 +16,7 @@ from sqlalchemy import (
     Table,
     Text,
     UniqueConstraint,
+    text,
 )
 
 # BIGINT no Postgres, INTEGER (rowid) no SQLite.
@@ -126,6 +127,16 @@ Index("ix_webhooks_host", webhooks.c.url_host, webhooks.c.status)
 Index("ix_webhooks_event", webhooks.c.event, webhooks.c.status)
 Index("ix_webhooks_updated", webhooks.c.updated_at)
 Index("ix_webhooks_user", webhooks.c.user_id, webhooks.c.status)
+# Fila por destino (D-87): reservar pulando a fila grande de um cliente, e reagendá-la, sem
+# percorrer linha a linha. Parcial: as finalizadas, quase toda a tabela, ficam de fora.
+QUEUED = text("status = 'pending'")
+Index(
+    "ix_webhooks_queue",
+    webhooks.c.url_host,
+    webhooks.c.next_attempt_at,
+    sqlite_where=QUEUED,
+    postgresql_where=QUEUED,
+)
 # Resumo: revisões criadas na janela (sem filtro de status).
 Index("ix_webhooks_revision_created", webhooks.c.revision_created_at)
 

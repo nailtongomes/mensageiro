@@ -46,6 +46,66 @@ def integrity(conn: sqlite3.Connection) -> str | None:
     return None if check == ["ok"] else "; ".join(check[:5])
 
 
+# Folga que uma cópia precisa deixar no volume (D-87): o banco e o spool continuam gravando.
+SPARE_BYTES = 16 * 1024**2
+
+
+class NoRoom(OSError):
+    """A cópia não cabe no volume. Nada foi gravado."""
+
+
+def _copy_bytes(source: Path) -> int:
+    """Tamanho da cópia do banco, com o que ainda está só no ``-wal``."""
+    if not source.exists():
+        raise FileNotFoundError(f"banco não encontrado: {source}")
+    conn = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=30)
+    try:
+        pages = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        return pages * int(conn.execute("PRAGMA page_size").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def _missing(folder: Path, needed: int) -> int:
+    """Quantos bytes faltam em ``folder`` para uma cópia de ``needed`` bytes, com a folga."""
+    return needed + max(SPARE_BYTES, needed // 10) - shutil.disk_usage(folder).free
+
+
+def _drop_partials(folder: Path, prefix: str) -> list[str]:
+    """Sobras de um processo que morreu no meio da cópia (com folga para uma em andamento)."""
+    removed = []
+    for partial in folder.glob(f"{prefix}*.db.parcial"):
+        if time.time() - partial.stat().st_mtime > 3600:
+            partial.unlink(missing_ok=True)
+            removed.append(partial.name)
+    return removed
+
+
+def make_room(source: Path, folder: Path) -> list[str]:
+    """Abre espaço para a próxima cópia: apaga as automáticas mais antigas, uma a uma, só enquanto
+    faltar. A mais recente fica sempre: é a única garantia até a nova terminar (D-87)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    needed = _copy_bytes(source)
+    removed = _drop_partials(folder, AUTO_PREFIX)
+    files = sorted(folder.glob(f"{AUTO_PREFIX}*.db"), key=lambda f: f.name)[:-1]
+    if _missing(folder, needed) - sum(f.stat().st_size for f in files) > 0:
+        return removed  # nem apagando todas caberia: ficam, e a cópia diz que falta espaço
+    dropped = []
+    for old in files:
+        if _missing(folder, needed) <= 0:
+            break
+        old.unlink(missing_ok=True)
+        dropped.append(old.name)
+    if dropped:
+        log.warning(
+            "pouco espaço em %s: %d cópia(s) antiga(s) apagada(s) para caber a nova. Aumente o "
+            "volume ou reduza MENSAGEIRO_BACKUP_KEEP",
+            folder,
+            len(dropped),
+        )
+    return removed + dropped
+
+
 def backup_sqlite(source: Path, dest: Path, overwrite: bool = False) -> dict[str, Any]:
     """Copia o banco em uso (API de backup do SQLite: consistente mesmo com escritas em
     andamento) e roda ``PRAGMA integrity_check`` na cópia."""
@@ -58,6 +118,15 @@ def backup_sqlite(source: Path, dest: Path, overwrite: bool = False) -> dict[str
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".parcial")
     tmp.unlink(missing_ok=True)
+    needed = _copy_bytes(source)
+    if _missing(dest.parent, needed) > 0:
+        # Antes, a cópia ocupava o resto do disco e só então falhava, e nesse meio-tempo o serviço
+        # não tinha onde gravar.
+        free = shutil.disk_usage(dest.parent).free
+        raise NoRoom(
+            f"espaço insuficiente em {dest.parent}: a cópia tem {needed // 1024**2} MiB, e há "
+            f"{free // 1024**2} MiB livres"
+        )
     started = time.monotonic()
     try:
         src = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=30)
@@ -100,12 +169,7 @@ def stamp(ms: int) -> str:
 def rotate(folder: Path, prefix: str, keep: int) -> list[str]:
     """Apaga as cópias mais antigas com o prefixo, deixando as ``keep`` mais recentes."""
     files = sorted(folder.glob(f"{prefix}*.db"), key=lambda f: f.name, reverse=True)
-    removed = []
-    # Sobras de um processo que morreu no meio da cópia (com folga para uma cópia em andamento).
-    for partial in folder.glob(f"{prefix}*.db.parcial"):
-        if time.time() - partial.stat().st_mtime > 3600:
-            partial.unlink(missing_ok=True)
-            removed.append(partial.name)
+    removed = _drop_partials(folder, prefix)
     for old in files[keep:]:
         old.unlink(missing_ok=True)
         removed.append(old.name)
@@ -118,6 +182,7 @@ def backup_before_migration(
     """Cópia antes de migrar um banco existente: as migrations só avançam (D-53), e esta cópia é
     o caminho de volta. Se falhar, a migration não roda (a exceção sobe)."""
     dest = folder / f"{PRE_MIGRATION_PREFIX}{current}-para-{head}-{stamp(now_ms)}.db"
+    make_room(source, folder)
     result = backup_sqlite(source, dest, overwrite=True)
     rotate(folder, PRE_MIGRATION_PREFIX, PRE_MIGRATION_KEEP)
     log.warning(
@@ -177,7 +242,9 @@ class AutoBackup:
         now = self.clock.now_ms() if now is None else now
         st = self.status() or {}
         dest = self.folder / f"{AUTO_PREFIX}{stamp(now)}.db"
+        removed: list[str] = []
         try:
+            removed = make_room(self.source, self.folder)
             result = backup_sqlite(self.source, dest, overwrite=True)
         except Exception as exc:  # registrado; vira o alerta backup_failed
             log.error("backup automático falhou: %s", exc)
@@ -186,7 +253,7 @@ class AutoBackup:
                 st.setdefault("damaged_at", now)
             self._write_status(st)
             return {"ok": False, "error": st["last_error"]}
-        removed = rotate(self.folder, AUTO_PREFIX, self.settings.backup_keep)
+        removed += rotate(self.folder, AUTO_PREFIX, self.settings.backup_keep)
         st.pop("damaged_at", None)
         st.update(
             last_attempt_at=now,

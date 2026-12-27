@@ -269,7 +269,7 @@ class Analysis:
         end = self.clock.now_ms() + 1
         current = self._summary(days, end)
         previous = self._summary(days, end - days * DAY_MS, historical=True)
-        totals = {}
+        totals: dict[str, dict[str, Any]] = {}
         for name in ("revisoes", "tentativas", "falhas", "entregues", "expiradas"):
             a = sum(d[name] for d in current["por_dia"])
             b = sum(d[name] for d in previous["por_dia"])

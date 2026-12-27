@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from sqlalchemy import Connection, Engine, create_engine, event, text
+from sqlalchemy.dialects.sqlite.base import SQLiteCompiler
 from sqlalchemy.engine import make_url
 
 from .config import ConfigError, Settings
@@ -21,6 +22,10 @@ log = logging.getLogger(__name__)
 
 MIGRATIONS_LOCK_ID = 7_312_004_001
 MAINTENANCE_LOCK_ID = 7_312_004_002
+
+
+# Desligamento: espera por outro processo que esteja usando o banco antes de desistir.
+FOLD_WAL_BUSY_MS = 1_000
 
 
 def corruption(exc: BaseException | None) -> str | None:
@@ -206,11 +211,40 @@ class Database:
             return None
         return Path(database)
 
+    def fold_wal(self) -> bool:
+        """No desligamento, junta o ``-wal`` ao arquivo do SQLite (D-87): quem copia só o ``.db``
+        com o serviço parado leva tudo. Não conseguir (outro processo usando o banco) não perde
+        nada, porque o ``-wal`` continua valendo."""
+        if self.sqlite_path() is None:
+            return False
+        try:
+            raw = self.engine.raw_connection()
+            try:
+                cur: Any = raw.cursor()
+                cur.execute(f"PRAGMA busy_timeout={FOLD_WAL_BUSY_MS}")
+                cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                busy = cur.fetchone()[0]
+                cur.execute(f"PRAGMA busy_timeout={int(self.settings.sqlite_busy_timeout_ms)}")
+                cur.close()
+            finally:
+                raw.close()
+        except Exception as exc:
+            log.warning("desligamento: o -wal não foi juntado ao banco (%s)", exc)
+            return False
+        return not busy
+
     def dispose(self) -> None:
         self.engine.dispose()
         if self._in_use is not None:
             self._in_use.close()
             self._in_use = None
+
+
+class _SqliteCompiler(SQLiteCompiler):
+    """Escreve no SQL o ``INDEXED BY`` dado em ``with_hint``, que o SQLAlchemy ignora no SQLite."""
+
+    def get_from_hint_text(self, table: Any, text: str | None) -> str | None:
+        return text
 
 
 def make_engine(settings: Settings) -> Engine:
@@ -227,6 +261,7 @@ def make_engine(settings: Settings) -> Engine:
             pool_size=settings.db_pool_size,
             max_overflow=_pool_overflow(settings),
         )
+        engine.dialect.statement_compiler = _SqliteCompiler
         _setup_sqlite(engine, settings)
         return engine
     if url.get_backend_name() == "postgresql" and url.get_driver_name() in ("", "psycopg2"):

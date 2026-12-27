@@ -19,8 +19,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v7
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           enable-cache: true
       - run: uv sync --frozen
@@ -50,10 +50,10 @@ jobs:
       MENSAGEIRO_TEST_DATABASES: ${{ matrix.db }}
       MENSAGEIRO_TEST_PG_URL: postgresql+psycopg://mensageiro:mensageiro@localhost:5432/mensageiro_test
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           enable-cache: true
       - run: uv sync --frozen
@@ -79,16 +79,17 @@ jobs:
           bash scripts/upgrade_test.sh HEAD v1.11.0
           bash scripts/upgrade_test.sh HEAD v1.12.0
           bash scripts/upgrade_test.sh HEAD v1.16.0
+          bash scripts/upgrade_test.sh HEAD v1.17.0
 
   security:
     name: dependências e segredos
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - name: auditoria de dependências (pip-audit)
         run: |
           uv export --frozen --no-dev --no-hashes --no-emit-project -o requirements.txt
@@ -103,13 +104,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - uses: docker/setup-buildx-action@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       # O apt-get upgrade do Dockerfile roda de novo uma vez por dia (APT_REFRESH): o cache
       # continua valendo no dia, e o Trivy não acusa o que o Debian já corrigiu.
       - id: apt
         run: echo "day=$(date -u +%F)" >> "${GITHUB_OUTPUT}"
-      - uses: docker/build-push-action@v7
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
           load: true

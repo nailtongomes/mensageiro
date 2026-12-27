@@ -357,6 +357,7 @@ def _run_worker(settings: Settings) -> None:
             beating.cancel()
 
     asyncio.run(main())
+    services.db.fold_wal()
 
 
 def main(argv: list[str] | None = None) -> None:
