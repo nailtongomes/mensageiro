@@ -12,7 +12,7 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
-from .config import Settings
+from .config import ConfigError, Settings
 
 log = logging.getLogger(__name__)
 
@@ -25,7 +25,17 @@ class SecretBox:
     def __init__(self, keys: list[str]) -> None:
         if not keys:
             raise ValueError("nenhuma chave de criptografia configurada")
-        self._fernet = MultiFernet([Fernet(k.encode()) for k in keys])
+        fernets = []
+        for i, key in enumerate(keys, 1):
+            try:
+                fernets.append(Fernet(key.encode()))
+            except ValueError:  # nunca mostra a chave
+                raise ConfigError(
+                    f"MENSAGEIRO_ENCRYPTION_KEYS (ou o arquivo encryption.key): a {i}ª chave "
+                    "é inválida. Gere uma com `mensageiro gen-key`; se o banco já tem dados, use a "
+                    "chave de antes, senão os secrets gravados não abrem."
+                ) from None
+        self._fernet = MultiFernet(fernets)
 
     def encrypt(self, plaintext: str) -> str:
         return self._fernet.encrypt(plaintext.encode()).decode()

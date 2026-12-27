@@ -89,6 +89,7 @@ def build_services(
     settings: Settings, clock: Clock | None = None, run_migrations: bool | None = None
 ) -> Services:
     db = Database(settings)
+    db.hold()
     if settings.auto_migrate if run_migrations is None else run_migrations:
         wait_and_migrate(db, settings)
     keys = load_encryption_keys(settings)

@@ -3,13 +3,19 @@ uma migration. Cópia online conferida (``integrity_check``), com o lembrete da 
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
+import os
+import shutil
 import sqlite3
 import time
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from .db import corruption
 
 if TYPE_CHECKING:
     from .clock import Clock
@@ -28,6 +34,16 @@ KEY_REMINDER = (
     "Guarde também MENSAGEIRO_ENCRYPTION_KEYS, em outro lugar: sem a chave, os secrets e os "
     "campos protegidos (sensitive_paths) do backup não podem ser lidos."
 )
+
+
+class DamagedDatabase(RuntimeError):
+    """A cópia não passou no ``integrity_check``: o banco de origem está corrompido."""
+
+
+def integrity(conn: sqlite3.Connection) -> str | None:
+    """O que o ``integrity_check`` encontrou, ou ``None`` se está tudo certo."""
+    check = [str(r[0]) for r in conn.execute("PRAGMA integrity_check").fetchall()]
+    return None if check == ["ok"] else "; ".join(check[:5])
 
 
 def backup_sqlite(source: Path, dest: Path, overwrite: bool = False) -> dict[str, Any]:
@@ -51,15 +67,15 @@ def backup_sqlite(source: Path, dest: Path, overwrite: bool = False) -> dict[str
                 # Num passo só (pages=-1): em WAL a leitura não trava quem escreve, e em vários
                 # passos qualquer escrita de outra conexão recomeçaria a cópia do zero.
                 src.backup(out, pages=-1)
-                check = [r[0] for r in out.execute("PRAGMA integrity_check").fetchall()]
+                problem = integrity(out)
+                if problem:
+                    raise DamagedDatabase(f"integrity_check falhou na cópia: {problem}")
                 webhooks = out.execute("SELECT count(*) FROM webhooks").fetchone()[0]
                 revision = out.execute("SELECT version_num FROM alembic_version").fetchone()
             finally:
                 out.close()
         finally:
             src.close()
-        if check != ["ok"]:
-            raise RuntimeError("integrity_check falhou na cópia: " + "; ".join(check[:5]))
         tmp.replace(dest)
     except BaseException:
         # Qualquer falha (disco cheio, banco travado...): a cópia pela metade, do tamanho do
@@ -166,9 +182,12 @@ class AutoBackup:
         except Exception as exc:  # registrado; vira o alerta backup_failed
             log.error("backup automático falhou: %s", exc)
             st.update(last_attempt_at=now, last_error=f"{type(exc).__name__}: {exc}"[:500])
+            if isinstance(exc, DamagedDatabase) or corruption(exc):
+                st.setdefault("damaged_at", now)
             self._write_status(st)
             return {"ok": False, "error": st["last_error"]}
         removed = rotate(self.folder, AUTO_PREFIX, self.settings.backup_keep)
+        st.pop("damaged_at", None)
         st.update(
             last_attempt_at=now,
             last_ok_at=now,
@@ -190,12 +209,119 @@ class AutoBackup:
             "failed": None,
             "stale_seconds": None,
             "last_ok_at": None,
+            "damaged": False,
         }
         if not self.enabled or st is None:
             return out
         out["failed"] = st.get("last_error")
+        out["damaged"] = bool(st.get("damaged_at"))
         last_ok = st.get("last_ok_at")
         out["last_ok_at"] = last_ok
         if last_ok and now - int(last_ok) > 2 * self.interval_ms:
             out["stale_seconds"] = round((now - int(last_ok)) / 1000)
         return out
+
+
+def latest_backup(folder: Path) -> Path | None:
+    """A cópia automática mais recente (o nome traz a data; toda cópia já foi conferida)."""
+    files = sorted(folder.glob(f"{AUTO_PREFIX}*.db"), key=lambda f: f.name)
+    return files[-1] if files else None
+
+
+def inspect_copy(path: Path) -> dict[str, Any]:
+    """Confere uma cópia e resume o conteúdo. Levanta ``ValueError`` se não serve."""
+    try:
+        # Com um -wal ao lado (um ``.antes-<data>`` de outra restauração), ele faz parte do banco.
+        alone = "" if Path(f"{path}-wal").exists() else "&immutable=1"
+        conn = sqlite3.connect(f"file:{path}?mode=ro{alone}", uri=True)
+        try:
+            problem = integrity(conn)
+            if problem:
+                raise ValueError(f"{path} está corrompido: {problem}")
+            revision = conn.execute("SELECT version_num FROM alembic_version").fetchone()
+            total, pending, last = conn.execute(
+                "SELECT count(*), coalesce(sum(status = 'pending'), 0), max(updated_at) "
+                "FROM webhooks"
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise ValueError(f"{path} não é uma cópia válida do mensageiro: {exc}") from exc
+    return {
+        "file": str(path),
+        "bytes": path.stat().st_size,
+        "webhooks": total,
+        "pending": pending,
+        "last_change": datetime.fromtimestamp(last / 1000, UTC).strftime("%Y-%m-%d %H:%M UTC")
+        if last
+        else None,
+        "schema_revision": revision[0] if revision else None,
+    }
+
+
+def restore_sqlite(
+    target: Path, copy: Path, folder: Path, known: set[str], apply: bool
+) -> dict[str, Any]:
+    """Troca o banco pela cópia, com o serviço parado (D-86). O banco atual não é apagado: fica
+    ao lado, com ``.antes-<data>`` no nome. Sem ``apply``, só confere e diz o que faria."""
+    if copy.resolve() == target.resolve():
+        raise ValueError("a cópia não pode ser o próprio banco")
+    if not copy.is_file():
+        raise ValueError(f"cópia não encontrada: {copy}")
+    info = inspect_copy(copy)
+    if info["schema_revision"] not in known:
+        raise ValueError(
+            f"{copy} é do esquema {info['schema_revision']}, que esta versão não conhece: use a "
+            "versão do mensageiro que fez a cópia, ou uma mais nova"
+        )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(f"{target}.lock", "a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("o serviço está usando o banco: pare-o antes de restaurar") from None
+        free = shutil.disk_usage(target.parent).free
+        if free < info["bytes"] * 1.1:
+            raise ValueError(
+                f"espaço insuficiente em {target.parent}: a cópia tem {info['bytes']} bytes, e há "
+                f"{free} livres"
+            )
+        if not apply:
+            return {"restored": False, **info}
+        partial = target.with_name(target.name + ".restaurando")
+        try:
+            shutil.copyfile(copy, partial)
+            if Path(f"{copy}-wal").exists():
+                shutil.copyfile(f"{copy}-wal", f"{partial}-wal")
+                merge = sqlite3.connect(partial)
+                try:
+                    merge.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    merge.close()
+            inspect_copy(partial)  # a cópia da cópia também precisa abrir
+            with open(partial, "rb+") as f:
+                os.fsync(f.fileno())
+        except BaseException:
+            for extra in ("", "-wal", "-shm"):
+                Path(f"{partial}{extra}").unlink(missing_ok=True)
+            raise
+        suffix = f".antes-{stamp(int(time.time() * 1000))}"
+        kept = None
+        # O -wal vai junto com o banco: sem ele, faltariam as últimas gravações.
+        for extra in ("-wal", "-shm", ""):
+            old = Path(f"{target}{extra}")
+            if old.exists():
+                old.rename(f"{target}{suffix}{extra}")
+                kept = f"{target}{suffix}"
+        partial.replace(target)
+        directory = os.open(target.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        with suppress(OSError, ValueError):  # o aviso de corrupção era do banco trocado
+            status = json.loads((folder / STATUS_FILE).read_text())
+            status.update(last_error=None)
+            status.pop("damaged_at", None)
+            (folder / STATUS_FILE).write_text(json.dumps(status, ensure_ascii=False, indent=1))
+    return {"restored": True, **info, "previous": kept}

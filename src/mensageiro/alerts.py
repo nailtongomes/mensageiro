@@ -15,7 +15,7 @@ from sqlalchemy import delete, func, insert, or_, select, update
 from sqlalchemy.engine import Connection
 
 from . import __version__
-from .backup import AutoBackup
+from .backup import AutoBackup, latest_backup
 from .diagnostics import Diagnostics
 from .hashing import canary_key, mask_urls
 from .repository import EXPIRED, PENDING, UNDECRYPTABLE, Filters
@@ -569,6 +569,18 @@ class Alerts:
                 )
             )
         backup = self.backup.health(now)
+        if self.db.corrupted or backup["damaged"]:
+            out.append(
+                Alert(
+                    "database_corrupt",
+                    "critical",
+                    "Banco corrompido",
+                    "O arquivo do SQLite está danificado"
+                    + (f" ({self.db.corrupted})" if self.db.corrupted else "")
+                    + ". Esperar não resolve: "
+                    + self.restore_hint(),
+                )
+            )
         if backup["failed"]:
             out.append(
                 Alert(
@@ -623,6 +635,18 @@ class Alerts:
             )
         return out
 
+    def restore_hint(self) -> str:
+        copy = latest_backup(self.settings.backup_path)
+        if copy is None:
+            return (
+                "não há backup automático para restaurar. Guarde uma cópia do arquivo antes de "
+                "qualquer tentativa de conserto."
+            )
+        return (
+            "pare o serviço e rode `mensageiro restore`, que confere o último backup "
+            f"({copy.name}) e mostra o que seria restaurado. O banco atual fica guardado."
+        )
+
     def database_down(self, exc: BaseException) -> list[Alert]:
         """Usado quando nem o banco responde: o alerta crítico e os do spool."""
         alerts = [
@@ -632,7 +656,8 @@ class Alerts:
                 "Banco principal indisponível",
                 f"O banco não respondeu ({type(exc).__name__}). Novos pedidos estão sendo "
                 "aceitos pelo spool local após autenticação. "
-                "Tokens do painel exigem banco disponível. Entregas aguardam a recuperação.",
+                "Tokens do painel exigem banco disponível. Entregas aguardam a recuperação."
+                + (f" Arquivo corrompido: {self.restore_hint()}" if self.db.corrupted else ""),
             ),
             *self.spool_alerts(),
             *self.host_alerts(self.clock.now_ms()),
@@ -968,7 +993,7 @@ class Alerts:
         repeat_ms = self.settings.alert_repeat_seconds * 1000
         if self._outage_notified is not None and now - self._outage_notified < repeat_ms:
             return False
-        alert = self.database_down(exc)[0]
+        alert = next(a for a in self.database_down(exc) if a.id == "database_unavailable")
         alert.since = self._outage_since
         if self._send("firing", alert):
             self._outage_notified = now

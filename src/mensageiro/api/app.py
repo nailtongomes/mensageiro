@@ -2297,6 +2297,15 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
                 "current": current,
                 "head": head,
             }
+        if services.db.corrupted:
+            # Uma parte do arquivo ainda responde ao ping, mas gravar ou ler pode falhar a
+            # qualquer momento (D-86). Com o spool, os pedidos continuam sendo aceitos.
+            spool = services.spool is not None
+            return 200 if spool else 503, {
+                "status": "degraded" if spool else "unavailable",
+                "reason": "database_corrupt",
+                **({"accepting": "spool"} if spool else {}),
+            }
         return 200, {"status": "ready", "backend": services.db.dialect, "schema": current}
 
     @app.get("/ready", tags=["observabilidade"])

@@ -6,8 +6,12 @@ Os dois viram alertas (``disk_low`` e ``config_warning``) e aparecem no painel, 
 
 from __future__ import annotations
 
+import difflib
+import os
 import shutil
+from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -52,6 +56,33 @@ def _weak(token: str) -> bool:
     return len(token) < MIN_TOKEN_LENGTH or any(h in lower for h in PLACEHOLDER_HINTS)
 
 
+PREFIX = "MENSAGEIRO_"
+# Não são da configuração do serviço: clientes, testes e o supervisor (recycle).
+OTHER_VARIABLES = ("TOKEN", "URL", "LISTEN_FD", "WATCH_FD", "RESTART_REASON")
+
+
+@lru_cache(maxsize=8)
+def _misspelled(names: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    from .config import Settings
+
+    known = [*(PREFIX + n.upper() for n in Settings.model_fields)]
+    ignored = {PREFIX + n for n in OTHER_VARIABLES}
+    out = []
+    for name in names:
+        if name.upper() in known or name in ignored:
+            continue
+        close = difflib.get_close_matches(name.upper(), known, n=1, cutoff=0.9)
+        if close:
+            out.append((name, close[0]))
+    return tuple(out)
+
+
+def misspelled_variables(names: Iterable[str]) -> tuple[tuple[str, str], ...]:
+    """Variáveis ``MENSAGEIRO_*`` que não existem, mas parecem com uma que existe: hoje o valor é
+    ignorado em silêncio. Sem parecidas, não avisa: pode ser de outro programa do ``.env``."""
+    return _misspelled(tuple(sorted(n for n in names if n.upper().startswith(PREFIX))))
+
+
 def config_warnings(
     settings: Settings, proxy_header_seen: str | None = None
 ) -> list[ConfigWarning]:
@@ -68,6 +99,16 @@ def config_warnings(
                 "weak_token",
                 f"Há token da API ou de ingestão com menos de {MIN_TOKEN_LENGTH} caracteres ou "
                 "com cara de exemplo. Gere outro com `mensageiro gen-token`.",
+            )
+        )
+    typos = misspelled_variables(os.environ)
+    if typos:
+        out.append(
+            ConfigWarning(
+                "unknown_variable",
+                "Variável com nome errado, ignorada: "
+                + "; ".join(f"{name} (quis dizer {right}?)" for name, right in typos)
+                + ".",
             )
         )
     if not s.encryption_keys:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Literal
@@ -11,6 +12,10 @@ from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 DAY = 86_400
+
+
+class ConfigError(ValueError):
+    """Configuração que impede a partida, com o texto pronto para quem opera (sem traceback)."""
 
 
 def _split_csv(value: object) -> object:
@@ -311,6 +316,19 @@ class Settings(BaseSettings):
     @classmethod
     def _csv(cls, value: object) -> object:
         return _split_csv(value)
+
+    @field_validator("database_url")
+    @classmethod
+    def _database_url(cls, value: str) -> str:
+        value = value.strip()
+        if value.startswith("postgres://"):  # apelido comum; o SQLAlchemy só conhece o nome todo
+            value = "postgresql://" + value.removeprefix("postgres://")
+        # A URL não aparece na mensagem: pode ter a senha.
+        if not re.match(r"(sqlite|postgresql)(\+\w+)?://", value):
+            raise ValueError(
+                "use sqlite:////caminho/mensageiro.db ou postgresql://usuario:senha@host/banco"
+            )
+        return value
 
     @field_validator("sqlite_synchronous", mode="before")
     @classmethod
