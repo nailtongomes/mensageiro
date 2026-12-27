@@ -11,6 +11,29 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.18.0] - 2026-12-27
+
+A fila grande de um cliente não pesa sobre os outros (D-87). Tem uma migração (um índice novo),
+aplicada ao iniciar.
+
+### Alterado
+
+- **Destino fora do ar com muitos pedidos:** a fila dele não atrasa mais a entrega dos outros
+  clientes, e cada nova falha não regrava mais a fila inteira.
+- **Quando esse destino volta**, os pedidos que ainda não tinham sido tentados saem em seguida. Os que
+  já falharam continuam no ritmo de 10 por segundo, ou mais rápido se forem mais de 6 mil.
+- Dependências atualizadas (FastAPI, prometheus-client e ferramentas de desenvolvimento) e ações do
+  CI fixadas pelo commit.
+
+### Corrigido
+
+- **O backup não enche mais o disco:** confere o espaço antes de copiar e, se faltar, apaga as cópias
+  automáticas mais antigas, sempre mantendo a mais recente. Se ainda assim não couber, avisa sem
+  gravar nada.
+- A sobra de uma cópia interrompida não impede mais os backups seguintes quando o disco está cheio.
+- Ao parar o serviço, as últimas gravações vão para o arquivo `.db`. Antes, quem copiava só ele podia
+  perder os pedidos mais recentes, que estavam no `-wal`.
+
 ## [1.17.0] - 2026-12-27
 
 Recuperação automática e menos atrito (D-86). Sem migração.

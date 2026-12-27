@@ -173,7 +173,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `LEASE_MARGIN_SECONDS` | `30` | Folga da reserva: a entrega em andamento de um worker que morreu volta para a fila em `TIMEOUT_SECONDS` + esta folga (40 s no padrão), sem contar tentativa |
 | `CONCURRENCY` | `32` | Envios HTTP simultâneos por worker (a gravação do resultado não ocupa vaga, D-42) |
 | `PER_HOST_CONCURRENCY` | `8` | Envios simultâneos por destino: um destino lento não bloqueia os outros |
-| `HOST_DEGRADE_AFTER` | `1` | Falhas seguidas do servidor (sem resposta, `5xx`, `429`) para o destino ficar degradado: um envio por vez, com recuo, e as pendentes dele vão para o fim do recuo ([D-72](decisoes.md)); `0` desliga |
+| `HOST_DEGRADE_AFTER` | `1` | Falhas seguidas do servidor (sem resposta, `5xx`, `429`) para o destino ficar degradado: um envio por vez, com recuo, e as pendentes dele vão para o fim do recuo, ou são espalhadas se forem mais de 500 ([D-72](decisoes.md), [D-87](decisoes.md)); `0` desliga |
 | `HOST_BACKOFF_SECONDS` / `HOST_BACKOFF_MAX_SECONDS` | `5` / `300` | Recuo do destino degradado: dobra a cada falha seguida até o teto; `Retry-After` alonga até o teto |
 | `DEGRADED_HOSTS_SHARE` | `0.25` | Fração de `CONCURRENCY` que os destinos degradados podem ocupar juntos |
 | `MAX_PAYLOAD_BYTES` / `MAX_BODY_BYTES` | 1 MiB / 2 MiB | Limites de entrada |
@@ -401,7 +401,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.17.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.18.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -467,6 +467,10 @@ outros ([D-72](decisoes.md)): `CONCURRENCY` também pode ficar no padrão. No lo
   mais recentes em `/data/backup/mensageiro-AAAAMMDD-HHMMSS.db`. O resultado da última tentativa
   fica em `/data/backup/ultimo-backup.json`. Se falhar, o alerta `backup_failed` acende e o
   serviço tenta de novo em até 1 hora; sem cópia boa há mais de 2 dias, acende `backup_stale`.
+- **Espaço em disco ([D-87](decisoes.md)):** antes de copiar, o serviço confere se a cópia cabe. Se
+  não cabe, apaga as automáticas mais antigas, sempre mantendo a mais recente, e registra no log. Se
+  você vê menos cópias que `BACKUP_KEEP`, é isso: aumente o volume ou reduza o número. Se nem assim
+  couber, nada é apagado e o `backup_failed` mostra o tamanho da cópia e o espaço livre.
 - **Antes de cada migration**, num banco que já tem dados, sai uma cópia
   `/data/backup/pre-migracao-<de>-para-<até>-*.db` (ficam as 3 últimas). Se essa cópia falhar, a
   migration não roda e o serviço não sobe: confira o espaço em disco.
@@ -477,7 +481,8 @@ outros ([D-72](decisoes.md)): `CONCURRENCY` também pode ficar no padrão. No lo
 - **Manual**, com o serviço rodando: `mensageiro backup /backup/mensageiro-$(date +%F).db` (a mesma
   cópia conferida). Dentro do contêiner:
   `docker compose exec mensageiro mensageiro backup /data/backup/manual.db`. Copiar o arquivo
-  enquanto ele está aberto pode gerar uma cópia inconsistente. Pedidos ainda no spool local
+  enquanto ele está aberto pode gerar uma cópia inconsistente. Com o serviço parado normalmente, o
+  `.db` está completo; se ele caiu (`kill -9`, falta de energia), copie também o `-wal`. Pedidos ainda no spool local
   (`GET /v1/spool`) não entram no backup.
 - **Restaurar ([D-86](decisoes.md)):** com o serviço parado, `mensageiro restore` confere a cópia
   mais recente e mostra data, pedidos e pendentes, sem mudar nada. Com `--sim`, troca o banco e
@@ -587,6 +592,7 @@ Para um pedido específico, abra o detalhe: a primeira linha diz por que ele ain
 | Entregas com `401` ou `403` | Filtro por código HTTP; resposta do destino no detalhe | Confirme com o cliente o nome e o valor do cabeçalho e cadastre na aba **Destinos**: as pendentes saem na hora. As que expiraram voltam com **Reenviar expirados**. Se a resposta é de um firewall, o cliente precisa liberar o IP do servidor |
 | Cliente em manutenção | Aba **Destinos**, ou **Pausar destino…** com o host no filtro | **Pausar**, um ou vários: os pedidos esperam sem gastar prazo. Marque a data de retorno para não esquecer |
 | `expired_recently` | Relatório de falhas (CSV, coluna `error_class`) | Avalie e use **Tentar agora** ou `/retry` se ainda fizer sentido |
+| `backup_failed` com "espaço insuficiente" | `/data/backup` (inclusive `pre-migracao-*` e cópias manuais) | Só as automáticas são apagadas sozinhas: remova as outras que não precisa, ou aumente o volume |
 | `disk_low` | `GET /v1/stats/summary` (`db_size_bytes`), `/data/backup` | Confira a retenção e as cópias antigas; o checkpoint do WAL roda na manutenção |
 | `database_corrupt` | O alerta diz qual é o último backup bom | Pare o serviço e rode `mensageiro restore` (ver [Backup](#backup)) |
 | `maintenance_failed` | O alerta diz qual passo falhou e o erro | Quase sempre disco cheio ou banco travado. Os outros passos seguem rodando |

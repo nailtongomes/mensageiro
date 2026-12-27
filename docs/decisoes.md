@@ -1151,3 +1151,31 @@ disco, corromper o banco e derrubar o destino rodam no CI contra o processo de v
   Nunca repete o texto que veio do destino: ele é dado de terceiro.
 - **Erro de configuração em uma frase, sem traceback.** Um defeito do próprio código continua com
   traceback, porque aí ele é útil. Valor de chave ou senha nunca aparece na mensagem.
+
+**D-87. A fila grande de um cliente não pesa sobre os outros (versão 1.18.0).** Ajusta a D-72 e a
+D-86 (reagendamento) e a D-54 (backup). Com 50 mil pedidos presos num destino fora do ar, cada falha
+dele regravava a fila inteira, e cada reserva passava por ela para chegar aos outros clientes.
+
+- **Reserva destino por destino.** Com mais de 200 vencidas nos destinos a pular, a reserva salta de
+  um destino para o seguinte no índice `ix_webhooks_queue` (só pendentes), em vez de ler a fila linha
+  a linha. A ordem de escolha é a mesma. No caso comum, a busca continua a de antes.
+- **No SQLite, o índice é indicado na consulta (`INDEXED BY`).** Sem estatísticas, num banco novo, o
+  SQLite preferia o índice antigo, que passa pela fila inteira.
+- **Fila grande é espalhada, não regravada.** Com mais de 500 pedidos esperando, eles são
+  distribuídos pelo tempo em que o destino já está fora (até 6 h), em vez de ir todos para o fim do
+  recuo. A falha seguinte só alcança os que venceram no intervalo, e sempre há algum vencendo para
+  testar o destino. O prazo é respeitado: se o espalhamento passaria dele, vale o recuo de antes. Até
+  500, nada muda.
+- **Na volta, os nunca tentados saem já.** Só o recuo os adiou, e quem protege o destino é
+  `PER_HOST_CONCURRENCY`. Os que já falharam continuam a 10 por segundo, ou mais rápido quando são
+  mais de 6 mil, para que todos saiam em até 10 min.
+- **Transações de até 5 mil linhas** no reagendamento, para não segurar as outras gravações.
+- **O backup confere o espaço antes de copiar.** A cópia precisa caber e deixar livre 10% do tamanho
+  dela, no mínimo 16 MiB. Se não cabe, as automáticas mais antigas são apagadas, só o necessário; a
+  mais recente fica sempre. Se nem assim couber, nenhuma é apagada, a cópia não começa e o alerta
+  `backup_failed` diz o que falta. Antes, ela ocupava o resto do disco para só então falhar. Guardar
+  menos cópias que `BACKUP_KEEP` é melhor que parar de fazê-las.
+- **Parado, o banco é um arquivo só.** O desligamento normal junta o `-wal` ao `.db`. Se outro
+  processo está usando o banco, desiste em 1 s: nada se perde, porque o `-wal` continua valendo.
+- **Ações do CI fixadas pelo commit.** Uma tag pode ser trocada por quem publica a ação, e o release
+  tem permissão de publicar imagem. O Dependabot segue propondo as novas versões.
