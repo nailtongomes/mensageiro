@@ -57,6 +57,14 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --frozen
+      # Volume de 16 MiB para o teste de disco cheio (tests/test_falhas_reais_1170.py), que no
+      # CI não tem root para montar o seu.
+      - name: volume pequeno para o teste de disco cheio
+        if: matrix.db == 'sqlite'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/disco"
+          sudo mount -t tmpfs -o "size=16m,uid=$(id -u)" tmpfs "${RUNNER_TEMP}/disco"
+          echo "MENSAGEIRO_TEST_SMALL_DISK=${RUNNER_TEMP}/disco" >> "${GITHUB_ENV}"
       # Inclui concorrência, sobrescrita, corrida de confirmação, recuperação de reservas e prune.
       - run: uv run pytest -q
       - name: MCP local com API descartável e revogação em sessão
@@ -70,6 +78,7 @@ jobs:
           bash scripts/upgrade_test.sh HEAD v1.10.0
           bash scripts/upgrade_test.sh HEAD v1.11.0
           bash scripts/upgrade_test.sh HEAD v1.12.0
+          bash scripts/upgrade_test.sh HEAD v1.16.0
 
   security:
     name: dependências e segredos

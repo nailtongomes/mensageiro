@@ -96,6 +96,19 @@ seguro). Parada de mais de 30 s: `502`.
   (`worker caiu (...)` no log, `mensageiro_worker_crashes_total`) e sobe outro com espera
   crescente até 60 s; enquanto isso `/ready` responde `503` (`worker_down`). Reporte o log.
 
+### Processo travado
+
+O `serve` e a `api` mandam um sinal de vida ao supervisor. Depois de `WATCHDOG_SECONDS` (30 s) sem
+sinal, o supervisor registra no log a pilha de cada thread, encerra o processo e sobe outro
+([D-86](decisoes.md)). Pedidos já aceitos não se perdem; entregas em voo voltam em até 40 s e podem
+se repetir, com o mesmo `webhook-id`.
+
+- A troca aparece na auditoria como `process_restart`, com o motivo: `travado` ou o código de saída.
+- A partida não conta: uma migração demorada não é interrompida.
+- O worker separado, ou o `serve` com a reciclagem desligada, encerra a si mesmo com o código `70` e
+  depende do `restart: unless-stopped`.
+- Se acontecer mais de uma vez, abra uma issue com o trecho do log.
+
 ### Reciclagem do processo
 
 Para a memória não crescer sem limite num serviço que fica meses no ar, o processo se recicla
@@ -216,6 +229,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `WORKER_MAX_DELIVERIES` | `50000` | Worker separado: recicla depois de tantas tentativas registradas (`0` desliga) |
 | `WORKER_MAX_DELIVERIES_JITTER` | `10000` | Sorteio somado ao limite acima |
 | `MAX_RSS_MIB` | `200` | Recicla o processo acima dessa memória (RSS), conferida a cada 30 s (`0` desliga; senão, 64 ou mais) |
+| `WATCHDOG_SECONDS` | `30` | Troca o processo que fica esse tempo sem sinal de vida (`0` desliga, [D-86](decisoes.md)) |
 | `GC_FREEZE` | `true` | `gc.freeze()` depois da partida: os objetos da partida saem das coletas de lixo |
 
 Política de entrega, retenção e alertas: ver as seções abaixo e
@@ -294,7 +308,10 @@ Detalhes:
 - **Sobrescrita:** com `source_version`, uma entrada antiga recebe `409` na consolidação e vai
   para a lista de rejeitadas. Sem `source_version`, uma entrada mais antiga que a revisão atual
   é descartada como obsoleta. Por isso, use `source_version` sempre que puder.
-- **Limite:** `SPOOL_MAX_BYTES` (1 GiB). Acima disso, ou com o disco cheio, o PUT responde `503`.
+- **Limite:** `SPOOL_MAX_BYTES` (1 GiB). Acima disso, ou com o disco cheio, o PUT responde `503` com
+  `Retry-After`. Com espaço de novo, volta a aceitar sem reiniciar ([D-86](decisoes.md)).
+- **Arquivo danificado:** fica na pasta, com o alerta `spool_unreadable`, e o spool segue em um
+  arquivo novo.
 - **Volume:** o diretório precisa ser persistente (`/data` nas composições). No compose do
   PostgreSQL, as réplicas da API compartilham o volume `api-data`: cada processo grava no próprio
   arquivo, e um processo vivo drena o arquivo de uma réplica que morreu. O `flock` só vale entre
@@ -384,7 +401,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.16.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.17.0 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -462,9 +479,21 @@ outros ([D-72](decisoes.md)): `CONCURRENCY` também pode ficar no padrão. No lo
   `docker compose exec mensageiro mensageiro backup /data/backup/manual.db`. Copiar o arquivo
   enquanto ele está aberto pode gerar uma cópia inconsistente. Pedidos ainda no spool local
   (`GET /v1/spool`) não entram no backup.
-- **Restaurar:** pare o serviço, troque `/data/mensageiro.db` pela cópia (apague
-  `mensageiro.db-wal` e `mensageiro.db-shm`), use a imagem da versão em que a cópia foi feita (uma
-  `pre-migracao-*` volta para a versão anterior) e suba.
+- **Restaurar ([D-86](decisoes.md)):** com o serviço parado, `mensageiro restore` confere a cópia
+  mais recente e mostra data, pedidos e pendentes, sem mudar nada. Com `--sim`, troca o banco e
+  guarda o atual ao lado, como `mensageiro.db.antes-<data>`.
+
+  ```bash
+  docker compose stop mensageiro
+  docker compose run --rm mensageiro restore         # só mostra
+  docker compose run --rm mensageiro restore --sim   # troca
+  docker compose start mensageiro
+  ```
+
+  Outra cópia: `restore /data/backup/<arquivo>.db`. O que mudou depois da cópia se perde, e o que
+  foi entregue depois dela pode ser reenviado, com o mesmo `webhook-id`. Uma `pre-migracao-*`
+  restaurada nesta versão é migrada de novo ao subir; para voltar de versão, use também a imagem
+  antiga.
 - **PostgreSQL:** `pg_dump` ou o backup do seu provedor.
 - **Guarde `MENSAGEIRO_ENCRYPTION_KEYS`** (ou `/data/encryption.key`) separado do backup. Sem ela,
   os secrets não podem ser decifrados. O alerta `config_warning` (`encryption_key_in_volume`)
@@ -487,6 +516,7 @@ outros ([D-72](decisoes.md)): `CONCURRENCY` também pode ficar no padrão. No lo
   | `encryption_key_in_volume` | Sem `ENCRYPTION_KEYS`: a chave só existe no volume |
   | `public_url` | Sem `PUBLIC_URL`: o link compartilhado usa o endereço da requisição |
   | `client_ip_header` | Chega `CF-Connecting-IP` (ou parecido) de rede privada e `CLIENT_IP_HEADER` está vazio: o banimento não protege nada |
+  | `unknown_variable` | Variável `MENSAGEIRO_` com nome errado, ignorada; o aviso diz o nome certo |
   | `backup_disabled` | SQLite com `BACKUP_INTERVAL_SECONDS=0` |
   | `private_destinations` | `BLOCK_PRIVATE_DESTINATIONS=false` sem `ALLOWED_HOSTS`: qualquer cliente aponta para a rede interna ([D-57](decisoes.md)) |
 
@@ -547,6 +577,8 @@ Rodar antes e depois de um deploy dá uma linha de base para pegar regressão: c
 
 ## Runbook de produção (serve com SQLite)
 
+Para um pedido específico, abra o detalhe: a primeira linha diz por que ele ainda não chegou.
+
 | Sintoma | Onde olhar | O que fazer |
 |---|---|---|
 | Selo "crítico" com `worker_down` | Card Workers; `docker compose logs mensageiro` | Reinicie o serviço. Se o heartbeat parar de novo, procure `MemoryError`, disco cheio ou banco travado no log |
@@ -556,6 +588,9 @@ Rodar antes e depois de um deploy dá uma linha de base para pegar regressão: c
 | Cliente em manutenção | Aba **Destinos**, ou **Pausar destino…** com o host no filtro | **Pausar**, um ou vários: os pedidos esperam sem gastar prazo. Marque a data de retorno para não esquecer |
 | `expired_recently` | Relatório de falhas (CSV, coluna `error_class`) | Avalie e use **Tentar agora** ou `/retry` se ainda fizer sentido |
 | `disk_low` | `GET /v1/stats/summary` (`db_size_bytes`), `/data/backup` | Confira a retenção e as cópias antigas; o checkpoint do WAL roda na manutenção |
+| `database_corrupt` | O alerta diz qual é o último backup bom | Pare o serviço e rode `mensageiro restore` (ver [Backup](#backup)) |
+| `maintenance_failed` | O alerta diz qual passo falhou e o erro | Quase sempre disco cheio ou banco travado. Os outros passos seguem rodando |
+| O serviço reiniciou sozinho | Aba **Auditoria**, ação `process_restart` | `travado`: procure `sem responder há` no log. `código -9`: falta de memória ou `kill` |
 | `ip_banned` ou `auth_failures` | Aba **Bloqueios** | Token velho em alguma integração ou varredura. Remova o banimento só se for seu |
 | `analysis_link_misuse` | Gaveta do link de análise (acessos de hoje) | IP desconhecido: **Trocar o link de hoje** |
 | Worker morreu no meio de envios (`kill -9`, falta de memória) | Card Workers; pendentes com reserva | Nada a fazer: as reservas dele voltam em `TIMEOUT_SECONDS` + `LEASE_MARGIN_SECONDS` (40 s) e outro worker reenvia (pode repetir a entrega, com o mesmo `webhook-id`) |

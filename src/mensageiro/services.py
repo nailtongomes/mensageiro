@@ -89,6 +89,7 @@ def build_services(
     settings: Settings, clock: Clock | None = None, run_migrations: bool | None = None
 ) -> Services:
     db = Database(settings)
+    db.hold()
     if settings.auto_migrate if run_migrations is None else run_migrations:
         wait_and_migrate(db, settings)
     keys = load_encryption_keys(settings)
@@ -117,6 +118,6 @@ def build_services(
     for warning in config_warnings(settings):
         log.warning("configuração a revisar [%s]: %s", warning.code, warning.message)
     analysis = Analysis(repo, stats, alerts, keys, spool)
-    return Services(
-        settings, db, repo, stats, alerts, Maintenance(repo), metrics, bans, spool, analysis
-    )
+    maintenance = Maintenance(repo)
+    alerts.maintenance_errors = lambda: maintenance.errors
+    return Services(settings, db, repo, stats, alerts, maintenance, metrics, bans, spool, analysis)

@@ -2,23 +2,37 @@
 
 from __future__ import annotations
 
+import fcntl
 import logging
+import sqlite3
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from sqlalchemy import Connection, Engine, create_engine, event, text
 from sqlalchemy.engine import make_url
 
-from .config import Settings
+from .config import ConfigError, Settings
 
 log = logging.getLogger(__name__)
 
 MIGRATIONS_LOCK_ID = 7_312_004_001
 MAINTENANCE_LOCK_ID = 7_312_004_002
+
+
+def corruption(exc: BaseException | None) -> str | None:
+    """Mensagem do SQLite se a falha é de arquivo corrompido (``malformed``, ``not a database``),
+    em ``exc`` ou no erro que ela embrulha. Esperar não resolve: precisa de restauração."""
+    while exc is not None:
+        original = getattr(exc, "orig", None) or exc
+        code = getattr(original, "sqlite_errorcode", None)
+        if code is not None and code & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            return str(original)
+        exc = exc.__cause__
+    return None
 
 
 class FairLock:
@@ -88,6 +102,40 @@ class Database:
         # busy_timeout continua cobrindo a disputa entre processos. Justo (FIFO): a ingestão em
         # grupo não pode passar na frente do worker indefinidamente.
         self._write_lock = FairLock()
+        # SQLite corrompido (D-86): a primeira mensagem vista neste processo. Só uma restauração,
+        # com o serviço parado, resolve; por isso não se apaga sozinha.
+        self.corrupted: str | None = None
+        self._in_use: IO[str] | None = None
+        if self.is_sqlite:
+            event.listen(self.engine, "handle_error", self._note_corruption)
+
+    def _note_corruption(self, context: Any) -> None:
+        found = corruption(context.original_exception)
+        if found and self.corrupted is None:
+            self.corrupted = found
+            log.critical("banco SQLite corrompido: %s. Restaure com `mensageiro restore`.", found)
+
+    def hold(self) -> None:
+        """Marca o SQLite como em uso por este processo (lock compartilhado em ``<banco>.lock``):
+        ``mensageiro restore`` se recusa a trocar o arquivo com o serviço no ar."""
+        path = self.sqlite_path()
+        if path is None or self._in_use is not None:
+            return
+        try:
+            handle = open(f"{path}.lock", "a")  # noqa: SIM115 - vale enquanto estiver aberto
+        except OSError as exc:
+            log.debug("lock de uso do banco não criado: %s", exc)
+            return
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            handle.close()
+            raise ConfigError(f"uma restauração de {path} está em andamento; aguarde") from None
+        except OSError as exc:  # sistema de arquivos sem lock
+            handle.close()
+            log.debug("lock de uso do banco não obtido: %s", exc)
+            return
+        self._in_use = handle
 
     @contextmanager
     def read(self) -> Iterator[Connection]:
@@ -160,6 +208,9 @@ class Database:
 
     def dispose(self) -> None:
         self.engine.dispose()
+        if self._in_use is not None:
+            self._in_use.close()
+            self._in_use = None
 
 
 def make_engine(settings: Settings) -> Engine:
@@ -315,3 +366,10 @@ def head_revision(db: Database) -> str | None:
 
     head: str | None = ScriptDirectory.from_config(alembic_config(db.settings)).get_current_head()
     return head
+
+
+def known_revisions(settings: Settings) -> set[str]:
+    from alembic.script import ScriptDirectory
+
+    scripts = ScriptDirectory.from_config(alembic_config(settings))
+    return {s.revision for s in scripts.walk_revisions()}

@@ -53,6 +53,7 @@
   .pill { padding: 2px 10px; font-weight: 650; font-size: 12px; }
   .pill::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
   .sit { padding: 1px 8px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  .explain { margin: 14px 0; padding: 10px 14px; border-left: 3px solid var(--accent); border-radius: 0 8px 8px 0; background: color-mix(in srgb, var(--accent) 7%, var(--panel)); }
   .sit.ok, .sit.warning, .sit.critical { font-weight: 650; }
   .sit.ok { color: var(--ok); } .sit.warning { color: var(--warn); } .sit.critical { color: var(--crit); }
   .sit.pending { color: var(--accent); }
@@ -1066,6 +1067,7 @@ async function openDetail(key) {
       reopen ? h("button", { class: "primary", onclick: () => act(d.key, "/retry", "POST", { title: "Reativar?", text: "Mesmo webhook-id e prazo novo.", ok: "Reativar" }) }, "Reativar") : null,
       d.status === "delivered" && d.payload !== null ? h("button", { onclick: () => act(d.key, "/replay", "POST", { title: "Reenviar (replay)?", text: "Reenvia a revisão entregue com nova identidade de mensagem.", ok: "Reenviar" }) }, "Reenviar (replay)") : null,
       d.status === "pending" ? h("button", { class: "danger", onclick: () => act(d.key, "", "DELETE", { title: "Cancelar esta solicitação?", ok: "Cancelar solicitação", danger: true }) }, "Cancelar") : null),
+    d.explanation ? h("p", { class: "explain", role: "status" }, d.explanation.text) : null,
     h("dl", {},
       field("situação", sit(d.situation)), field("user_id", d.user_id),
       field("terminal", d.terminal ? "sim: PUTs com conteúdo diferente são ignorados" : "não"),

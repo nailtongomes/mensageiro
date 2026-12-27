@@ -43,10 +43,11 @@ from .crypto import SecretBox, generate_secret, new_message_id, new_token
 from .db import Database
 from .destination_rules import NO_RULES, Rules, load_rules
 from .errorclass import error_class
+from .explain import explain
 from .hashing import content_hash, encode_payload, normalize_url, url_host
 from .headers import delivery_headers
 from .policy import DeliveryOverrides, Policy, backoff_seconds, resolve
-from .schema import attempts, audit_log, ignored, labels, revisions, sources, webhooks
+from .schema import attempts, audit_log, ignored, labels, revisions, sources, webhooks, workers
 from .scope import source_id
 from .sensitive import dumps_values, merge, split
 
@@ -252,6 +253,10 @@ class BulkResult:
 
 def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+# Ritmo das entregas antecipadas quando um destino volta (D-86), por destino.
+RECOVERY_PER_SECOND = 10
 
 
 def situation_of(
@@ -1367,6 +1372,44 @@ class Repository:
             )
             return int(result.rowcount or 0)
 
+    def advance_host(self, host: str) -> int:
+        """O destino voltou (D-86): antecipa as pendentes cuja última falha foi do servidor dele
+        (sem resposta, ``5xx`` ou ``429``), espalhadas a ``RECOVERY_PER_SECOND`` por segundo. As
+        recusadas por outro motivo (``404``, ``401``...) seguem a própria agenda. Devolve quantas
+        mudaram."""
+        now = self.clock.now_ms()
+        waiting = [
+            webhooks.c.url_host == host,
+            webhooks.c.status == PENDING,
+            webhooks.c.attempts > 0,
+            webhooks.c.paused_left_ms.is_(None),
+            webhooks.c.next_attempt_at > now,
+            or_(
+                webhooks.c.last_status_code.is_(None),
+                webhooks.c.last_status_code >= 500,
+                webhooks.c.last_status_code == 429,
+            ),
+        ]
+        with self.db.read() as conn:
+            total = self._count(conn, waiting)
+        if not total:
+            return 0
+        # Um instante por linha, sem ler a fila inteira: o id embaralhado cai em algum ponto do
+        # intervalo que o ritmo pede.
+        span = max(1, total * 1000 // RECOVERY_PER_SECOND)
+        when = now + (webhooks.c.id * 7919) % span
+        with self.db.write(timed=True) as conn:
+            result = conn.execute(
+                update(webhooks)
+                .where(
+                    *waiting,
+                    webhooks.c.next_attempt_at > when,
+                    or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now),
+                )
+                .values(next_attempt_at=when)
+            )
+            return int(result.rowcount or 0)
+
     # ------------------------------------------------------------ Operações
     def _load_for_update(self, conn: Connection, key: str) -> Any:
         row = (
@@ -1726,6 +1769,30 @@ class Repository:
             for r in revision_rows
         ]
         return data
+
+    def explanation(
+        self, d: dict[str, Any], degraded: list[dict[str, Any]] | None = None
+    ) -> dict[str, str]:
+        """Por que o pedido ainda não chegou, ou como terminou, numa frase (D-86). ``degraded``:
+        os destinos com falha seguida, quando este processo roda o worker."""
+        pause = None
+        alive = True
+        if d["status"] == PENDING:
+            now = self.clock.now_ms()
+            stale = now - self.settings.alert_worker_stale_seconds * 1000
+            with self.db.read() as conn:
+                if d["paused"]:
+                    rule = load_rules(conn, now, only_paused=True).pause_rule(
+                        source_id.get(), d["url"]
+                    )
+                    if rule is not None:
+                        pause = {"reason": rule.pause_reason, "until": rule.paused_until}
+                last = conn.execute(select(func.max(workers.c.heartbeat_at))).scalar()
+                alive = last is not None and last >= stale
+        state = next((h for h in degraded or () if h["host"] == d["host"]), None)
+        return explain(
+            d, self.clock.now_ms(), host_state=state, pause=pause, worker_alive=bool(alive)
+        )
 
     def _public(self, row: Any, label_map: dict[str, str], now: int) -> dict[str, Any]:
         in_flight = bool(row["lease_token"]) and (row["lease_expires_at"] or 0) > now

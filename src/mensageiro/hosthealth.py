@@ -17,6 +17,10 @@ ou ``400`` diz respeito a uma URL ou a um payload, não ao servidor: não degrad
 Destino ainda sem resposta neste processo recebe um envio por vez até a primeira: sem isso, um
 destino que trava segurava ``PER_HOST_CONCURRENCY`` vagas até o timeout antes de se saber dele.
 
+Quando um destino volta (ou responde pela primeira vez neste processo), as entregas que falharam
+por causa dele são antecipadas (D-86): pela agenda de cada chave, podiam esperar até 6 h com o
+destino já no ar. Ver ``take_recovery``.
+
 O estado fica em memória, por processo do worker (zera ao reiniciar ou reciclar, D-71); o
 reagendamento fica no banco.
 """
@@ -34,6 +38,12 @@ log = logging.getLogger(__name__)
 # Destino sem nenhuma observação há este tempo sai da memória. Um degradado com entregas
 # pendentes é testado pelo menos a cada HOST_BACKOFF_MAX_SECONDS.
 IDLE_FORGET_MS = 3_600_000
+
+# Volta do destino (D-86): espera mínima entre duas antecipações do mesmo destino. Dobra enquanto
+# ele continua oscilando, até o teto: num servidor em que uma rota responde e outra falha sempre,
+# a rota ruim não pode ganhar uma tentativa extra a cada resposta boa da outra.
+RECOVERY_WAIT_MS = 300_000
+RECOVERY_WAIT_MAX_MS = 6 * 3_600_000
 
 
 @dataclass
@@ -87,6 +97,8 @@ class HostHealth:
         self.cap = max(1, int(concurrency * share))
         self._ok: dict[str, int] = {}  # respondeu normalmente (última vez, ms)
         self._failing: dict[str, _Failing] = {}
+        self._recovered: set[str] = set()  # voltaram e ainda não tiveram a fila antecipada
+        self._recovery: dict[str, tuple[int, int]] = {}  # última antecipação e espera (ms)
         self._last_forget = 0
         self.degraded_total = 0  # destinos degradados agora (métrica)
 
@@ -156,6 +168,8 @@ class HostHealth:
             return None
         if not host_failed(status_code, success):
             state = self._failing.pop(host, None)
+            if state is not None or host not in self._ok:
+                self._recovered.add(host)
             self._ok[host] = now
             if state is not None and state.failures >= self.degrade_after:
                 self.degraded_total -= 1
@@ -167,6 +181,7 @@ class HostHealth:
                 )
             return None
         self._ok.pop(host, None)
+        self._recovered.discard(host)
         state = self._failing.get(host)
         if state is None:
             state = self._failing[host] = _Failing(failures=0, since=now)
@@ -188,6 +203,20 @@ class HostHealth:
                 delay / 1000,
             )
         return state.until
+
+    def take_recovery(self, host: str, now: int) -> bool:
+        """``host`` voltou e é hora de antecipar as entregas dele? Cedo demais desde a última
+        antecipação, fica marcado, e uma resposta normal mais adiante pergunta de novo."""
+        if host not in self._recovered:
+            return False
+        last, wait = self._recovery.get(host, (0, 0))
+        if wait and now - last < wait:
+            return False
+        self._recovered.discard(host)
+        oscillating = wait and now - last < 2 * wait
+        wait = min(2 * wait, RECOVERY_WAIT_MAX_MS) if oscillating else RECOVERY_WAIT_MS
+        self._recovery[host] = (now, wait)
+        return True
 
     def snapshot(self) -> list[dict[str, Any]]:
         """Destinos degradados agora, para o painel e o link de análise. Chamado de outra
@@ -220,6 +249,9 @@ class HostHealth:
         self._last_forget = now
         for host in [h for h, t in self._ok.items() if now - t > IDLE_FORGET_MS]:
             del self._ok[host]
+            self._recovered.discard(host)
+        for host in [h for h, (t, w) in self._recovery.items() if now - t > 2 * w]:
+            del self._recovery[host]
         for host in [h for h, s in self._failing.items() if now - s.last > IDLE_FORGET_MS]:
             if self._failing.pop(host).failures >= self.degrade_after:
                 self.degraded_total -= 1

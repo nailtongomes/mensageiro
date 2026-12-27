@@ -201,6 +201,7 @@ class Rule:
     paused_at: int | None
     paused_until: int | None
     secrets_enc: tuple[str, ...] = ()  # o atual e, na carência, o anterior (D-85)
+    pause_reason: str | None = None
 
     def paused(self, now: int) -> bool:
         return self.paused_at is not None and (self.paused_until is None or self.paused_until > now)
@@ -226,6 +227,7 @@ class Rules:
                 paused_at=r["paused_at"],
                 paused_until=r["paused_until"],
                 secrets_enc=_valid_secrets(r, now),
+                pause_reason=r["pause_reason"],
             )
             for r in rows
         ]
@@ -264,9 +266,15 @@ class Rules:
                 return rule.secrets_enc
         return ()
 
+    def pause_rule(self, source: int, url: str) -> Rule | None:
+        for rule in self._paused:
+            if rule.source_id == source and matcher(rule.pattern).matches(url):
+                return rule
+        return None
+
     def paused(self, source: int, url: str) -> bool:
         """Qualquer cadastro pausado que alcance a URL segura o envio."""
-        return any(r.source_id == source and matcher(r.pattern).matches(url) for r in self._paused)
+        return self.pause_rule(source, url) is not None
 
 
 NO_RULES = Rules([], 0)

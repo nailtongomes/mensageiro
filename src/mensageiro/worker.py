@@ -34,6 +34,11 @@ HEARTBEAT_SECONDS = 10.0
 # do laço, que a resolução de nomes do httpx/anyio usa: DNS lento de um destino ocupava todas as
 # threads e parava reserva e gravação de todos (Settings.db_pool_max_connections conta estas).
 WORKER_DB_THREADS = 6
+# Prazo para o corpo da resposta, depois do status (D-86). Numa falha espera um pouco mais: o
+# trecho aparece no painel e ajuda a entender a recusa.
+BODY_WAIT_SECONDS = 1.0
+BODY_WAIT_FAILED_SECONDS = 3.0
+BODY_DRAIN_BYTES = 64 * 1024
 
 T = TypeVar("T")
 
@@ -132,6 +137,10 @@ class Worker:
         self.wake.set()
 
     @property
+    def stopping(self) -> bool:
+        return self._stop.is_set()
+
+    @property
     def in_flight(self) -> int:
         return len(self._inflight)
 
@@ -192,16 +201,20 @@ class Worker:
             log.info("worker %s iniciado (concorrência %d)", self.id, s.concurrency)
             try:
                 await self._check_keys()
-                await self._loop(client)
+                await self._run_watched(client, [writer, *background])
             finally:
+                if writer.done():
+                    # Ninguém mais grava: quem espera o resultado não pode segurar o dreno. A
+                    # reserva expira e a entrega é refeita com o mesmo webhook-id (D-06).
+                    self._fail_results(RuntimeError("gravador de resultados parado"))
                 await self._drain()
                 writer.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
+                with contextlib.suppress(asyncio.CancelledError, Exception):
                     await writer
                 for task in background:
                     task.cancel()
                 for task in background:
-                    with contextlib.suppress(asyncio.CancelledError):
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
                         await task
                 with contextlib.suppress(Exception):
                     await self._db(self.maintenance.unregister, self.id)
@@ -210,6 +223,38 @@ class Worker:
                     self._db_executor.shutdown(wait=False, cancel_futures=True)
                     self._db_executor = None
                 log.info("worker %s finalizado", self.id)
+
+    async def _run_watched(
+        self, client: httpx.AsyncClient, tasks: list[asyncio.Task[None]]
+    ) -> None:
+        """Roda o laço de entregas junto com as tarefas de apoio (gravação, heartbeat,
+        manutenção). Nenhuma delas termina sozinha: se uma parar, o worker inteiro cai e quem o
+        supervisiona sobe outro (D-86). Antes, sem o gravador, as entregas paravam em silêncio
+        com o worker constando como ativo."""
+        loop = asyncio.create_task(self._loop(client))
+        try:
+            done, _ = await asyncio.wait({loop, *tasks}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            loop.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await loop
+            raise
+        if loop in done:
+            await loop
+            return
+        dead = next(iter(done))
+        self.stop()  # sai do laço de forma ordenada, sem abandonar uma reserva pela metade
+        with contextlib.suppress(Exception):
+            await loop
+        cause = None if dead.cancelled() else dead.exception()
+        name = getattr(dead.get_coro(), "__name__", "tarefa")
+        raise RuntimeError(f"{name} parou: {cause or 'terminou sozinha'}") from cause
+
+    def _fail_results(self, exc: Exception) -> None:
+        batch, self._results = self._results, []
+        for _, _, fut in batch:
+            if not fut.done():
+                fut.set_exception(exc)
 
     async def _loop(self, client: httpx.AsyncClient) -> None:
         s = self.settings
@@ -353,24 +398,22 @@ class Worker:
             result = await self.send(client, claim)
         finally:
             self._send_done(claim.url_host)
-        if not (self.settings.test_destinations and is_test_url(claim.url)):
-            # Antes de enfileirar o resultado: a chave ainda está reservada e o reagendamento do
-            # destino (D-72) não a alcança; ela segue a própria agenda. Só falha faz espera aqui.
-            await self._observe_host(claim, result)
-        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
-        self._results.append((claim, result, future))
-        self._results_ready.set()
+        # Antes de qualquer espera: daqui até a gravação, a reserva não pode pegar esta entrega
+        # de novo, nem que o prazo dela vença.
         self._unrecorded[claim.id] += 1
         try:
-            outcome = await future
-        except Exception:
-            # A reserva expira sozinha e a entrega é tentada de novo (at-least-once).
-            log.exception("falha ao registrar resultado de %s", claim.key)
-            return
+            outcome = await self._settle(claim, result)
         finally:
             self._unrecorded[claim.id] -= 1
             if self._unrecorded[claim.id] <= 0:
                 del self._unrecorded[claim.id]
+        # Só depois de gravar: antecipar a fila do destino que voltou (D-86) espera o banco, e o
+        # resultado de uma entrega já confirmada não pode esperar por isso.
+        now = self.repo.clock.now_ms()
+        if self.hosts.take_recovery(claim.url_host, now):
+            await self._advance_host(claim.url_host)
+        if outcome is None:
+            return
         self.metrics.deliveries.labels(outcome=outcome).inc()
         self.metrics.delivery_duration.observe(result.duration_ms / 1000)
         self.attempts_recorded += 1
@@ -389,6 +432,22 @@ class Worker:
                 result.error or result.status_code,
             )
 
+    async def _settle(self, claim: Claim, result: AttemptResult) -> str | None:
+        """Atualiza a saúde do destino e espera a gravação do resultado. ``None``: não gravou."""
+        if not (self.settings.test_destinations and is_test_url(claim.url)):
+            # Antes de enfileirar o resultado: a chave ainda está reservada e o reagendamento do
+            # destino (D-72) não a alcança; ela segue a própria agenda. Só falha faz espera aqui.
+            await self._observe_host(claim, result)
+        future: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+        self._results.append((claim, result, future))
+        self._results_ready.set()
+        try:
+            return await future
+        except Exception:
+            # A reserva expira sozinha e a entrega é tentada de novo (at-least-once).
+            log.exception("falha ao registrar resultado de %s", claim.key)
+            return None
+
     async def _observe_host(self, claim: Claim, result: AttemptResult) -> None:
         """Atualiza a saúde do destino (D-72). Degradado: as pendentes dele vão para o fim do
         recuo no banco, para não ficarem na frente das outras (nem depois de reiniciar)."""
@@ -404,6 +463,17 @@ class Worker:
         except Exception as exc:  # só adianta: sem ele, a reserva pula o destino em memória
             log.warning("falha ao reagendar as entregas de %s: %s", claim.url_host, exc)
 
+    async def _advance_host(self, host: str) -> None:
+        """O destino voltou (D-86): as entregas que esperavam horas pela agenda saem agora."""
+        try:
+            moved = await self._db(self.repo.advance_host, host)
+        except Exception as exc:  # só adianta: sem ele, cada chave segue a própria agenda
+            log.warning("falha ao antecipar as entregas de %s: %s", host, exc)
+            return
+        if moved:
+            log.info("destino %s voltou: %d entregas antecipadas", host, moved)
+            self.wake.set()
+
     async def _result_writer(self, max_batch: int = 256) -> None:
         """Grava resultados em lote: uma transação para tudo o que chegou desde a última."""
         while True:
@@ -411,12 +481,19 @@ class Worker:
             self._results_ready.clear()
             while self._results:
                 batch, self._results = self._results[:max_batch], self._results[max_batch:]
-                outcomes = await self._write_with_backoff(batch)
-                if outcomes is None:
-                    continue
-                for (_, _, fut), outcome in zip(batch, outcomes, strict=True):
-                    if not fut.done():
-                        fut.set_result(outcome)
+                try:
+                    outcomes = await self._write_with_backoff(batch)
+                    if outcomes is None:
+                        continue
+                    for (_, _, fut), outcome in zip(batch, outcomes, strict=True):
+                        if not fut.done():
+                            fut.set_result(outcome)
+                except Exception as exc:
+                    # Defeito inesperado: só este lote é refeito; a gravação continua (D-86).
+                    log.exception("gravação de %d resultados: falha inesperada", len(batch))
+                    for _, _, fut in batch:
+                        if not fut.done():
+                            fut.set_exception(exc)
 
     async def _write_with_backoff(
         self, batch: list[tuple[Claim, AttemptResult, asyncio.Future[str]]]
@@ -500,7 +577,8 @@ class Worker:
                     response_location = response.headers.get("location")
                     if status_code in (429, 503):
                         retry_after = response.headers.get("retry-after")
-                    excerpt = await self._read_excerpt(response)
+                    success = status_code in claim.policy.success_status_codes
+                    excerpt = await self._read_body(response, success)
         except TimeoutError:
             error = f"timeout após {timeout:g}s"
         except httpx.TimeoutException as exc:
@@ -519,7 +597,7 @@ class Worker:
                 location = (response_location or "")[:300]
                 error += f": redirecionamento não seguido (D-07) para {location or '?'}"
         if success:
-            excerpt = None  # só guardamos resposta de falhas
+            excerpt = error = None  # só guardamos resposta de falhas
         return AttemptResult(
             started_at=started_at,
             duration_ms=duration_ms,
@@ -530,19 +608,23 @@ class Worker:
             retry_after=parse_retry_after(retry_after, time.time()) if retry_after else None,
         )
 
-    async def _read_excerpt(self, response: httpx.Response) -> str | None:
+    async def _read_body(self, response: httpx.Response, success: bool) -> str | None:
+        """Lê o corpo e devolve o trecho a guardar. O status já decidiu o resultado: o corpo tem
+        um prazo curto (``BODY_WAIT_SECONDS``), e um destino que confirma e demora a terminar a
+        resposta não segura a vaga até o timeout (D-86). Lido até o fim, a conexão volta para o
+        pool; passou do prazo ou de ``BODY_DRAIN_BYTES``, ela é fechada."""
         limit = self.settings.response_excerpt_bytes
-        if limit <= 0:
-            return None
-        chunks: list[bytes] = []
+        kept = bytearray()
         size = 0
-        async for chunk in response.aiter_raw():
-            chunks.append(chunk)
-            size += len(chunk)
-            if size >= limit:
-                break
-        data = b"".join(chunks)[:limit]
-        return data.decode("utf-8", errors="replace") if data else None
+        with contextlib.suppress(TimeoutError, httpx.HTTPError):
+            async with asyncio.timeout(BODY_WAIT_SECONDS if success else BODY_WAIT_FAILED_SECONDS):
+                async for chunk in response.aiter_raw():
+                    size += len(chunk)
+                    if len(kept) < limit:
+                        kept += chunk[: limit - len(kept)]
+                    if size >= max(limit, BODY_DRAIN_BYTES):
+                        break
+        return kept.decode("utf-8", errors="replace") if kept else None
 
     async def _drain(self) -> None:
         if self._parked_count:
@@ -579,6 +661,8 @@ class Worker:
         while True:
             try:
                 result = await self._db(self.maintenance.run_once)
+                if result.get("errors"):
+                    self.metrics.db_errors.labels(operation="maintenance").inc()
                 for kind, value in result.items():
                     if isinstance(value, int) and value:
                         self.metrics.maintenance_runs.labels(kind=kind).inc(value)

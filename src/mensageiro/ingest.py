@@ -204,8 +204,11 @@ class Ingestor:
         assert self.spool is not None
         try:
             self.spool.append_many(items)
-        except (SpoolFull, OSError, sqlite3.Error) as exc:
-            log.error("spool indisponível: %s", exc)
+        except Exception as exc:
+            if isinstance(exc, (SpoolFull, OSError, sqlite3.Error)):
+                log.error("spool indisponível: %s", exc)
+            else:  # defeito: o cliente ainda recebe 503 com Retry-After, e não 500 (D-86)
+                log.exception("spool indisponível: falha inesperada")
             err = Unavailable("banco principal e spool local indisponíveis")
             err.__cause__ = exc
             return [err] * len(items)

@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -14,7 +15,7 @@ from sqlalchemy import delete, func, insert, or_, select, update
 from sqlalchemy.engine import Connection
 
 from . import __version__
-from .backup import AutoBackup
+from .backup import AutoBackup, latest_backup
 from .diagnostics import Diagnostics
 from .hashing import canary_key, mask_urls
 from .repository import EXPIRED, PENDING, UNDECRYPTABLE, Filters
@@ -56,6 +57,17 @@ NOTIFY_ROUND_SECONDS = 15.0
 NOTIFY_TIMEOUT_SECONDS = 10.0
 # Um "resolvido" que não consegue sair (webhook fora) é abandonado depois disto.
 RESOLVE_GIVE_UP_MS = 86_400_000
+
+
+# Nomes das etapas da manutenção no alerta maintenance_failed.
+MAINTENANCE_STEPS = {
+    "destinations": "retomada de destinos (e a expiração, que depende dela)",
+    "expired": "expiração",
+    "canary": "canário",
+    "prune": "limpeza",
+    "sqlite": "manutenção do SQLite",
+    "backup": "backup",
+}
 
 
 def _rank(severity: str | None) -> int:
@@ -112,6 +124,8 @@ class Alerts:
         self.db = stats.db
         self.clock = stats.clock
         self.backup = AutoBackup(self.db.sqlite_path(), self.settings, self.clock)
+        # Passos da manutenção que falharam na última rodada deste processo (D-86).
+        self.maintenance_errors: Callable[[], dict[str, str]] = dict
         # Banco fora: o estado não pode ir para alert_state (é o banco que caiu), fica aqui.
         self._outage_since: int | None = None
         self._outage_notified: int | None = None
@@ -555,6 +569,18 @@ class Alerts:
                 )
             )
         backup = self.backup.health(now)
+        if self.db.corrupted or backup["damaged"]:
+            out.append(
+                Alert(
+                    "database_corrupt",
+                    "critical",
+                    "Banco corrompido",
+                    "O arquivo do SQLite está danificado"
+                    + (f" ({self.db.corrupted})" if self.db.corrupted else "")
+                    + ". Esperar não resolve: "
+                    + self.restore_hint(),
+                )
+            )
         if backup["failed"]:
             out.append(
                 Alert(
@@ -578,6 +604,21 @@ class Alerts:
                     threshold=2 * s.backup_interval_seconds,
                 )
             )
+        errors = self.maintenance_errors()
+        if errors:
+            names = [MAINTENANCE_STEPS.get(k, k) for k in errors]
+            out.append(
+                Alert(
+                    "maintenance_failed",
+                    "warning",
+                    "Manutenção incompleta",
+                    f"Falhou na última rodada: {', '.join(names)}. As outras etapas rodaram, e a "
+                    "que falhou é tentada de novo a cada rodada. O erro completo está no log; o "
+                    f"primeiro: {next(iter(errors.values()))[:200]}",
+                    value=len(errors),
+                    labels={"steps": ",".join(errors)},
+                )
+            )
         seen = self.bans.proxy_header_seen if self.bans is not None else None
         warnings = config_warnings(s, seen)
         if warnings:
@@ -594,6 +635,18 @@ class Alerts:
             )
         return out
 
+    def restore_hint(self) -> str:
+        copy = latest_backup(self.settings.backup_path)
+        if copy is None:
+            return (
+                "não há backup automático para restaurar. Guarde uma cópia do arquivo antes de "
+                "qualquer tentativa de conserto."
+            )
+        return (
+            "pare o serviço e rode `mensageiro restore`, que confere o último backup "
+            f"({copy.name}) e mostra o que seria restaurado. O banco atual fica guardado."
+        )
+
     def database_down(self, exc: BaseException) -> list[Alert]:
         """Usado quando nem o banco responde: o alerta crítico e os do spool."""
         alerts = [
@@ -603,7 +656,8 @@ class Alerts:
                 "Banco principal indisponível",
                 f"O banco não respondeu ({type(exc).__name__}). Novos pedidos estão sendo "
                 "aceitos pelo spool local após autenticação. "
-                "Tokens do painel exigem banco disponível. Entregas aguardam a recuperação.",
+                "Tokens do painel exigem banco disponível. Entregas aguardam a recuperação."
+                + (f" Arquivo corrompido: {self.restore_hint()}" if self.db.corrupted else ""),
             ),
             *self.spool_alerts(),
             *self.host_alerts(self.clock.now_ms()),
@@ -939,7 +993,7 @@ class Alerts:
         repeat_ms = self.settings.alert_repeat_seconds * 1000
         if self._outage_notified is not None and now - self._outage_notified < repeat_ms:
             return False
-        alert = self.database_down(exc)[0]
+        alert = next(a for a in self.database_down(exc) if a.id == "database_unavailable")
         alert.since = self._outage_since
         if self._send("firing", alert):
             self._outage_notified = now

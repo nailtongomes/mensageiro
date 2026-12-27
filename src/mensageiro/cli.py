@@ -30,6 +30,42 @@ def _setup_logging(level: str) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def _startup_problem(exc: BaseException, settings: Settings | None = None) -> str | None:
+    """Falha de partida que quem opera resolve: o que aconteceu e o que fazer, numa frase. O
+    resto (defeito) continua saindo com o traceback."""
+    from pydantic import ValidationError
+    from pydantic_settings import SettingsError
+    from sqlalchemy.exc import OperationalError
+
+    from .api.errors import error_text
+    from .config import ConfigError
+    from .db import corruption
+
+    if isinstance(exc, ValidationError) and exc.title == "Settings":
+        lines = []
+        for error in exc.errors():
+            name = "MENSAGEIRO_" + str(error["loc"][0]).upper() if error["loc"] else "configuração"
+            lines.append(f"{name}: {error_text(error)}")  # sem o valor: pode ser um token
+        return "configuração inválida: " + "; ".join(lines)
+    if isinstance(exc, (ConfigError, SettingsError)):
+        return f"configuração inválida: {exc}"
+    damaged = corruption(exc)
+    if damaged and settings is not None:
+        from .backup import latest_backup
+
+        copy = latest_backup(settings.backup_path)
+        return f"o banco SQLite está corrompido ({damaged}). " + (
+            f"Com o serviço parado, rode `mensageiro restore` para conferir o último backup "
+            f"({copy}) e ver o que seria restaurado."
+            if copy
+            else f"Não há backup automático em {settings.backup_path}: guarde uma cópia do "
+            "arquivo antes de qualquer tentativa de conserto."
+        )
+    if isinstance(exc, OperationalError):
+        return f"banco indisponível: {str(exc.orig).strip().splitlines()[0][:300]}"
+    return None
+
+
 def _require_tokens(settings: Settings) -> None:
     if not settings.api_tokens:
         sys.exit("MENSAGEIRO_API_TOKENS não definido: configure ao menos um token para a API.")
@@ -77,7 +113,15 @@ def _run_http(settings: Settings, run_worker: bool) -> None:
     # D-71: abre a porta e vira o supervisor (só biblioteca padrão, ~12 MiB), que fica com ela
     # e sobe um filho por vez; cada filho atende até reciclar. O PID continua o mesmo (o 1 no
     # Docker recebe o SIGTERM e repassa ao filho).
-    sock = uvicorn.Config("mensageiro.api.app:app_from_env", **options).bind_socket()
+    try:
+        sock = uvicorn.Config("mensageiro.api.app:app_from_env", **options).bind_socket()
+    except SystemExit as exc:
+        sys.exit(
+            f"não foi possível abrir a porta {settings.port} em {settings.host}: outro processo a "
+            "usa, ou falta permissão. Mude MENSAGEIRO_PORT ou pare o outro processo."
+            if exc.code
+            else 0
+        )
     sys.stdout.flush()
     mode = "serve" if run_worker else "api"
     supervisor = ["-m", "mensageiro.recycle", str(sock.fileno()), mode, settings.log_level]
@@ -123,12 +167,20 @@ def _serve_http(
     from .api.app import create_app
     from .services import build_services
 
+    # Lidos e retirados: não são configuração, e um processo criado por este não deve herdá-los.
+    watch_fd = os.environ.pop(recycle.WATCH_FD_ENV, None)
+    restart_reason = os.environ.pop(recycle.RESTART_REASON_ENV, None)
     try:
         target = create_app(build_services(settings), run_worker=run_worker)
-    except Exception:
+    except Exception as exc:
         if sock is None:
             raise
-        logging.getLogger(__name__).exception("falha na partida do processo")
+        problem = _startup_problem(exc, settings)
+        logger = logging.getLogger(__name__)
+        if problem:
+            logger.error("falha na partida: %s", problem)
+        else:
+            logger.exception("falha na partida do processo")
         sys.exit(recycle.STARTUP_FAILURE)  # o supervisor não tenta de novo em laço
     config = uvicorn.Config(target, **options)
     hook = target.state.begin_shutdown
@@ -143,6 +195,14 @@ def _serve_http(
         server.recycler.start_rss_watch()
         server.app_state = target.state
         server.parent_pid = os.getppid()
+    server.heartbeat = recycle.Heartbeat(
+        settings.watchdog_seconds, int(watch_fd) if watch_fd is not None else None
+    )
+    # O desligamento e a reciclagem têm prazo próprio (dreno, ingestão, spool), com folga.
+    server.exit_silence = settings.shutdown_grace_seconds + EXIT_SILENCE_MARGIN_SECONDS
+    server.heartbeat.start()
+    if restart_reason:
+        target.state.record_restart(restart_reason)
     recycle.freeze_heap(settings)  # app e serviços montados: o que vem daqui é por requisição
     if sock is None:
         server.run()
@@ -155,6 +215,8 @@ def _serve_http(
 HEADER_MAX_BYTES = 32 * 1024
 # Reciclagem (D-71): espera máxima para as conexões abertas fecharem antes de sair.
 RECYCLE_DRAIN_SECONDS = 5.0
+# Vigia (D-86): folga além de SHUTDOWN_GRACE_SECONDS para o processo terminar de sair.
+EXIT_SILENCE_MARGIN_SECONDS = 40.0
 
 
 def _server_class() -> type:
@@ -185,6 +247,8 @@ def _server_class() -> type:
             self.recycle_requested = False
             self._drain_started: float | None = None
             self.parent_pid: int | None = None
+            self.heartbeat: Any = None
+            self.exit_silence = 0.0
 
         def handle_exit(self, sig: int, frame: Any) -> None:
             super().handle_exit(sig, frame)
@@ -200,7 +264,10 @@ def _server_class() -> type:
                     self.on_exit()
 
         async def on_tick(self, counter: int) -> bool:
-            if await super().on_tick(counter):
+            should_exit = await super().on_tick(counter)
+            if self.heartbeat is not None and (should_exit or counter % 10 == 0):
+                self.heartbeat.beat(self.exit_silence if should_exit else None)
+            if should_exit:
                 return True
             if (
                 self.parent_pid is not None
@@ -233,6 +300,8 @@ def _server_class() -> type:
                 RECYCLE_DRAIN_SECONDS
             ):
                 self.should_exit = True
+                if self.heartbeat is not None:
+                    self.heartbeat.beat(self.exit_silence)
             return self.should_exit
 
     return Server
@@ -269,7 +338,23 @@ def _run_worker(settings: Settings) -> None:
         )
         worker.recycler.start_rss_watch()
         recycle.freeze_heap(settings)
-        await worker.run()
+        heartbeat = recycle.Heartbeat(settings.watchdog_seconds)
+        heartbeat.start()
+
+        async def beat() -> None:
+            while True:
+                heartbeat.beat(
+                    settings.shutdown_grace_seconds + EXIT_SILENCE_MARGIN_SECONDS
+                    if worker.stopping
+                    else None
+                )
+                await asyncio.sleep(1)
+
+        beating = asyncio.create_task(beat())
+        try:
+            await worker.run()
+        finally:
+            beating.cancel()
 
     asyncio.run(main())
 
@@ -298,6 +383,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     bkp.add_argument("arquivo", help="arquivo de destino (ex.: /backup/mensageiro-2026-12-05.db)")
     bkp.add_argument("--force", action="store_true", help="sobrescreve o arquivo se existir")
+    rst = sub.add_parser(
+        "restore", help="troca o banco SQLite por um backup conferido (com o serviço parado)"
+    )
+    rst.add_argument("arquivo", nargs="?", help="cópia a usar (padrão: o último backup)")
+    rst.add_argument("--sim", action="store_true", help="restaura; sem isto, só mostra o que faria")
     adq = sub.add_parser(
         "adequacy",
         help="roteiro de adequação (sequências A a L) contra uma URL: sidecar ou produção",
@@ -358,9 +448,19 @@ def main(argv: list[str] | None = None) -> None:
         print(secrets.token_urlsafe(32))
         return
 
-    settings = Settings()
-    _setup_logging(settings.log_level)
+    settings: Settings | None = None
+    try:
+        settings = Settings()
+        _setup_logging(settings.log_level)
+        _run_command(args, settings)
+    except Exception as exc:
+        problem = _startup_problem(exc, settings)
+        if problem is None:
+            raise
+        sys.exit(problem)
 
+
+def _run_command(args: argparse.Namespace, settings: Settings) -> None:
     if args.command == "serve":
         _run_http(settings, run_worker=True)
     elif args.command == "api":
@@ -382,6 +482,8 @@ def main(argv: list[str] | None = None) -> None:
         affected = sum(v for v in result.values() if isinstance(v, int) and not isinstance(v, bool))
         services.repo.audit("cli", "maintenance", None, affected, json.dumps(result, default=str))
         print(json.dumps(result, indent=2))
+        if result.get("errors"):
+            sys.exit("manutenção incompleta: " + ", ".join(result["errors"]))
     elif args.command == "test-run":
         from .services import build_services
         from .testrun import run_id, scenario_requests, summary
@@ -442,6 +544,8 @@ def main(argv: list[str] | None = None) -> None:
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             raise SystemExit(f"backup falhou: {exc}") from exc
         print(json.dumps(result, indent=2, ensure_ascii=False))
+    elif args.command == "restore":
+        _restore(settings, args.arquivo, args.sim)
     elif args.command == "reencrypt-secrets":
         from sqlalchemy import select, update
 
@@ -498,6 +602,36 @@ def main(argv: list[str] | None = None) -> None:
                 )
         services.repo.audit("cli", "reencrypt_secrets", None, count, None)
         print(f"{count} secrets recifrados")
+
+
+def _restore(settings: Settings, arquivo: str | None, apply: bool) -> None:
+    from pathlib import Path
+
+    from .backup import latest_backup, restore_sqlite
+    from .db import Database, known_revisions
+
+    db = Database(settings)
+    target = db.sqlite_path()
+    db.dispose()
+    if target is None:
+        sys.exit("restore só para SQLite em arquivo; no PostgreSQL use pg_restore ou psql.")
+    copy = Path(arquivo) if arquivo else latest_backup(settings.backup_path)
+    if copy is None:
+        sys.exit(f"nenhum backup em {settings.backup_path}; informe o arquivo.")
+    try:
+        result = restore_sqlite(
+            target, copy, settings.backup_path, known_revisions(settings), apply
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        sys.exit(f"restauração não feita: {exc}")
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    if not apply:
+        print(
+            "\nNada foi alterado. O que mudou depois de last_change não está nesta cópia: pedidos "
+            "aceitos depois dela somem, e os que ela tem como pendentes saem de novo, com o mesmo "
+            "webhook-id. Para restaurar, repita com --sim.",
+            file=sys.stderr,
+        )
 
 
 if __name__ == "__main__":
