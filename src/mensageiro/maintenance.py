@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import socket
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
 
@@ -22,6 +22,7 @@ from .destinations import Destinations
 from .hashing import canary_key
 from .repository import CANCELLED, DELIVERED, EXPIRED, PENDING, PutRequest, Repository
 from .schema import attempts, audit_log, ignored, incidents, labels, revisions, webhooks, workers
+from .spool import db_down
 from .texts import plural
 
 log = logging.getLogger(__name__)
@@ -49,6 +50,7 @@ class Maintenance:
         self._compacted_until: tuple[int, int] | None = None  # cortes da última rodada completa
         self.destinations = Destinations(repo)
         self.backup = AutoBackup(self.db.sqlite_path(), self.settings, self.clock)
+        self.errors: dict[str, str] = {}  # passos que falharam na última rodada (alerta)
 
     # ------------------------------------------------------------ Heartbeat
     def heartbeat(self, worker_id: str, mode: str, in_flight: int, started_at: int) -> None:
@@ -104,15 +106,47 @@ class Maintenance:
         with self.leader() as is_leader:
             if not is_leader:
                 return {"skipped": True}
+            result: dict[str, Any] = {}
+            errors: dict[str, str] = {}
             # Antes de expirar: o prazo de um destino pausado não corre (D-82).
-            result: dict[str, Any] = {"destinations": self.destinations.tick()}
-            result["expired"] = self.expire_due()
-            result["canary"] = self.canary()
-            result.update(self.prune())
+            steps: list[tuple[str, Callable[[], Any]]] = [
+                ("destinations", self.destinations.tick),
+                ("expired", self.expire_due),
+                ("canary", self.canary),
+                ("prune", self.prune),
+            ]
             if self.db.is_sqlite:
-                result["sqlite"] = self.sqlite_maintenance()
-                result["backup"] = self.backup.run_if_due()
+                steps += [("sqlite", self.sqlite_maintenance), ("backup", self.backup.run_if_due)]
+            for name, step in steps:
+                if name == "expired" and "destinations" in errors:
+                    # Sem a retomada em dia, um destino recém-pausado poderia expirar pedidos.
+                    # Expirar não tem volta; atrasar uma rodada, sim.
+                    continue
+                try:
+                    value = step()
+                except Exception as exc:
+                    # Um passo com defeito não impede os seguintes, o backup principalmente
+                    # (D-86). Banco fora não é defeito do passo: sobe, e vira o alerta dele.
+                    self._raise_if_down(exc)
+                    log.exception("manutenção: o passo %s falhou; os outros continuam", name)
+                    errors[name] = f"{type(exc).__name__}: {exc}"[:300]
+                    continue
+                if name == "prune":
+                    result.update(value)
+                else:
+                    result[name] = value
+            self.errors = errors
+            if errors:
+                result["errors"] = errors
             return result
+
+    def _raise_if_down(self, exc: Exception) -> None:
+        if not db_down(exc):
+            return
+        try:
+            self.db.ping()
+        except Exception:
+            raise exc from None
 
     def expire_due(self) -> int:
         """Marca como ``expired`` pendentes cujo prazo acabou (e que não estão em trânsito)."""

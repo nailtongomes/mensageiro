@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -56,6 +57,17 @@ NOTIFY_ROUND_SECONDS = 15.0
 NOTIFY_TIMEOUT_SECONDS = 10.0
 # Um "resolvido" que não consegue sair (webhook fora) é abandonado depois disto.
 RESOLVE_GIVE_UP_MS = 86_400_000
+
+
+# Nomes das etapas da manutenção no alerta maintenance_failed.
+MAINTENANCE_STEPS = {
+    "destinations": "retomada de destinos (e a expiração, que depende dela)",
+    "expired": "expiração",
+    "canary": "canário",
+    "prune": "limpeza",
+    "sqlite": "manutenção do SQLite",
+    "backup": "backup",
+}
 
 
 def _rank(severity: str | None) -> int:
@@ -112,6 +124,8 @@ class Alerts:
         self.db = stats.db
         self.clock = stats.clock
         self.backup = AutoBackup(self.db.sqlite_path(), self.settings, self.clock)
+        # Passos da manutenção que falharam na última rodada deste processo (D-86).
+        self.maintenance_errors: Callable[[], dict[str, str]] = dict
         # Banco fora: o estado não pode ir para alert_state (é o banco que caiu), fica aqui.
         self._outage_since: int | None = None
         self._outage_notified: int | None = None
@@ -576,6 +590,21 @@ class Alerts:
                     "espaço em disco.",
                     value=backup["stale_seconds"],
                     threshold=2 * s.backup_interval_seconds,
+                )
+            )
+        errors = self.maintenance_errors()
+        if errors:
+            names = [MAINTENANCE_STEPS.get(k, k) for k in errors]
+            out.append(
+                Alert(
+                    "maintenance_failed",
+                    "warning",
+                    "Manutenção incompleta",
+                    f"Falhou na última rodada: {', '.join(names)}. As outras etapas rodaram, e a "
+                    "que falhou é tentada de novo a cada rodada. O erro completo está no log; o "
+                    f"primeiro: {next(iter(errors.values()))[:200]}",
+                    value=len(errors),
+                    labels={"steps": ",".join(errors)},
                 )
             )
         seen = self.bans.proxy_header_seen if self.bans is not None else None

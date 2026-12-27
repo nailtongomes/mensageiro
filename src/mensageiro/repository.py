@@ -254,6 +254,10 @@ def _escape_like(value: str) -> str:
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+# Ritmo das entregas antecipadas quando um destino volta (D-86), por destino.
+RECOVERY_PER_SECOND = 10
+
+
 def situation_of(
     status: str, attempts_: int, finish_reason: str | None, paused: bool = False
 ) -> str:
@@ -1364,6 +1368,44 @@ class Repository:
                         else_=until,
                     )
                 )
+            )
+            return int(result.rowcount or 0)
+
+    def advance_host(self, host: str) -> int:
+        """O destino voltou (D-86): antecipa as pendentes cuja última falha foi do servidor dele
+        (sem resposta, ``5xx`` ou ``429``), espalhadas a ``RECOVERY_PER_SECOND`` por segundo. As
+        recusadas por outro motivo (``404``, ``401``...) seguem a própria agenda. Devolve quantas
+        mudaram."""
+        now = self.clock.now_ms()
+        waiting = [
+            webhooks.c.url_host == host,
+            webhooks.c.status == PENDING,
+            webhooks.c.attempts > 0,
+            webhooks.c.paused_left_ms.is_(None),
+            webhooks.c.next_attempt_at > now,
+            or_(
+                webhooks.c.last_status_code.is_(None),
+                webhooks.c.last_status_code >= 500,
+                webhooks.c.last_status_code == 429,
+            ),
+        ]
+        with self.db.read() as conn:
+            total = self._count(conn, waiting)
+        if not total:
+            return 0
+        # Um instante por linha, sem ler a fila inteira: o id embaralhado cai em algum ponto do
+        # intervalo que o ritmo pede.
+        span = max(1, total * 1000 // RECOVERY_PER_SECOND)
+        when = now + (webhooks.c.id * 7919) % span
+        with self.db.write(timed=True) as conn:
+            result = conn.execute(
+                update(webhooks)
+                .where(
+                    *waiting,
+                    webhooks.c.next_attempt_at > when,
+                    or_(webhooks.c.lease_token.is_(None), webhooks.c.lease_expires_at <= now),
+                )
+                .values(next_attempt_at=when)
             )
             return int(result.rowcount or 0)
 

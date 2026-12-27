@@ -729,6 +729,15 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return None
 
     app.state.recycle_blocker = recycle_blocker
+
+    def record_restart(reason: str) -> None:
+        """O processo anterior caiu ou travou e este tomou o lugar (D-86): fica na auditoria."""
+        try:
+            repo.audit("sistema", "process_restart", None, 1, reason)
+        except Exception as exc:
+            log.warning("reinício (%s) não registrado na auditoria: %s", reason, exc)
+
+    app.state.record_restart = record_restart
     # Reciclando: cada resposta leva "Connection: close" e o cliente reconecta no processo novo.
     app.state.close_connections = False
     app.state.metrics = services.metrics
@@ -742,6 +751,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         return JSONResponse(
             {"error": exc.code, "message": exc.message, **exc.details, **recovery(exc.status_code)},
             status_code=exc.status_code,
+            headers={"Retry-After": "5"} if exc.status_code == 503 else None,
         )
 
     class PermissionDenied(HTTPException):

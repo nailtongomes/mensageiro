@@ -13,16 +13,21 @@ ou quando a memória residente (RSS) passa de ``MAX_RSS_MIB``.
 - ``api`` com vários processos usa o supervisor do próprio uvicorn (``limit_max_requests``).
 - ``worker`` sai com código 0 e o Docker sobe outro (``restart: unless-stopped``).
 
+O supervisor também vigia o filho (D-86): um processo vivo que parou de responder (laço de
+eventos preso, processo suspenso) é encerrado, e outro sobe no lugar.
+
 Este módulo só importa a biblioteca padrão: o processo pai do supervisor fica leve.
 """
 
 from __future__ import annotations
 
 import contextlib
+import faulthandler
 import gc
 import logging
 import os
 import random
+import select
 import signal
 import subprocess
 import sys
@@ -45,6 +50,15 @@ RSS_CHECK_SECONDS = 30.0
 RSS_MIN_UPTIME_SECONDS = 60.0
 # Filho que sai antes disto (sem ser falha de partida) espera um pouco antes de subir outro.
 CHILD_MIN_LIFE_SECONDS = 5.0
+
+# Vigia (D-86). O filho escreve no pipe quantos segundos pode ficar calado; se passar disso, o
+# supervisor o encerra. O motivo do reinício vai para o filho seguinte, que o põe na auditoria.
+WATCH_FD_ENV = "MENSAGEIRO_WATCH_FD"
+RESTART_REASON_ENV = "MENSAGEIRO_RESTART_REASON"
+WATCH_POLL_SECONDS = 1.0
+# Depois de pedir as pilhas das threads (SIGUSR1), espera a escrita no log antes do SIGKILL.
+STUCK_DUMP_SECONDS = 1.0
+STUCK_EXIT = 70
 
 
 def read_rss_bytes() -> int | None:
@@ -162,6 +176,109 @@ class Recycler:
         self._watch.start()
 
 
+class Heartbeat:
+    """Batimento do laço de eventos (D-86). ``beat(n)``: "se eu ficar mais de ``n`` segundos sem
+    bater, estou travado". Com supervisor, quem confere é ele, pelo pipe. Sem supervisor (modo
+    ``worker``, ou reciclagem desligada), uma thread deste processo confere e o encerra, para o
+    Docker subir outro.
+
+    O silêncio é contado em conferências de um segundo, e não pelo relógio: um contêiner ou uma
+    VM em pausa para os dois lados, e a volta não pode parecer travamento."""
+
+    def __init__(self, seconds: float, fd: int | None = None) -> None:
+        self.seconds = seconds
+        self.fd = fd
+        self._allowed: float | None = None  # sem batimento ainda: partida (migration, banco)
+        self._beats = 0
+        self._watch: threading.Thread | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.seconds > 0
+
+    def beat(self, seconds: float | None = None) -> None:
+        if not self.enabled:
+            return
+        allowed = max(self.seconds, seconds or 0)
+        self._allowed = allowed
+        self._beats += 1
+        if self.fd is not None:
+            # Pipe cheio (supervisor parado) ou fechado: o batimento nunca atrapalha o serviço.
+            with contextlib.suppress(OSError):
+                os.write(self.fd, b"%d\n" % int(allowed))
+
+    def start(self, on_stuck: Callable[[], object] | None = None) -> None:
+        if not self.enabled:
+            return
+        if self.fd is not None:
+            os.set_blocking(self.fd, False)
+            with contextlib.suppress(AttributeError, ValueError, OSError, RuntimeError):
+                faulthandler.register(signal.SIGUSR1, all_threads=True)
+            return
+        if self._watch is not None:
+            return
+
+        def loop() -> None:
+            seen, silent = -1, 0.0
+            while True:
+                time.sleep(WATCH_POLL_SECONDS)
+                silent = 0.0 if self._beats != seen else silent + WATCH_POLL_SECONDS
+                seen = self._beats
+                if self._allowed is not None and silent > self._allowed:
+                    (on_stuck or _exit_stuck)()
+                    return
+
+        self._watch = threading.Thread(target=loop, name="mensageiro-vigia", daemon=True)
+        self._watch.start()
+
+
+def _exit_stuck() -> None:
+    log.error("o processo parou de responder; encerrando para subir outro (D-86)")
+    with contextlib.suppress(Exception):
+        faulthandler.dump_traceback(all_threads=True)
+    os._exit(STUCK_EXIT)
+
+
+def _wait_child(
+    child: subprocess.Popen[bytes], watch: int, stopping: Callable[[], bool]
+) -> tuple[int, bool]:
+    """Espera o filho sair. Devolve o código e se foi preciso encerrá-lo por estar travado."""
+    allowed: float | None = None
+    silent = 0.0
+    data = b""
+    poll: float = WATCH_POLL_SECONDS
+    while True:
+        try:
+            ready, _, _ = select.select([watch], [], [], poll)
+        except InterruptedError:  # pragma: no cover - o Python refaz a chamada (PEP 475)
+            continue
+        if ready:
+            chunk = os.read(watch, 4096)
+            if not chunk:  # o filho saiu (o pipe fechou)
+                return child.wait(), False
+            *lines, data = (data + chunk).split(b"\n")
+            if lines and lines[-1].isdigit():
+                allowed, silent = float(lines[-1]), 0.0
+            continue
+        code = child.poll()
+        if code is not None:
+            return code, False
+        silent += poll
+        if allowed is None or silent <= allowed:
+            continue
+        log.error(
+            "processo filho [%d] sem responder há %.0f s%s; encerrando",
+            child.pid,
+            silent,
+            " no desligamento" if stopping() else "",
+        )
+        with contextlib.suppress(ProcessLookupError):
+            child.send_signal(signal.SIGUSR1)  # as pilhas das threads vão para o log
+            time.sleep(STUCK_DUMP_SECONDS)
+            child.kill()
+        return child.wait(), True
+
+
 def supervise(
     command: list[str], env: dict[str, str] | None = None, pass_fds: tuple[int, ...] = ()
 ) -> int:
@@ -171,7 +288,7 @@ def supervise(
     esperam na fila do kernel. Um filho novo só nasce depois que o anterior terminou.
     SIGTERM/SIGINT vão para o filho (desligamento ordenado, D-69) e o supervisor sai depois
     dele, sem subir outro. Falha na partida do filho (código 3) encerra o supervisor com o
-    mesmo código: o Docker reinicia o contêiner.
+    mesmo código: o Docker reinicia o contêiner. Filho que para de bater é encerrado (D-86).
 
     Cada filho é um interpretador novo, e não um ``fork``: o pai copiado pelo ``fork`` levava
     junto pydantic, uvicorn e a CLI (~38 MiB), e essas páginas deixam de ser compartilhadas à
@@ -192,14 +309,32 @@ def supervise(
     handled = (signal.SIGTERM, signal.SIGINT)
     previous = {sig: signal.signal(sig, on_signal) for sig in handled}
     quick_exits = 0
+    reason: str | None = None
+    base = dict(os.environ if env is None else env)
+    base.pop(RESTART_REASON_ENV, None)
     try:
         while not stopping:
             started = time.monotonic()
-            current = subprocess.Popen(command, env=env, pass_fds=pass_fds)  # noqa: S603
+            watch, beat = os.pipe()
+            child_env = {**base, WATCH_FD_ENV: str(beat)}
+            if reason is not None:
+                child_env[RESTART_REASON_ENV] = reason
+            try:
+                current = subprocess.Popen(  # noqa: S603
+                    command, env=child_env, pass_fds=(*pass_fds, beat)
+                )
+            except BaseException:
+                os.close(watch)
+                raise
+            finally:
+                os.close(beat)
             if stopping:  # o sinal chegou durante a criação do filho
                 on_signal(signal.SIGTERM, None)
             log.info("processo filho [%d] iniciado", current.pid)
-            code = current.wait()
+            try:
+                code, stuck = _wait_child(current, watch, lambda: stopping)
+            finally:
+                os.close(watch)
             if stopping:
                 break
             if code == STARTUP_FAILURE:
@@ -208,7 +343,9 @@ def supervise(
             if code == 0:
                 log.info("processo filho [%d] reciclado; subindo outro", current.pid)
                 quick_exits = 0
+                reason = None
                 continue
+            reason = "travado" if stuck else f"código {code}"
             log.error(
                 "processo filho [%d] terminou com código %s; subindo outro", current.pid, code
             )

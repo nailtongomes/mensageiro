@@ -288,6 +288,9 @@ class Settings(BaseSettings):
     # Teto de memória residente por processo, conferido a cada 30 s (só Linux): acima dele,
     # recicla do mesmo jeito. 0 desliga.
     max_rss_mib: int = Field(default=200, ge=0)
+    # Vigia (D-86): processo vivo que fica este tempo sem dar sinal é encerrado, e outro sobe no
+    # lugar. 0 desliga.
+    watchdog_seconds: int = Field(default=30, ge=0)
     # gc.freeze() depois da partida: o coletor deixa de percorrer o que vive o processo inteiro.
     gc_freeze: bool = True
 

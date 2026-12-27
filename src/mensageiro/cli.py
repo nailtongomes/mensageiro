@@ -123,6 +123,9 @@ def _serve_http(
     from .api.app import create_app
     from .services import build_services
 
+    # Lidos e retirados: não são configuração, e um processo criado por este não deve herdá-los.
+    watch_fd = os.environ.pop(recycle.WATCH_FD_ENV, None)
+    restart_reason = os.environ.pop(recycle.RESTART_REASON_ENV, None)
     try:
         target = create_app(build_services(settings), run_worker=run_worker)
     except Exception:
@@ -143,6 +146,14 @@ def _serve_http(
         server.recycler.start_rss_watch()
         server.app_state = target.state
         server.parent_pid = os.getppid()
+    server.heartbeat = recycle.Heartbeat(
+        settings.watchdog_seconds, int(watch_fd) if watch_fd is not None else None
+    )
+    # O desligamento e a reciclagem têm prazo próprio (dreno, ingestão, spool), com folga.
+    server.exit_silence = settings.shutdown_grace_seconds + EXIT_SILENCE_MARGIN_SECONDS
+    server.heartbeat.start()
+    if restart_reason:
+        target.state.record_restart(restart_reason)
     recycle.freeze_heap(settings)  # app e serviços montados: o que vem daqui é por requisição
     if sock is None:
         server.run()
@@ -155,6 +166,8 @@ def _serve_http(
 HEADER_MAX_BYTES = 32 * 1024
 # Reciclagem (D-71): espera máxima para as conexões abertas fecharem antes de sair.
 RECYCLE_DRAIN_SECONDS = 5.0
+# Vigia (D-86): folga além de SHUTDOWN_GRACE_SECONDS para o processo terminar de sair.
+EXIT_SILENCE_MARGIN_SECONDS = 40.0
 
 
 def _server_class() -> type:
@@ -185,6 +198,8 @@ def _server_class() -> type:
             self.recycle_requested = False
             self._drain_started: float | None = None
             self.parent_pid: int | None = None
+            self.heartbeat: Any = None
+            self.exit_silence = 0.0
 
         def handle_exit(self, sig: int, frame: Any) -> None:
             super().handle_exit(sig, frame)
@@ -200,7 +215,10 @@ def _server_class() -> type:
                     self.on_exit()
 
         async def on_tick(self, counter: int) -> bool:
-            if await super().on_tick(counter):
+            should_exit = await super().on_tick(counter)
+            if self.heartbeat is not None and (should_exit or counter % 10 == 0):
+                self.heartbeat.beat(self.exit_silence if should_exit else None)
+            if should_exit:
                 return True
             if (
                 self.parent_pid is not None
@@ -233,6 +251,8 @@ def _server_class() -> type:
                 RECYCLE_DRAIN_SECONDS
             ):
                 self.should_exit = True
+                if self.heartbeat is not None:
+                    self.heartbeat.beat(self.exit_silence)
             return self.should_exit
 
     return Server
@@ -269,7 +289,23 @@ def _run_worker(settings: Settings) -> None:
         )
         worker.recycler.start_rss_watch()
         recycle.freeze_heap(settings)
-        await worker.run()
+        heartbeat = recycle.Heartbeat(settings.watchdog_seconds)
+        heartbeat.start()
+
+        async def beat() -> None:
+            while True:
+                heartbeat.beat(
+                    settings.shutdown_grace_seconds + EXIT_SILENCE_MARGIN_SECONDS
+                    if worker.stopping
+                    else None
+                )
+                await asyncio.sleep(1)
+
+        beating = asyncio.create_task(beat())
+        try:
+            await worker.run()
+        finally:
+            beating.cancel()
 
     asyncio.run(main())
 

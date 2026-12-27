@@ -163,10 +163,14 @@ class _SpoolFile:
         self.path = path
         self.lock = lock
         self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=FULL")
-        self.conn.execute("PRAGMA busy_timeout=5000")
-        self.conn.executescript(_SCHEMA)
+        try:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=FULL")
+            self.conn.execute("PRAGMA busy_timeout=5000")
+            self.conn.executescript(_SCHEMA)
+        except BaseException:
+            self.conn.close()
+            raise
 
     def count(self) -> int:
         row = self.conn.execute("SELECT count(*) FROM entries").fetchone()
@@ -178,8 +182,26 @@ class _SpoolFile:
             for suffix in ("", "-wal", "-shm"):
                 Path(f"{self.path}{suffix}").unlink(missing_ok=True)
             self.path.with_suffix(".lock").unlink(missing_ok=True)
-        fcntl.flock(self.lock, fcntl.LOCK_UN)
-        self.lock.close()
+        _unlock(self.lock)
+
+
+def _unlock(lock: IO[str]) -> None:
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    lock.close()
+
+
+def _damaged(exc: BaseException) -> bool:
+    """O arquivo do spool está corrompido (e não só sem espaço ou travado)?"""
+    code = getattr(exc, "sqlite_errorcode", None)
+    return code is not None and code & 0xFF in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
+def _rollback(conn: sqlite3.Connection) -> None:
+    if conn.in_transaction:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error as exc:
+            log.warning("ROLLBACK do spool falhou: %s", exc)
 
 
 def _try_lock(path: Path) -> IO[str] | None:
@@ -206,7 +228,7 @@ class Spool:
         self.clock = clock
         self.max_bytes = max_bytes
         self.rejected_retention_ms = rejected_retention_seconds * 1000
-        self.id = f"{int(time.time())}-{os.getpid()}-{secrets.token_hex(3)}"
+        self._new_id()
         self._own: _SpoolFile | None = None
         self._lock = threading.Lock()  # protege o arquivo próprio e o contador
         self._consolidate_lock = threading.Lock()  # uma consolidação por vez no processo
@@ -228,9 +250,33 @@ class Spool:
             lock = _try_lock(path.with_suffix(".lock"))
             if lock is None:  # pragma: no cover - id único por processo
                 raise RuntimeError(f"spool {path} já está em uso")
-            self._own = _SpoolFile(path, lock)
-            self._pending = self._own.count()
+            try:
+                own = _SpoolFile(path, lock)
+                self._pending = own.count()
+            except BaseException as exc:
+                # Sem soltar o lock, a tentativa seguinte via o próprio arquivo como "em uso" e
+                # o spool ficava inutilizado até reiniciar, mesmo com espaço de novo (D-86).
+                _unlock(lock)
+                if _damaged(exc):
+                    self._new_id()
+                raise
+            self._own = own
         return self._own
+
+    def _new_id(self) -> None:
+        self.id = f"{int(time.time())}-{os.getpid()}-{secrets.token_hex(3)}"
+
+    def _set_aside(self, exc: BaseException) -> None:
+        """Arquivo próprio corrompido: larga-o no diretório (o alerta ``spool_unreadable``
+        aponta para ele) e o próximo pedido abre outro. Chamado com ``self._lock``."""
+        own, self._own = self._own, None
+        if own is None:
+            return
+        log.error("spool %s corrompido (%s); abrindo outro arquivo", own.path, exc)
+        with suppress(sqlite3.Error):
+            own.close()
+        self._pending = 0
+        self._new_id()
 
     def append(self, req: PutRequest, received_at: int) -> int:
         """Grava o pedido de forma durável e devolve o id da entrada."""
@@ -246,8 +292,8 @@ class Spool:
             own = self._open_own()
             if self._size(own.path) + sum(len(r[1]) for r in rows) > self.max_bytes:
                 raise SpoolFull("spool local cheio")
-            own.conn.execute("BEGIN IMMEDIATE")
             try:
+                own.conn.execute("BEGIN IMMEDIATE")
                 for row in rows:
                     cur = own.conn.execute(
                         "INSERT INTO entries (key, body, received_at) VALUES (?, ?, ?)", row
@@ -257,12 +303,10 @@ class Spool:
             except BaseException as exc:
                 # COMMIT que falha (disco cheio) já desfez a transação no SQLite: um ROLLBACK
                 # aqui levantava "no transaction is active" e escondia o erro real no log.
-                if own.conn.in_transaction:
-                    try:
-                        own.conn.execute("ROLLBACK")
-                    except sqlite3.Error as rollback_exc:
-                        log.warning("ROLLBACK do spool falhou: %s", rollback_exc)
+                _rollback(own.conn)
                 log.error("gravação no spool falhou: %s", exc)
+                if _damaged(exc):
+                    self._set_aside(exc)
                 raise
             self._pending += len(ids)
         if self.on_spooled:
@@ -291,17 +335,38 @@ class Spool:
         report = ConsolidationReport()
         with self._consolidate_lock:
             if self._own is not None:
-                self._drain(self._own, apply, batch, report, own=True)
+                try:
+                    self._drain(self._own, apply, batch, report, own=True)
+                except sqlite3.DatabaseError as exc:
+                    if not _damaged(exc):
+                        raise
+                    with self._lock:
+                        self._set_aside(exc)
             if include_orphans:
-                for orphan in self._claim_orphans():
-                    try:
-                        self._drain(orphan, apply, batch, report, own=False)
-                    finally:
-                        empty = orphan.count() == 0
-                        orphan.close(remove=empty)
-                        report.orphans_removed += int(empty)
+                orphans = self._claim_orphans()
+                try:
+                    while orphans:
+                        self._drain_orphan(orphans.pop(0), apply, batch, report)
+                finally:
+                    for orphan in orphans:  # banco fora: os outros ficam para a próxima
+                        orphan.close()
             self._prune_rejected()
         return report
+
+    def _drain_orphan(
+        self, orphan: _SpoolFile, apply: ApplyBatch, batch: int, report: ConsolidationReport
+    ) -> None:
+        empty = False
+        try:
+            self._drain(orphan, apply, batch, report, own=False)
+            empty = orphan.count() == 0
+        except sqlite3.Error as exc:
+            # Do arquivo, e não do banco principal (que chega como SQLAlchemyError): um órfão
+            # corrompido não pode impedir os outros de serem aplicados.
+            log.error("spool: falha ao ler o órfão %s: %s", orphan.path, exc)
+        finally:
+            orphan.close(remove=empty)
+        report.orphans_removed += int(empty)
 
     def _apply_rows(self, rows: list[Any], apply: ApplyBatch) -> list[Any]:
         """Decodifica e aplica um lote. Falha do banco sobe (backoff); falha de uma entrada
@@ -376,15 +441,23 @@ class Spool:
                     report.unchanged += 1
             # Só remove depois do commit no banco principal: reaplicar após uma queda é repetição.
             with self._lock if own else _nolock:
-                sf.conn.execute("BEGIN")
-                if rejected:
+                try:
+                    sf.conn.execute("BEGIN")
+                    if rejected:
+                        sf.conn.executemany(
+                            "INSERT INTO rejected "
+                            "(id, key, body, received_at, rejected_at, reason) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            rejected,
+                        )
                     sf.conn.executemany(
-                        "INSERT INTO rejected (id, key, body, received_at, rejected_at, reason) "
-                        "VALUES (?, ?, ?, ?, ?, ?)",
-                        rejected,
+                        "DELETE FROM entries WHERE id = ?", [(row[0],) for row in rows]
                     )
-                sf.conn.executemany("DELETE FROM entries WHERE id = ?", [(row[0],) for row in rows])
-                sf.conn.execute("COMMIT")
+                    sf.conn.execute("COMMIT")
+                except BaseException:
+                    # Sem isto, a transação ficava aberta e toda gravação seguinte falhava.
+                    _rollback(sf.conn)
+                    raise
                 # O contador só cai depois de aplicada e removida: até lá, PUTs novos do
                 # processo continuam indo para o spool, atrás destas entradas.
                 if own:
