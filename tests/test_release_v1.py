@@ -390,8 +390,11 @@ def test_adequacy_passes_against_the_service(live):
 
 
 def test_adequacy_warns_about_server_config(services, client):
-    services.settings.version_tie = "reject"
     adequacy = Adequacy(client, TOKEN)
+    adequacy.check_server()
+    assert "SUCCESS_STATUS_CODES" not in " ".join(adequacy.report.warnings)  # 2xx atende (D-88)
+    services.settings.version_tie = "reject"
+    services.settings.success_status_codes = [200]
     adequacy.check_server()
     text = " ".join(adequacy.report.warnings)
     assert "VERSION_TIE=reject" in text and "SUCCESS_STATUS_CODES" in text

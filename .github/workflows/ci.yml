@@ -80,6 +80,7 @@ jobs:
           bash scripts/upgrade_test.sh HEAD v1.12.0
           bash scripts/upgrade_test.sh HEAD v1.16.0
           bash scripts/upgrade_test.sh HEAD v1.17.0
+          bash scripts/upgrade_test.sh HEAD v1.18.0
 
   security:
     name: dependências e segredos

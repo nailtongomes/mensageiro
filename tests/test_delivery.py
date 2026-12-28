@@ -115,7 +115,9 @@ def test_new_revision_gets_new_message_id(services, repo):
 
 
 @pytest.mark.parametrize("code", [201, 204, 302, 404, 500])
-def test_only_200_confirms_by_default(services, repo, code):
+def test_only_the_configured_codes_confirm(services, repo, code):
+    """Com só ``200`` (o padrão até a 1.18.0; desde a D-88, qualquer ``2xx``)."""
+    services.settings.success_status_codes = [200]
     put(repo)
     run_worker(services, Receiver([code]), lambda: repo.get("order:1")["attempts"] == 1)
     state = repo.get("order:1")

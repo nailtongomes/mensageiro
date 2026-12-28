@@ -124,7 +124,9 @@ class Settings(BaseSettings):
     max_sensitive_paths: int = 32
 
     # --- Política de entrega (padrões; o cliente pode sobrescrever por chave) ---
-    success_status_codes: Annotated[list[int], NoDecode] = Field(default_factory=lambda: [200])
+    success_status_codes: Annotated[list[int], NoDecode] = Field(
+        default_factory=lambda: list(range(200, 300))  # qualquer 2xx (D-88)
+    )
     retry_schedule: Annotated[list[int], NoDecode] = Field(
         default_factory=lambda: [60, 300, 1800, 7200, 21600]
     )
@@ -308,7 +310,6 @@ class Settings(BaseSettings):
         "encryption_keys",
         "allowed_url_schemes",
         "allowed_hosts",
-        "success_status_codes",
         "retry_schedule",
         "config_warnings_ignore",
         mode="before",
@@ -316,6 +317,20 @@ class Settings(BaseSettings):
     @classmethod
     def _csv(cls, value: object) -> object:
         return _split_csv(value)
+
+    @field_validator("success_status_codes", mode="before")
+    @classmethod
+    def _codes(cls, value: object) -> object:
+        """Códigos separados por vírgula; ``2xx`` vale por 200 a 299."""
+        items = _split_csv(value)
+        if not isinstance(items, list):
+            return items
+        codes: list[object] = []
+        for item in items:
+            family = re.fullmatch(r"([1-5])xx", str(item).lower())
+            start = int(family[1]) * 100 if family else 0
+            codes.extend(range(start, start + 100) if family else [item])
+        return codes
 
     @field_validator("database_url")
     @classmethod

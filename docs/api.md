@@ -245,7 +245,7 @@ valem.
 
 | Campo | Padrão | Limite do servidor |
 |---|---|---|
-| `success_status_codes` | `[200]` (`MENSAGEIRO_SUCCESS_STATUS_CODES`) | 100 a 599 |
+| `success_status_codes` | 200 a 299 (`MENSAGEIRO_SUCCESS_STATUS_CODES`) | até 20 códigos, de 100 a 599 |
 | `retry_schedule` | `[60, 300, 1800, 7200, 21600]` segundos; depois repete o último | ≥ `MENSAGEIRO_MIN_RETRY_INTERVAL` |
 | `max_interval` | 21600 | — |
 | `max_attempts` | sem limite (só o prazo) | 10000 |
@@ -595,7 +595,7 @@ Roda as sequências A a L da [issue #15](https://github.com/nailtongomes/mensage
 contra uma URL e sai com `0` ou `1` ([D-50](decisoes.md)):
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.18.0 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.18.1 adequacy --url https://mensageiro.exemplo.com --token "$TOKEN" --ingest-token "$INGEST"
 ```
 
 Opções: `--check-bad-token` (testa também o token de ingestão errado, que conta para o
@@ -603,7 +603,7 @@ banimento do seu IP), `--json`, `--strict` (avisos de configuração também fal
 
 ## Informações do servidor: `GET /v1/info`
 
-Versão, `demo`, banco, `version_tie`, `ordered_delivery`, `success_status_codes`, `user_agent`,
+Versão, `demo`, banco, `sqlite_version`, `version_tie`, `ordered_delivery`, `success_status_codes`, `user_agent`,
 `timeout_seconds`, limites, `spool_enabled`, `test_destinations`, `test_user_id`,
 `block_private_destinations`, `allowed_hosts_restricted` ([D-57](decisoes.md)), `ingest_enabled`
 e a configuração do banimento. Não traz segredos. Aceita qualquer token.
@@ -728,14 +728,17 @@ painel: aba **Destinos**, coluna **assinatura**. Pela API, com token completo:
 ## Entrega
 
 - Método `POST`, corpo = `payload` em JSON compacto (ordem das chaves preservada).
-- Sucesso **somente** com os códigos de `success_status_codes` (padrão: só `200`). Qualquer
-  outro código, timeout ou erro de rede mantém a revisão pendente. Redirecionamentos não são
+- Sucesso **somente** com os códigos de `success_status_codes` (padrão: qualquer `2xx`,
+  [D-88](decisoes.md)). Qualquer outro código, timeout ou erro de rede mantém a revisão pendente. Redirecionamentos não são
   seguidos: o erro da tentativa diz para onde ia (`HTTP 301: redirecionamento não seguido
   (D-07) para https://...`), e o painel mostra isso no detalhe ([D-40](decisoes.md)).
 - `User-Agent`: `mensageiro/<versão>` por padrão. `MENSAGEIRO_USER_AGENT=Nome` vira
   `Nome/<versão>`; com `/` (ex.: `Worker-Pet-N3/v1.0`) vai exatamente como configurado
   ([D-38](decisoes.md)).
 - Campos protegidos (`sensitive_paths`) vão com o valor real.
+- Se o destino fechou uma conexão ociosa no instante em que ela seria reaproveitada, o envio é
+  repetido na hora em conexão nova, na mesma tentativa e com o mesmo `webhook-id`
+  ([D-88](decisoes.md)).
 - Cabeçalhos:
 
 | Cabeçalho | Valor |
@@ -760,7 +763,9 @@ painel: aba **Destinos**, coluna **assinatura**. Pela API, com token completo:
    ([D-47](decisoes.md)), a revisão nova só sai depois que a tentativa da anterior termina; mas,
    se o worker cair no meio de um envio, a anterior pode ser repetida depois. O serviço descarta
    versões intermediárias ainda não enviadas.
-4. Responder `200` só depois de aplicar.
+4. Guardar o webhook, responder `2xx` dentro do prazo (`TIMEOUT_SECONDS`, 10 s) e só então
+   processar. Responder antes de guardar arrisca perder o webhook, porque o confirmado não é
+   reenviado. Processar antes de responder arrisca passar do prazo e receber de novo.
 
 Exemplo: [`examples/receiver_flask.py`](../examples/receiver_flask.py).
 

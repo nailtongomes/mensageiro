@@ -91,7 +91,15 @@ function assinatura_valida(string $secret, array $servidor, string $corpo): bool
   troca do secret.
 - **Relógio do servidor atrasado.** Ative a sincronização de horário (NTP).
 
-Responda `200` só depois de processar. Se a assinatura não conferir, responda `401`: o envio será
-tentado de novo. Guarde o `webhook-id` para ignorar repetições.
+## Como responder
+
+1. Confira a assinatura. Se não conferir, responda `401`: o envio será tentado de novo.
+2. Guarde o webhook no seu banco ou na sua fila. Se o `webhook-id` já foi recebido, é uma repetição:
+   só confirme.
+3. Responda `200` (ou outro código 2xx) em até {prazo} segundos.
+4. Processe depois de responder.
+
+Responda só **depois de guardar**: confirmado, o webhook não é enviado de novo. E não espere o
+processamento terminar: passou do prazo, o envio conta como falha e chega repetido.
 
 Guarde o secret como uma senha: no cofre ou numa variável de ambiente, nunca no código.

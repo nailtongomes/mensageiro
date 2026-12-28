@@ -40,7 +40,7 @@ com o mesmo `webhook-id`. O receptor deduplica por `webhook-id` e ignora `source
 *Complementada por D-47: a mesma chave não tem dois envios em voo ao mesmo tempo.*
 
 **D-07. Sucesso só com os códigos configurados (padrão: só `200`). Redirecionamento não é
-seguido.** *Causa explícita no erro da tentativa: D-40.*
+seguido.** *Causa explícita no erro da tentativa: D-40. O padrão passou a ser qualquer `2xx`: D-88.*
 
 **D-08. Depois da confirmação do destino, a responsabilidade acabou.**
 Entrega confirmada não é reenviada automaticamente. Reenviar é sempre explícito (`/replay`,
@@ -1179,3 +1179,29 @@ dele regravava a fila inteira, e cada reserva passava por ela para chegar aos ou
   processo está usando o banco, desiste em 1 s: nada se perde, porque o `-wal` continua valendo.
 - **Ações do CI fixadas pelo commit.** Uma tag pode ser trocada por quem publica a ação, e o release
   tem permissão de publicar imagem. O Dependabot segue propondo as novas versões.
+
+**D-88. Entrega alinhada ao padrão do mercado, e checkpoint sem gravação junto (versão 1.18.1).**
+Substitui o padrão de códigos da D-07. Saiu de uma pesquisa das práticas de quem envia webhooks,
+conferida contra o nosso código.
+
+- **Qualquer `2xx` confirma, por padrão.** É o que dizem a especificação Standard Webhooks, a Stripe,
+  o GitHub e a Shopify. Com só `200`, um destino que respondia `204` recebia o mesmo webhook 32 vezes
+  em 7 dias e o pedido terminava expirado. Quem definiu `SUCCESS_STATUS_CODES` ou
+  `success_status_codes` não muda. Contraria a letra da D-53, mas o comportamento antigo era repetir
+  o que já tinha sido aceito.
+- **Checkpoint do SQLite com a trava de gravação.** Até a 3.51.2, o SQLite pode corromper o banco
+  quando um checkpoint coincide com uma gravação de outra conexão (`sqlite.org/wal.html`, "WAL-reset
+  bug"). É raro, mas a imagem usa a 3.46.1 do Debian, e o nosso checkpoint periódico rodava ao lado
+  das gravações. Agora ele entra na fila de escrita e segura a trava do arquivo, o que também afasta
+  outro processo. Sobra uma brecha: o checkpoint automático de um **segundo processo** que grava no
+  mesmo banco (comando da CLI, worker separado). Ela só fecha com o SQLite corrigido.
+- **Não trocamos o SQLite da imagem por conta própria.** Compilar ou trazer de fora tiraria do Debian
+  as correções de segurança. `sqlite_version` em `/v1/info` mostra quando a correção chegar.
+- **Conexão que o destino fechou enquanto estava ociosa: repete na hora, uma vez, em conexão nova.**
+  Só quando a conexão era reaproveitada e caiu antes de qualquer resposta. O destino está no ar, e
+  contar isso como falha atrasava o pedido em 1 minuto e deixava o destino degradado. Se ele chegou
+  a receber o primeiro envio, o `webhook-id` é o mesmo (D-06).
+- **O receptor guarda, responde e depois processa.** A orientação antiga, responder só depois de
+  processar, levava quem demora a passar do prazo e receber repetido.
+- **Ficou de fora, por escolha do dono:** limitar o tempo por endereço quando o destino tem mais de um
+  IP e o primeiro não responde. Hoje o primeiro consome o prazo inteiro.

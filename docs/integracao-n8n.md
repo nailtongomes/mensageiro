@@ -56,7 +56,7 @@ fluxo externo pede as falhas pela API e avisa cada cliente. Exemplo com n8n, tod
 
 | `kind` | Significado | O cliente precisa agir? |
 |---|---|---|
-| `expired` | O endpoint não confirmou (só `200` conta) dentro do prazo de 7 dias | Sim: o endpoint estava fora ou respondendo erro. `detail` traz o último erro. |
+| `expired` | O endpoint não confirmou (só `2xx` conta) dentro do prazo de 7 dias | Sim: o endpoint estava fora ou respondendo erro. `detail` traz o último erro. |
 | `ignored` | Reenvio que chegou depois de um estado terminal (ou conflito do spool) | Normalmente não; é informativo. Exclua com `kinds=expired` se preferir. |
 | `aborted` / `exported` | Abortado ou transferido por você no painel/API | Depende do motivo (veja a nota na auditoria). |
 
