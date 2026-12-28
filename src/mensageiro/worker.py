@@ -9,7 +9,7 @@ import logging
 import secrets
 import time
 from collections import Counter, deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
@@ -46,6 +46,16 @@ T = TypeVar("T")
 def user_agent(configured: str) -> str:
     """D-38: sem "/" acrescenta a versão do mensageiro; com "/", usa exatamente o configurado."""
     return configured if "/" in configured else f"{configured}/{__version__}"
+
+
+def _closed_while_idle(steps: list[str], exc: httpx.TransportError) -> bool:
+    """O envio usou uma conexão já aberta, e ela caiu antes de qualquer resposta?"""
+    if isinstance(exc, httpx.RemoteProtocolError) and "disconnected" not in str(exc):
+        return False  # respondeu, mas fora do protocolo
+    return (
+        "http11.send_request_headers.started" in steps
+        and "connection.connect_tcp.started" not in steps
+    )
 
 
 def backoff_delay(failures: int, maximum: float) -> float:
@@ -117,6 +127,7 @@ class Worker:
         # gravação em backoff a reserva expira, e reservar de novo reenviaria o que já deu certo.
         self._unrecorded: Counter[int] = Counter()
         self._db_executor: ThreadPoolExecutor | None = None
+        self._fresh: httpx.AsyncClient | None = None  # criado na primeira conexão velha (D-88)
         # Modo worker (D-71): recicla o processo depois de N tentativas gravadas. No serve o
         # worker recicla junto com a API (None aqui).
         self.max_deliveries = max_deliveries
@@ -174,11 +185,13 @@ class Worker:
                 bad,
             )
 
-    def http_client(self) -> httpx.AsyncClient:
-        """Cliente dos envios (também o do teste de um destino pela API, D-82)."""
+    def http_client(self, reuse: bool = True) -> httpx.AsyncClient:
+        """Cliente dos envios (também o do teste de um destino pela API, D-82). Com ``reuse``
+        desligado, cada envio abre a própria conexão."""
         s = self.settings
         limits = httpx.Limits(
-            max_connections=s.concurrency, max_keepalive_connections=s.concurrency
+            max_connections=s.concurrency,
+            max_keepalive_connections=s.concurrency if reuse else 0,
         )
         transport = self.transport
         if transport is None and s.block_private_destinations:
@@ -216,6 +229,9 @@ class Worker:
                 for task in background:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
                         await task
+                if self._fresh is not None:
+                    await self._fresh.aclose()
+                    self._fresh = None
                 with contextlib.suppress(Exception):
                     await self._db(self.maintenance.unregister, self.id)
                 if self._db_executor is not None:
@@ -566,8 +582,8 @@ class Worker:
         timeout = claim.policy.timeout_seconds
         try:
             async with asyncio.timeout(timeout):
-                async with client.stream(
-                    "POST",
+                async with self._post(
+                    client,
                     claim.url,
                     content=claim.body,
                     headers=headers,
@@ -608,6 +624,34 @@ class Worker:
             response_excerpt=_text(excerpt),
             retry_after=parse_retry_after(retry_after, time.time()) if retry_after else None,
         )
+
+    @contextlib.asynccontextmanager
+    async def _post(
+        self, client: httpx.AsyncClient, url: str, *, auth: Any, **request: Any
+    ) -> AsyncIterator[httpx.Response]:
+        """Um ``POST``. Se saiu por uma conexão reaproveitada que o destino fechou sem responder,
+        repete uma vez, na hora, em conexão nova (D-88). O destino estava no ar: antes, isso
+        contava como falha, esperava 1 minuto e o deixava degradado. É o mesmo ``webhook-id``,
+        dentro do mesmo prazo."""
+        steps: list[str] = []
+
+        async def trace(name: str, _info: Any) -> None:
+            steps.append(name)
+
+        post = client.build_request("POST", url, extensions={"trace": trace}, **request)
+        try:
+            response = await client.send(post, auth=auth, stream=True)
+        except (httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError) as exc:
+            if not _closed_while_idle(steps, exc):
+                raise
+            if self._fresh is None:
+                self._fresh = self.http_client(reuse=False)
+            post = self._fresh.build_request("POST", url, **request)
+            response = await self._fresh.send(post, auth=auth, stream=True)
+        try:
+            yield response
+        finally:
+            await response.aclose()
 
     async def _read_body(self, response: httpx.Response, success: bool) -> str | None:
         """Lê o corpo e devolve o trecho a guardar. O status já decidiu o resultado: o corpo tem

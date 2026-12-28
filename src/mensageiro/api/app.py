@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import secrets
+import sqlite3
 import time
 from collections.abc import AsyncIterator, Iterable
 from concurrent.futures import ThreadPoolExecutor
@@ -2526,6 +2527,7 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
         .read_text(encoding="utf-8")
     )
     signing_guide = resources.files("mensageiro").joinpath("assinatura.md").read_text("utf-8")
+    signing_guide = signing_guide.replace("{prazo}", f"{settings.timeout_seconds:g}")
 
     @app.get("/assinatura.md", include_in_schema=False)
     def signature_guide() -> PlainTextResponse:
@@ -2797,6 +2799,8 @@ def create_app(services: Services, run_worker: bool = False) -> FastAPI:
             "analysis_schema_version": 1,
             "demo": settings.demo,
             "backend": services.db.dialect,
+            # A corrupção rara do WAL só foi corrigida no SQLite 3.51.3 (D-88).
+            "sqlite_version": sqlite3.sqlite_version if services.db.is_sqlite else None,
             "version_tie": settings.version_tie,
             "ordered_delivery": True,
             "success_status_codes": settings.success_status_codes,

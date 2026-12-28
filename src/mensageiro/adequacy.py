@@ -228,7 +228,7 @@ class Adequacy:
                 f"MENSAGEIRO_VERSION_TIE={info.get('version_tie')}: o helper mínimo conta com "
                 "replace (empate no mesmo segundo vira 409 e o estado mais novo se perde)"
             )
-        if sorted(info.get("success_status_codes") or []) != EXPECTED_SUCCESS_CODES:
+        if not set(EXPECTED_SUCCESS_CODES) <= set(info.get("success_status_codes") or []):
             w.append(
                 f"MENSAGEIRO_SUCCESS_STATUS_CODES={info.get('success_status_codes')}: o esperado "
                 "para os receptores do FlaskHub é 200,201,202,204"

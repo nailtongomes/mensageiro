@@ -110,7 +110,7 @@ destinos `test://` sob o `user_id` de teste. Ele não depende do código do Flas
 própria imagem:
 
 ```bash
-docker run --rm ghcr.io/nailtongomes/mensageiro:1.18.0 adequacy \
+docker run --rm ghcr.io/nailtongomes/mensageiro:1.18.1 adequacy \
   --url https://mensageiro.exemplo.com --token "$MENSAGEIRO_TOKEN" \
   --ingest-token "$MENSAGEIRO_INGEST_TOKEN"
 ```
@@ -200,7 +200,7 @@ Authorization: Bearer <token publisher da aplicação ou token global de MENSAGE
 | `terminal` | `true` **só** em `entregue` e `cancelado`. `falhou` não é terminal: `/orders/requeue-failed` restaura o pedido e o cliente recebe o aviso novo. |
 | `event` | `order.{task_status}` |
 | `payload` | Formato legado (compatível com os clientes atuais) + `data.updated_at` (ou `data.status_version`). No `entregue`, `data.order` com o `Order.serialize()`. |
-| Sucesso | `[200, 201, 202, 204]`: com só `200`, um cliente que responde `204` receberia retentativas por 7 dias. |
+| Sucesso | `[200, 201, 202, 204]`: os códigos que os receptores usam. Sem o campo, vale o padrão do serviço, qualquer `2xx`. |
 | `sensitive_paths` | `verify_code`, CPF e, no `entregue`, a subárvore `data.order` inteira ficam cifrados no mensageiro e aparecem como `***` no painel, na API, no CSV e para tokens só de leitura; o cliente recebe o valor real ([D-36](decisoes.md)). |
 | Entrega | Ordenada por chave, padrão do mensageiro ([D-47](decisoes.md)): nunca dois estados do mesmo pedido em voo ao mesmo tempo. |
 

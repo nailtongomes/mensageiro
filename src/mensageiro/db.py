@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import logging
 import sqlite3
@@ -15,6 +16,7 @@ from typing import IO, Any
 from sqlalchemy import Connection, Engine, create_engine, event, text
 from sqlalchemy.dialects.sqlite.base import SQLiteCompiler
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 
 from .config import ConfigError, Settings
 
@@ -211,6 +213,40 @@ class Database:
             return None
         return Path(database)
 
+    def checkpoint(self, mode: str, busy_ms: int) -> tuple[int, int, int]:
+        """``wal_checkpoint`` sem nenhuma gravação ao mesmo tempo (D-88). Até a 3.51.2, o SQLite
+        pode corromper o banco quando as duas coisas coincidem, e a imagem usa uma dessas versões.
+
+        A vez na fila de escrita afasta as gravações deste processo. O ``PASSIVE`` não pega a
+        trava de escrita do arquivo, então outra conexão a segura e afasta também as de outro
+        processo (CLI, worker separado). O ``TRUNCATE`` já a pega sozinho.
+
+        Devolve ``(ocupado, páginas no WAL, páginas copiadas)``. Ocupado: não rodou, ou não
+        terminou, porque alguém usava o banco."""
+        if not self._write_lock.acquire(timeout=self.settings.sqlite_busy_timeout_ms / 1000):
+            return 1, -1, -1
+        try:
+            raw = self.engine.raw_connection()
+            try:
+                cur: Any = raw.cursor()
+                cur.execute(f"PRAGMA busy_timeout={int(busy_ms)}")
+                try:
+                    with self.write() if mode == "PASSIVE" else contextlib.nullcontext():
+                        cur.execute(f"PRAGMA wal_checkpoint({mode})")
+                        busy, pages, moved = cur.fetchone()
+                except OperationalError as exc:
+                    if "locked" not in str(exc):
+                        raise
+                    return 1, -1, -1
+                finally:
+                    cur.execute(f"PRAGMA busy_timeout={int(self.settings.sqlite_busy_timeout_ms)}")
+                    cur.close()
+            finally:
+                raw.close()
+        finally:
+            self._write_lock.release()
+        return int(busy), int(pages), int(moved)
+
     def fold_wal(self) -> bool:
         """No desligamento, junta o ``-wal`` ao arquivo do SQLite (D-87): quem copia só o ``.db``
         com o serviço parado leva tudo. Não conseguir (outro processo usando o banco) não perde
@@ -218,16 +254,7 @@ class Database:
         if self.sqlite_path() is None:
             return False
         try:
-            raw = self.engine.raw_connection()
-            try:
-                cur: Any = raw.cursor()
-                cur.execute(f"PRAGMA busy_timeout={FOLD_WAL_BUSY_MS}")
-                cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                busy = cur.fetchone()[0]
-                cur.execute(f"PRAGMA busy_timeout={int(self.settings.sqlite_busy_timeout_ms)}")
-                cur.close()
-            finally:
-                raw.close()
+            busy, _, _ = self.checkpoint("TRUNCATE", FOLD_WAL_BUSY_MS)
         except Exception as exc:
             log.warning("desligamento: o -wal não foi juntado ao banco (%s)", exc)
             return False

@@ -433,30 +433,19 @@ class Maintenance:
         wal = path.with_name(path.name + "-wal") if path is not None else None
         wal_bytes = wal.stat().st_size if wal is not None and wal.exists() else 0
         mode = "TRUNCATE" if wal_bytes > WAL_TRUNCATE_BYTES else "PASSIVE"
-        raw = self.db.engine.raw_connection()
-        try:
-            cur: Any = raw.cursor()
-            if mode == "TRUNCATE":
-                # Antes, TRUNCATE a cada SQLITE_CHECKPOINT_INTERVAL com o busy_timeout normal
-                # (5 s): com um leitor aberto (CSV, relatório), PUTs e o worker esperavam até 5 s.
-                cur.execute(f"PRAGMA busy_timeout={WAL_TRUNCATE_BUSY_MS}")
-                try:
-                    cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                    busy, wal_pages, checkpointed = cur.fetchone()
-                finally:
-                    cur.execute(f"PRAGMA busy_timeout={int(self.settings.sqlite_busy_timeout_ms)}")
-                if busy:
-                    log.info(
-                        "checkpoint TRUNCATE do WAL (%d MiB) não concluiu: leitor ou escritor "
-                        "ativo; nova tentativa na próxima rodada",
-                        wal_bytes // 1024**2,
-                    )
-            else:
-                cur.execute("PRAGMA wal_checkpoint(PASSIVE)")
-                busy, wal_pages, checkpointed = cur.fetchone()
-            cur.close()
-        finally:
-            raw.close()
+        # TRUNCATE espera pouco: com o busy_timeout normal (5 s) e um leitor aberto (CSV,
+        # relatório), PUTs e o worker esperavam junto.
+        wait_ms = (
+            WAL_TRUNCATE_BUSY_MS if mode == "TRUNCATE" else self.settings.sqlite_busy_timeout_ms
+        )
+        busy, wal_pages, checkpointed = self.db.checkpoint(mode, wait_ms)
+        if busy:
+            log.info(
+                "checkpoint %s do WAL (%d MiB) não concluiu: leitor ou escritor ativo; nova "
+                "tentativa na próxima rodada",
+                mode,
+                wal_bytes // 1024**2,
+            )
         released = self._vacuum_and_optimize()
         return {
             "checkpoint_mode": mode,

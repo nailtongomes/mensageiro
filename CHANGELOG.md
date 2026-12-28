@@ -11,6 +11,28 @@ uma versão anterior exige o backup feito antes da atualização.
 
 ## [Não lançado]
 
+## [1.18.1] - 2026-12-28
+
+Entrega alinhada ao padrão do mercado (D-88). Sem migração.
+
+**Atenção:** qualquer resposta `2xx` agora confirma a entrega por padrão; antes, só `200`. Quem definiu
+`MENSAGEIRO_SUCCESS_STATUS_CODES` ou `success_status_codes` não muda.
+
+### Alterado
+
+- `MENSAGEIRO_SUCCESS_STATUS_CODES` aceita `2xx`, que vale por 200 a 299 e é o novo padrão.
+- As instruções para o cliente (`/assinatura` e `/assinatura.md`) dizem para guardar o webhook,
+  responder dentro do prazo e processar depois.
+- `sqlite_version` em `GET /v1/info`.
+
+### Corrigido
+
+- Destino que responde `201`, `202` ou `204` não recebe mais o mesmo webhook até o prazo acabar.
+- A manutenção do SQLite não coincide mais com gravações. Nas versões anteriores ao 3.51.3, essa
+  coincidência pode, em casos raros, corromper o banco.
+- Uma conexão ociosa que o destino acabou de fechar não conta mais como falha: o envio é repetido na
+  hora em conexão nova.
+
 ## [1.18.0] - 2026-12-27
 
 A fila grande de um cliente não pesa sobre os outros (D-87). Tem uma migração (um índice novo),

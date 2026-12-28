@@ -36,7 +36,8 @@ def callback() -> tuple[str, int]:
         # Uma versão anterior que estava em trânsito chegou depois: ignore, mas confirme.
         return "", 200
 
-    # ... aplicar o estado payload["task_status"] ...
+    # ... gravar payload["task_status"] no banco ou na fila; o trabalho demorado (e-mail, PDF,
+    # outra API) fica para depois da resposta, que tem 10 s de prazo ...
     last_version[order_id] = version
     seen_messages.add(message_id)
-    return "", 200  # só HTTP 200 confirma (configurável no serviço)
+    return "", 200  # qualquer 2xx confirma, e o confirmado não é reenviado

@@ -163,7 +163,7 @@ Todas as variáveis têm prefixo `MENSAGEIRO_`. As principais:
 | `API_READONLY_TOKENS` | — | Tokens só de leitura (consulta, CSV, relatórios, `/metrics`); sem ações, exportação nem secrets |
 | `ENCRYPTION_KEYS` | gera `/data/encryption.key` | Chaves Fernet separadas por vírgula; a primeira cifra, todas decifram |
 | `DATABASE_URL` | `sqlite:////data/mensageiro.db` | Ou `postgresql+psycopg://usuario:senha@host/banco` |
-| `SUCCESS_STATUS_CODES` | `200` | Códigos que confirmam entrega (o cliente pode sobrescrever por chave) |
+| `SUCCESS_STATUS_CODES` | `2xx` | Códigos que confirmam entrega, separados por vírgula; `2xx` vale por 200 a 299 ([D-88](decisoes.md)). Pode ser trocado por chave no `PUT` |
 | `RETRY_SCHEDULE` | `60,300,1800,7200,21600` | Degraus do backoff em segundos; o último se repete |
 | `RETRY_MAX_INTERVAL` | `21600` | Teto do intervalo |
 | `RETRY_JITTER` | `0.2` | Variação aleatória ±20% |
@@ -393,7 +393,10 @@ Apagar linhas não reduz o arquivo na hora. O serviço:
   aos poucos) e `PRAGMA optimize`. O checkpoint `PASSIVE` não segura quem grava; o WAL só é
   truncado (`TRUNCATE`) acima de 64 MiB, com espera de no máximo 100 ms por leitores. Antes, o
   `TRUNCATE` a cada 5 min podia travar as gravações por até 5 s e mandar os PUTs para o spool.
-  O vacuum e o `optimize` entram na fila de escrita; se falharem, a rodada segue (aviso no log).
+  O checkpoint, o vacuum e o `optimize` entram na fila de escrita; se falharem, a rodada segue
+  (aviso no log). No checkpoint, isso evita um defeito raro do SQLite anterior ao 3.51.3, que pode
+  corromper o banco quando ele coincide com uma gravação ([D-88](decisoes.md)). A versão em uso
+  aparece em `sqlite_version`, no `GET /v1/info`.
 
 `mensageiro maintenance` força uma rodada completa. Um `VACUUM` completo (bloqueante) só é
 necessário em casos extremos; rode com o serviço parado.
@@ -401,7 +404,7 @@ necessário em casos extremos; rode com o serviço parado.
 ## Demo, smoke e adequação
 
 - **Demo** (dados fictícios, sem rede):
-  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.18.0 demo`. O painel fica em
+  `docker run --rm -p 8080:8080 ghcr.io/nailtongomes/mensageiro:1.18.1 demo`. O painel fica em
   `http://localhost:8080/dashboard`, com o token `demo`. O banco fica em `/data/demo` e é refeito
   a cada partida (`--keep` reaproveita). Tem selo DEMO no painel. Não exponha: o token é fixo.
 - **Smoke** depois de um deploy: `POST /v1/smoke` responde `200` se um `test://ok` foi
@@ -450,7 +453,6 @@ Além dos tokens, da chave e do `PUBLIC_URL` (checklist abaixo):
 |---|---|---|
 | `CLIENT_IP_HEADER` | `CF-Connecting-IP` | O banimento vê o IP real, não o do Caddy |
 | `ALLOWED_HOSTS` | os hosts dos clientes, se conhecidos (`hooks.cliente.com,.cliente.com`) | Proteção mais forte contra destino indevido; o bloqueio de rede interna ([D-57](decisoes.md)) vale de qualquer jeito |
-| `SUCCESS_STATUS_CODES` | `200,201,202,204` | Muitos receptores respondem `201`/`202`/`204`; com o padrão (`200`) isso seria retentado até o prazo |
 | `ALERT_WEBHOOK_URL` | URL do n8n (ou ntfy) | Observar em vez de bloquear: destino falhando, token errado, disco, backup |
 | `AUTH_BAN_ALLOWLIST` | padrão + o IP fixo do FlaskHub, se ele publica pela internet | Uma rotação de token malfeita deixa a origem em observação, nunca banida |
 
