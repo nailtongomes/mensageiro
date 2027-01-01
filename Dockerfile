@@ -5,7 +5,7 @@
 # Cada imagem fica escrita numa linha FROM: o Dependabot não lê ARG nem imagem em COPY (D-56).
 FROM ghcr.io/astral-sh/uv:0.11.33 AS uv
 
-FROM python:3.13.18-slim-trixie AS build
+FROM python:3.15.3-slim-trixie AS build
 COPY --from=uv /uv /bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
@@ -19,7 +19,7 @@ RUN --mount=type=secret,id=extra_ca,required=false \
     if [ -s /run/secrets/extra_ca ]; then export SSL_CERT_FILE=/run/secrets/extra_ca; fi; \
     uv sync --frozen --no-dev --no-editable
 
-FROM python:3.13.18-slim-trixie
+FROM python:3.15.3-slim-trixie
 ARG VERSION=dev
 LABEL org.opencontainers.image.title="mensageiro" \
       org.opencontainers.image.description="Fila persistente de webhooks com sobrescrita por chave" \
