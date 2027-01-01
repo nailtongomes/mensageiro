@@ -3,7 +3,7 @@
 # mensal) propõe as atualizações; o upgrade de segurança do Debian roda a cada release (veja
 # APT_REFRESH abaixo).
 # Cada imagem fica escrita numa linha FROM: o Dependabot não lê ARG nem imagem em COPY (D-56).
-FROM ghcr.io/astral-sh/uv:0.11.33 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 
 FROM python:3.13.18-slim-trixie AS build
 COPY --from=uv /uv /bin/uv
