@@ -48,7 +48,7 @@ services:
   # Caminho com /falha responde 500; com /lento demora 3s.
   receiver:
     logging: *logging
-    image: python:3.13.18-slim-trixie
+    image: python:3.15.3-slim-trixie
     command: ["python", "/app/demo_receiver.py"]
     restart: unless-stopped
     environment:
@@ -60,7 +60,7 @@ services:
   seed:
     logging: *logging
     profiles: ["demo"]
-    image: python:3.13.18-slim-trixie
+    image: python:3.15.3-slim-trixie
     command:
       - python
       - /app/demo_seed.py
